@@ -322,7 +322,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.2.0", ver.stdout)
+        self.assertIn("3.2.1", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -432,6 +432,46 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertEqual(ans3, "fresh")
         self.assertEqual(sum3["stats"]["resumes"], 0)
         self.assertEqual(sum3["steps"], 1)
+
+    def test_tilde_expansion_for_status_live_and_state_paths(self):
+        fake_home = os.path.join(self.tmp.name, "fake-home")
+        os.makedirs(fake_home, exist_ok=True)
+        cfg_file = os.path.join(self.tmp.name, "tilde.json")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "write_root": self.tmp.name,
+                "state_dir": "~/qwen-state",
+                "status_file": "~/dash/status.json",
+                "live_file": "~/dash/live.txt",
+            }, f)
+        with mock.patch.dict(os.environ, {"HOME": fake_home, "USERPROFILE": fake_home}):
+            cfg = harness.load_config(config_path=cfg_file)
+            self.assertEqual(cfg["status_file"], os.path.join(fake_home, "dash", "status.json"))
+            self.assertEqual(cfg["live_file"], os.path.join(fake_home, "dash", "live.txt"))
+            self.assertEqual(cfg["state_dir"], os.path.join(fake_home, "qwen-state"))
+            h = harness.Harness(cfg)
+            try:
+                self.assertEqual(h.status_path, os.path.join(fake_home, "dash", "status.json"))
+                self.assertEqual(h.live_path, os.path.join(fake_home, "dash", "live.txt"))
+                self.assertEqual(h.state_dir, os.path.join(fake_home, "qwen-state"))
+                h.set_status(state="running")
+                h.log("hello")
+                self.assertTrue(os.path.isfile(h.status_path))
+                self.assertTrue(os.path.isfile(h.live_path))
+                self.assertFalse(os.path.exists(os.path.join(os.getcwd(), "~")))
+            finally:
+                h.close()
+            # Also verify env overrides expand '~'
+            with mock.patch.dict(os.environ, {
+                "QWEN_HARNESS_STATUS": "~/env-dash/s.json",
+                "QWEN_HARNESS_LIVE": "~/env-dash/l.txt",
+            }):
+                h2 = harness.Harness({"write_root": self.tmp.name, "read_roots": {}})
+                try:
+                    self.assertEqual(h2.status_path, os.path.join(fake_home, "env-dash", "s.json"))
+                    self.assertEqual(h2.live_path, os.path.join(fake_home, "env-dash", "l.txt"))
+                finally:
+                    h2.close()
 
 
 if __name__ == "__main__":

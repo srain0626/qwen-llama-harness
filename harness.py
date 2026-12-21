@@ -48,7 +48,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -456,6 +456,9 @@ def load_config(config_path: str | None = None, workspace: str | None = None,
         k: os.path.abspath(os.path.expanduser(v))
         for k, v in (cfg.get("read_roots") or {}).items()
     }
+    for key in ("state_dir", "status_file", "live_file"):
+        if cfg.get(key):
+            cfg[key] = os.path.normpath(os.path.expanduser(str(cfg[key])))
     os.makedirs(cfg["write_root"], exist_ok=True)
     return cfg
 
@@ -499,19 +502,20 @@ class Harness:
         self._extra_tools: dict[str, dict] = dict(extra_tools or {})
         self._remote_write_guard = remote_write_guard
         self.cfg_dir = self.cfg.get("_config_dir") or HERE
-        self.state_dir = os.path.join(self.write_root, self.cfg.get("state_dir") or ".qwen-harness")
+        state_dir_raw = os.path.normpath(os.path.expanduser(str(self.cfg.get("state_dir") or ".qwen-harness")))
+        self.state_dir = os.path.join(self.write_root, state_dir_raw)
         os.makedirs(self.state_dir, exist_ok=True)
-        self.live_path = (
+        self.live_path = os.path.normpath(os.path.expanduser(
             os.environ.get("QWEN_HARNESS_LIVE")
             or os.environ.get("LLAMA_DASH_LIVE")
             or self.cfg.get("live_file")
             or os.path.join(self.state_dir, "live-output.txt")
-        )
-        self.status_path = (
+        ))
+        self.status_path = os.path.normpath(os.path.expanduser(
             os.environ.get("QWEN_HARNESS_STATUS")
             or self.cfg.get("status_file")
             or os.path.join(self.state_dir, "status.json")
-        )
+        ))
         self.log_path = os.path.join(self.state_dir, "harness.log")
         self.checkpoint_path = os.path.join(self.state_dir, "checkpoint.json")
         self.default_shell = (
@@ -2098,7 +2102,8 @@ def serve_a2a(port: int, cfg: dict) -> None:
                 msg = params.get("message") or {}
                 text = "\n".join(p.get("text", "") for p in (msg.get("parts") or []))
                 task_id = f"{int(time.time() * 1000)}-{threading.get_ident()}"
-                ckpt = os.path.join(cfg["write_root"], cfg.get("state_dir") or ".qwen-harness",
+                ckpt = os.path.join(cfg["write_root"],
+                                    os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")),
                                     f"checkpoint-a2a-{task_id}.json")
                 with tasks_lock:
                     tasks[task_id] = {"id": task_id, "status": {"state": "working"}}
@@ -2204,7 +2209,9 @@ def cmd_chat(cfg: dict, think: str | None = None) -> int:
             print(json.dumps(last_summary.get("todos") or [], indent=2, ensure_ascii=False))
             continue
         if user == "/ledger":
-            ckpt = os.path.join(cfg["write_root"], cfg.get("state_dir") or ".qwen-harness", "checkpoint.json")
+            ckpt = os.path.join(cfg["write_root"],
+                                os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")),
+                                "checkpoint.json")
             if os.path.exists(ckpt):
                 with open(ckpt, encoding="utf-8") as f:
                     print(json.dumps(json.load(f).get("scratch") or {}, indent=2, ensure_ascii=False))
