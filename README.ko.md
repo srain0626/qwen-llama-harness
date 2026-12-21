@@ -68,6 +68,14 @@ pip install .
 - 전체 옵션 예제(원격 SSH, 읽기 별칭, MCP, A2A, 무거운 명령 래퍼): [examples/config.full.json](examples/config.full.json)
 - 프로젝트 규칙/장기기억 예제: [AGENTS.example.md](AGENTS.example.md), [MEMORY.example.md](MEMORY.example.md)
 
+## 어댑터 / 임베딩 API
+
+외부 브리지나 오케스트레이터는 `harness.py`를 포크하지 않고 그대로 불러 쓸 수 있습니다.
+
+- `extra_tools`: `{이름: {"schema": ..., "fn": callable, "mutating": bool}}` 형태로 커스텀 도구 등록(`fact_log`·`parse_text_tool_call` 자동 지원)
+- `remote_write_guard`: 원격 쓰기 허용 경로를 세분화하는 선택적 콜백
+- `remote.aliases`, `remote.bin_aliases`, `remote.env_file`, `remote.heavy_command_wrapper`, `remote.heavy_commands` 설정 지원
+
 ## 테스트
 
 ```bash

@@ -125,6 +125,34 @@ python harness.py --a2a-server 8787
 # POST http://127.0.0.1:8787/a2a  (methods: message/send, tasks/get)
 ```
 
+## Adapter / Embedding API
+
+External bridges and orchestrators can embed `harness.py` without forking it:
+
+```python
+import harness
+
+def my_guard(remote_path: str) -> bool:
+    return "/my-agent-" in remote_path
+
+extra_tools = {
+    "ping_bridge": {
+        "schema": harness._tool("ping_bridge", "Send a heartbeat.", {"id": {"type": "integer"}}, ["id"]),
+        "fn": lambda id: f"pong {id}",
+        "mutating": False,
+    }
+}
+
+answer, summary = harness.run_agent(
+    "Fix the bug",
+    cfg=harness.load_config("my-config.json"),
+    extra_tools=extra_tools,
+    remote_write_guard=my_guard,
+)
+```
+
+Optional remote config keys: `remote.aliases` (e.g. `{"proj": "/srv/projects"}`), `remote.bin_aliases` (e.g. `{"runner": "/opt/bin/runner"}`), `remote.env_file`, `remote.heavy_command_wrapper`, and `remote.heavy_commands`.
+
 ## Tests
 
 ```bash

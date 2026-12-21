@@ -48,7 +48,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -489,11 +489,15 @@ def compute_context_budgets(cfg: dict, think: str, detected_n_ctx: int | None = 
 
 # ---------- Core Harness ----------
 class Harness:
-    def __init__(self, cfg: dict | None = None):
+    def __init__(self, cfg: dict | None = None,
+                 extra_tools: dict[str, dict] | None = None,
+                 remote_write_guard=None):
         self.cfg = cfg or load_config()
         self.write_root = self.cfg["write_root"]
         self.roots = {"workspace": self.write_root, **(self.cfg.get("read_roots") or {})}
         self.remote = self.cfg.get("remote") or {}
+        self._extra_tools: dict[str, dict] = dict(extra_tools or {})
+        self._remote_write_guard = remote_write_guard
         self.cfg_dir = self.cfg.get("_config_dir") or HERE
         self.state_dir = os.path.join(self.write_root, self.cfg.get("state_dir") or ".qwen-harness")
         os.makedirs(self.state_dir, exist_ok=True)
@@ -746,7 +750,7 @@ class Harness:
             raise ValueError("paths required (no bulk add)")
         trailer = (self.cfg.get("commit_trailer") or "").strip()
         full_msg = message.rstrip() + (f"\n\n{trailer}" if trailer else "")
-        if str(path).startswith(("remote:", "/")):
+        if self._is_remote_path_spec(path):
             workdir = self._remote_path(path)
             if not self._remote_writable(workdir):
                 raise ValueError("remote commit only allowed inside writable remote roots")
@@ -773,13 +777,30 @@ class Harness:
         return f"exit={proc.returncode}\n{_format_stdio(proc.stdout, proc.stderr)}"
 
     # ---------- Optional Remote SSH Tools ----------
+    def _remote_aliases(self) -> dict[str, str]:
+        return {
+            str(k): posixpath.normpath(str(v))
+            for k, v in (self.remote.get("aliases") or {}).items()
+            if k and v
+        }
+
+    def _is_remote_path_spec(self, path: str) -> bool:
+        s = str(path or "").strip()
+        if s.startswith(("remote:", "/")):
+            return True
+        if ":" in s:
+            alias = s.partition(":")[0]
+            return alias in self._remote_aliases()
+        return False
+
     def _remote_roots(self) -> tuple[list[str], list[str]]:
         root = self.remote.get("root") or ""
         read_roots = [posixpath.normpath(p) for p in (self.remote.get("read_roots") or []) if p]
         write_roots = [posixpath.normpath(p) for p in (self.remote.get("write_roots") or []) if p]
         if root:
             write_roots = [posixpath.normpath(root)] + write_roots
-        all_roots = list(dict.fromkeys(write_roots + read_roots))
+        aliases = list(self._remote_aliases().values())
+        all_roots = list(dict.fromkeys(write_roots + read_roots + aliases))
         return all_roots, write_roots
 
     def _remote_path(self, path: str) -> str:
@@ -787,8 +808,13 @@ class Harness:
         if not all_roots:
             raise ValueError("remote roots not configured")
         p = (path or ".").strip()
+        aliases = self._remote_aliases()
         if p.startswith("remote:"):
             p = p[7:] or "."
+        elif ":" in p:
+            alias, _, rest = p.partition(":")
+            if alias in aliases:
+                p = posixpath.join(aliases[alias], rest or ".")
         full = posixpath.normpath(p if p.startswith("/") else posixpath.join(all_roots[0], p))
         if not any(full == r or full.startswith(r + "/") for r in all_roots):
             raise ValueError(f"remote path outside allowed roots: {path}")
@@ -796,7 +822,11 @@ class Harness:
 
     def _remote_writable(self, full: str) -> bool:
         _, write_roots = self._remote_roots()
-        return any(full == r or full.startswith(r + "/") for r in write_roots)
+        if not any(full == r or full.startswith(r + "/") for r in write_roots):
+            return False
+        if self._remote_write_guard is not None:
+            return bool(self._remote_write_guard(full))
+        return True
 
     def _ssh(self, command: str, timeout: int = 120, stdin_data: str | None = None) -> tuple[int, str]:
         host = self.remote.get("host")
@@ -826,6 +856,9 @@ class Harness:
             joined = " ".join(argv)
             if any(rx.search(joined) for rx in self.heavy_res):
                 raise ValueError(f"heavy command must go through wrapper: {wrapper}")
+        bin_aliases = self.remote.get("bin_aliases") or {}
+        if exe in bin_aliases:
+            argv[0] = str(bin_aliases[exe])
         workdir = self._remote_path(cwd)
         env_file = self.remote.get("env_file") or ""
         if env_file:
@@ -1024,7 +1057,7 @@ class Harness:
             line = f"[{tag}] {name} {args.get('path','')}:{args.get('start',1)}-{args.get('end',200)}"
         elif name in ("write_file", "edit_file", "remote_write", "remote_edit", "git_commit"):
             line = f"[{tag}] {name} {args.get('path','.')}"
-        elif name.startswith("mcp__") or name.startswith("a2a_"):
+        elif name.startswith("mcp__") or name.startswith("a2a_") or name in self._extra_tools:
             first = result.splitlines()[0][:80] if result else ""
             line = f"[{tag}] {name} -> {first}"
         if line:
@@ -1096,6 +1129,8 @@ class Harness:
             schemas += REMOTE_TOOLS
         if (self.cfg.get("a2a") or {}).get("url") or (self.cfg.get("a2a") or {}).get("enabled"):
             schemas += A2A_TOOLS
+        for name in sorted(self._extra_tools):
+            schemas.append(self._extra_tools[name]["schema"])
         schemas += self.mcp_tool_schemas()
         return schemas
 
@@ -1112,15 +1147,21 @@ class Harness:
         self.set_status(phase=f"tool {name}")
         self.event("cmd", name, json.dumps(args, ensure_ascii=False)[:300])
         try:
-            if name.startswith("mcp__"):
+            if name in self._extra_tools:
+                spec = self._extra_tools[name]
+                result = str(spec["fn"](**args))[:RESULT_CAP]
+                mutating = bool(spec.get("mutating", False))
+            elif name.startswith("mcp__"):
                 _, server, tool = name.split("__", 2)
                 result = str(self._mcp_clients()[server].call_tool(tool, args))[:RESULT_CAP]
+                mutating = False
             elif name not in self.TOOL_NAMES:
                 raise ValueError(f"unknown tool: {name}")
             else:
                 result = str(getattr(self, name)(**args))[:RESULT_CAP]
+                mutating = name in ("write_file", "edit_file", "remote_write", "remote_edit", "git_commit")
             ok = not result.startswith("error")
-            if ok and name in ("write_file", "edit_file", "remote_write", "remote_edit", "git_commit"):
+            if ok and mutating:
                 self.last_mutation_step = self.current_step
         except Exception as e:  # noqa: BLE001
             result, ok = f"error: {e}", False
@@ -1401,10 +1442,11 @@ def chat_completion(cfg: dict, budgets: dict, model: str, messages: list[dict],
 
 
 # ---------- Context Management ----------
-def parse_text_tool_call(content: str) -> tuple[str, dict] | None:
+def parse_text_tool_call(content: str, extra_names=None) -> tuple[str, dict] | None:
     """Fallback JSON tool-call parser when native tool_calls are absent."""
     text = re.sub(r"```(?:json)?|```", "", content or "").strip()
     decoder = json.JSONDecoder()
+    allowed_extra = set(extra_names or ())
     pos = 0
     while True:
         idx = text.find("{", pos)
@@ -1419,7 +1461,7 @@ def parse_text_tool_call(content: str) -> tuple[str, dict] | None:
         if not isinstance(obj, dict):
             continue
         name = obj.get("tool") or obj.get("name")
-        if not (name in Harness.TOOL_NAMES or str(name).startswith("mcp__")):
+        if not (name in Harness.TOOL_NAMES or name in allowed_extra or str(name).startswith("mcp__")):
             continue
         args = None
         for key in ("args", "arguments", "parameters"):
@@ -1650,9 +1692,17 @@ def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
 def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
               context: str = "", harness: Harness | None = None, header: str = "",
               task_id=None, title: str = "", checkpoint_path: str | None = None,
-              conversation_messages: list[dict] | None = None) -> tuple[str, dict]:
+              conversation_messages: list[dict] | None = None,
+              extra_tools: dict[str, dict] | None = None,
+              remote_write_guard=None) -> tuple[str, dict]:
     """Run one task through the harness loop and return (answer, summary_dict)."""
-    h = harness or Harness(cfg)
+    h = harness or Harness(cfg, extra_tools=extra_tools,
+                           remote_write_guard=remote_write_guard)
+    if harness is not None:
+        if extra_tools:
+            h._extra_tools.update(extra_tools)
+        if remote_write_guard is not None:
+            h._remote_write_guard = remote_write_guard
     cfg = h.cfg
     if checkpoint_path:
         h.checkpoint_path = checkpoint_path
@@ -1802,7 +1852,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                      "(finish_reason=length). Keep reasoning concise and immediately emit a "
                                      "tool call or final answer."})
                     continue
-                parsed = parse_text_tool_call(content)
+                parsed = parse_text_tool_call(content, extra_names=h._extra_tools.keys())
                 if parsed:
                     name, args = parsed
                     calls = [{"id": f"text{step}", "type": "function",

@@ -322,7 +322,47 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.0.0", ver.stdout)
+        self.assertIn("3.1.0", ver.stdout)
+
+    def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
+        self.cfg["remote"] = {
+            "host": "user@devbox.example",
+            "root": "/srv/scratch",
+            "write_roots": ["/srv/worktrees"],
+            "aliases": {"wt": "/srv/worktrees", "repo": "/srv/repos"},
+            "bin_aliases": {"mytool": "/opt/bin/mytool"},
+        }
+        seen = []
+        extra = {
+            "custom_ping": {
+                "schema": harness._tool("custom_ping", "Ping.", {"id": {"type": "integer"}}, ["id"]),
+                "fn": lambda id: (seen.append(id) or f"pong:{id}"),
+                "mutating": True,
+            }
+        }
+        h = harness.Harness(self.cfg, extra_tools=extra,
+                            remote_write_guard=lambda p: p.startswith("/srv/scratch") or "agent" in p)
+        try:
+            self.assertEqual(h._remote_path("wt:proj/dev-agent-1/a.py"), "/srv/worktrees/proj/dev-agent-1/a.py")
+            self.assertTrue(h._remote_writable("/srv/worktrees/proj/dev-agent-1/a.py"))
+            self.assertFalse(h._remote_writable("/srv/worktrees/proj/other-user/a.py"))
+            names = [t["function"]["name"] for t in h.active_tool_schemas()]
+            self.assertIn("custom_ping", names)
+            self.assertEqual(harness.parse_text_tool_call('{"tool":"custom_ping","args":{"id":7}}', extra_names=extra), ("custom_ping", {"id": 7}))
+            h.current_step = 4
+            out = h.call("custom_ping", {"id": 7})
+            self.assertEqual(out, "pong:7")
+            self.assertEqual(seen, [7])
+            self.assertEqual(h.last_mutation_step, 4)
+            self.assertIn("custom_ping -> pong:7", h.fact_log_text())
+            # bin_aliases rewrites argv[0] in remote_exec
+            captured = {}
+            h.allowed_cmd.add("mytool")
+            h._ssh = lambda cmd, timeout=120, stdin_data=None: (captured.setdefault("cmd", cmd), (0, "ok"))[1]
+            h.remote_exec(["mytool", "status"], cwd="wt:proj/dev-agent-1")
+            self.assertIn("/opt/bin/mytool status", captured["cmd"])
+        finally:
+            h.close()
 
 
 if __name__ == "__main__":
