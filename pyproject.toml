@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-llama-harness"
+version = "3.0.0"
+description = "Ultra-lightweight stdlib-only agent harness for Qwen & llama.cpp with quality gates, critic loop, hybrid observation masking, MCP, and A2A."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["qwen", "llama.cpp", "agent", "harness", "mcp", "a2a", "tool-calling"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.scripts]
+qwen-harness = "harness:main"
+
+[tool.setuptools]
+py-modules = ["harness"]

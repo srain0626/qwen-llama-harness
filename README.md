@@ -1,0 +1,153 @@
+# qwen-llama-harness
+
+[한국어 가이드 (README.ko.md)](README.ko.md)
+
+An ultra-lightweight, **zero-dependency** (Python standard library only) agent harness for running **Qwen3 / Qwen3.5 / Qwen4** (and other OpenAI-compatible reasoning models) on **llama.cpp** as a real coding and research agent.
+
+## Features
+
+- **Zero external dependencies**: single-file core (`harness.py`, Python 3.10+ stdlib only), tens of MB RAM.
+- **Auto-discovery for llama.cpp**: probes `/health`, `/v1/models`, and `/props` to auto-detect the active model ID and `n_ctx` (works with 16K / 32K / 65K / 131K+ windows out of the box).
+- **Token-calibrated 2-stage hybrid context management**:
+  - Auto-calibrates `chars/token` from real `usage.prompt_tokens` (clamped `1.8–5.0`, seed `3.0`).
+  - **Stage 1 — Hysteresis batch observation masking** (*The Complexity Trap*, [arXiv:2508.21433](https://arxiv.org/abs/2508.21433) + *TokenPilot* cache stability): triggers at ~72% of usable prompt budget (`n_ctx - max_tokens`), keeps recent `8` tool results intact, and masks older verbose observations only once `6+` accumulate so llama.cpp KV prefix cache stays hot. Preserves first line and `exit=`/`[stderr]`/`error` lines.
+  - **Stage 2 — Sparse LLM summarization**: triggers only at ~88% of usable prompt budget, preserves `assistant(tool_calls)`/`tool` pairs and the structured ledger, tags compacted summaries as untrusted historical data, tracks token usage, and falls back to extractive text if empty/unavailable.
+- **Unmasked-window read deduplication**: skips duplicate `read_file` / `remote_read` calls when the identical SHA-1 output is still unmasked in context; automatically re-reads after masking, compaction, or file edits.
+- **Quality gate & Evaluator-Optimizer critic loop**:
+  - Structured ledger via `todo` (`set`/`add`/`done`/`done_all`) and `note` (`plan`/`hypothesis`/`evidence`/`verify`/`reflect`/`decision`) with a 1-line live status badge.
+  - Modes: `strict` (default: plan + evidence + post-mutation verify + post-verify reflect + all todos done + critic loop), `standard` (plan + verify + todos), or `fast` (skip gate & critic).
+  - Separate `critic_review` cross-checks the draft against both the ledger and a harness-recorded deterministic `fact_log` (commands, exit codes, `stderr` presence, MCP/A2A outputs) with repetition-loop truncation.
+- **SWE-agent style editing & safety**:
+  - `.py` syntax validation (`compile()`) on `edit_file` and `remote_edit`, plus `difflib` closest-line-window hints and duplicate line numbers on mismatch.
+  - Word-boundary-safe dangerous command blocking (`enforce`/`workforce` allowed; `git push`, `--force`, `rm -rf`, `git reset --hard`, bulk `git add` blocked).
+  - Quote-aware shell chaining checks (`;`, `&&`, `||`, `|`, `&`, newline) and command substitution (`$(`, `` ` ``) blocking.
+  - `stdout` / `[stderr]` separation for accurate verification evidence.
+  - Supports `git -C <allowed_path>`, `--no-pager`, and read-only subcommands (`merge-base`, `cat-file`, `diff-tree`, `ls-remote`, `rev-list`, `blame`, `grep`, `ls-tree`, `show-ref`).
+  - Secret redaction across logs, live stream, status JSON, and checkpoints.
+  - Headless child execution on Windows (`CREATE_NO_WINDOW` / `SW_HIDE`).
+- **Dynamic minimal tool exposure**: remote SSH and A2A tools are only included in the tool schema when configured, saving prompt tokens on smaller models.
+- **MCP & A2A ready**:
+  - MCP client supporting Streamable HTTP (+SSE) and stdio (with read timeouts, `isError` handling, and clean shutdown).
+  - A2A client (`a2a_send`, `a2a_get`, `a2a_card`) and optional A2A JSON-RPC server (`--a2a-server <port>`, `ThreadingHTTPServer`, constant-time Bearer auth, per-task checkpoint isolation).
+- **Checkpoint resume & long-term memory**: preserves `current_step`, mutation/verify/reflect markers, `stats`, and `fact_log`; loads `AGENTS.md` (or `CLAUDE.md`) and keyword-matched lines from `MEMORY.md`.
+- **Great DX**: `--doctor`, `--init`, `--chat` interactive REPL, `--output-format json`, live event stream (`@@think`/`@@say`/`@@cmd`/`@@result`/`@@sys`), and atomic `status.json`.
+
+## Quick Start
+
+### 1. Start `llama-server`
+
+```bash
+# Linux / macOS
+./examples/start-llama-server.sh /path/to/Qwen3.5-35B-A3B.gguf
+
+# Windows PowerShell
+.\examples\start-llama-server.ps1 -ModelPath C:\models\Qwen3.5-35B-A3B.gguf
+```
+
+Key flags: `-fa on --jinja --reasoning-format deepseek --temp 0.6 --top-p 0.95 --top-k 20`.
+
+### 2. Run directly (no install) or install via `pip`
+
+```bash
+# Check server connectivity, auto-detected model, n_ctx, shells, and MCP tools
+python harness.py --doctor
+
+# Optional: scaffold ~/.qwen-harness/config.json
+python harness.py --init
+
+# Run a single task in the current repository
+python harness.py "Inspect the failing test and fix it"
+
+# Interactive multi-turn chat REPL
+python harness.py --chat
+
+# Fast mode (skip quality gate and critic for quick tasks)
+python harness.py --mode fast "Summarize src/main.py"
+
+# JSON output (answer + stats + token usage)
+python harness.py --output-format json "Explain the CLI arguments"
+
+# Optional: install globally as `qwen-harness` (still zero dependencies)
+pip install .
+```
+
+## Configuration
+
+Config lookup order:
+1. `--config <path>`
+2. `./qwen-harness.json`
+3. `~/.qwen-harness/config.json`
+4. `<harness_dir>/qwen-harness.json`
+5. Built-in defaults (`api_base=http://127.0.0.1:8080/v1`, `model=auto`, `write_root=.`, `think=high`, `quality.mode=strict`)
+
+See [config.example.json](config.example.json) (minimal) and [examples/config.full.json](examples/config.full.json) (remote SSH, read roots, MCP servers, A2A, custom shell commands, optional heavy-command wrapper).
+
+### Key Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `api_base` | `http://127.0.0.1:8080/v1` | llama.cpp / OpenAI-compatible base URL (`LLAMA_API_BASE` or `QWEN_API`) |
+| `api_key_env` / `api_key_file` | `LLAMA_API_KEY` | Optional API key (also checks `QWEN_API_KEY`, `OPENAI_API_KEY`). Empty env falls back to file. |
+| `model` | `auto` | Auto-detected from `/v1/models` when `"auto"` |
+| `write_root` | `.` | Sandbox root for writes/edits |
+| `read_roots` | `{}` | Optional read-only path aliases (e.g. `{"docs": "~/docs"}` → `docs:README.md`) |
+| `think` | `high` | `off` / `low` / `med` / `high` (`allow_think_override: false` locks it) |
+| `default_shell` | `auto` | Windows: `fastsh` → `pwsh` → `powershell` → `direct`; Unix: `bash` → `sh` → `direct` |
+| `quality.mode` | `strict` | `strict` / `standard` / `fast` |
+| `context.n_ctx` | `0` | `0` = auto-detect from llama.cpp `/props` (fallback `65536`) |
+| `context.mask_at_tokens` | `0` | `0` = 72% of usable prompt budget (`n_ctx - max_tokens`) |
+| `context.compact_at_tokens` | `0` | `0` = 88% of usable prompt budget |
+| `remote` | `{}` | Optional SSH host, roots, `env_file`, `heavy_command_wrapper`, `heavy_commands` |
+| `mcp_servers` | `{}` | HTTP+SSE (`url`) or stdio (`command`) MCP servers (`mcp__<server>__<tool>`) |
+| `a2a` | `{}` | Optional A2A endpoint (`url`, `token_env`/`token_file`) |
+
+## Built-in Tools
+
+- **Local** (always enabled): `todo`, `note`, `list_dir`, `read_file`, `grep`, `write_file`, `edit_file`, `run_command`, `git`, `git_commit`, `memory_append`
+- **Remote** (enabled when `remote.host` is set): `remote_exec`, `remote_read`, `remote_grep`, `remote_write`, `remote_edit`
+- **A2A** (enabled when `a2a.url` is set): `a2a_send`, `a2a_get`, `a2a_card`
+- **MCP** (dynamic): `mcp__<server>__<tool>`
+
+## MCP & A2A Examples
+
+Test the bundled zero-dependency stdio MCP echo server:
+
+```bash
+python harness.py --config examples/config.full.json --doctor
+```
+
+Run the optional A2A JSON-RPC server (disabled by default):
+
+```bash
+export A2A_SERVER_TOKEN="change-me"
+python harness.py --a2a-server 8787
+# GET  http://127.0.0.1:8787/.well-known/agent-card.json
+# POST http://127.0.0.1:8787/a2a  (methods: message/send, tasks/get)
+```
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Includes a mock `llama-server` end-to-end test, real stdio MCP round-trip test, A2A server auth/error tests, context scaling & hysteresis masking tests, checkpoint gate-preservation test, stdlib-only import audit, and private-data leak check.
+
+## Limitations
+
+- Designed around single-slot or low-concurrency local `llama-server` instances (A2A server serializes agent execution while keeping `tasks/get` and agent-card responsive).
+- MCP resources/prompts/sampling and A2A SSE streaming are not yet implemented.
+- Non-Python edits skip AST syntax checking (they still get `difflib` anchor recovery and single-occurrence safety).
+
+## References
+
+- Yao et al. (2023), *ReAct*
+- Shinn et al. (2023), *Reflexion* ([arXiv:2303.11366](https://arxiv.org/abs/2303.11366))
+- Yang et al. (2024), *SWE-agent* (Agent-Computer Interfaces)
+- Anthropic (2024–2025), *Building Effective Agents*, *Effective Context Engineering*, *Effective Harnesses for Long-Running Agents*
+- JetBrains Research / TUM (2025), *The Complexity Trap* ([arXiv:2508.21433](https://arxiv.org/abs/2508.21433))
+- *TokenPilot* / *Contexture* / *Beyond Token Savings* (2026)
+
+## License
+
+[MIT](LICENSE)

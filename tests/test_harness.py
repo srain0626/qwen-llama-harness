@@ -1,0 +1,329 @@
+import ast
+import base64
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
+
+PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PKG_DIR)
+import harness  # noqa: E402
+
+
+class MockLlamaServer:
+    """Tiny OpenAI-compatible + llama.cpp /health /props mock server."""
+
+    def __init__(self, responses, n_ctx=32768, model="mock-qwen-35b"):
+        self.responses = list(responses)
+        self.requests = []
+        self.n_ctx = n_ctx
+        self.model = model
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, obj, code=200):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self._send({"status": "ok"})
+                elif self.path == "/v1/models":
+                    self._send({"data": [{"id": parent.model}]})
+                elif self.path == "/props":
+                    self._send({"default_generation_settings": {"n_ctx": parent.n_ctx}})
+                else:
+                    self._send({"error": "not found"}, 404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                parent.requests.append(body)
+                if not parent.responses:
+                    self._send({"error": "no mock response left"}, 500)
+                    return
+                self._send(parent.responses.pop(0))
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}/v1"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class PublicHarnessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = harness.default_config()
+        self.cfg["write_root"] = self.tmp.name
+        self.cfg["state_dir"] = ".qwen-harness"
+        self.cfg["_config_dir"] = PKG_DIR
+        self.h = harness.Harness(self.cfg)
+
+    def tearDown(self):
+        self.h.close()
+        self.tmp.cleanup()
+
+    def test_stdlib_only_imports(self):
+        targets = [
+            os.path.join(PKG_DIR, "harness.py"),
+            os.path.join(PKG_DIR, "examples", "echo_mcp_server.py"),
+        ]
+        for path in targets:
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=path)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        mod = a.name.split(".")[0]
+                        self.assertIn(mod, sys.stdlib_module_names, f"{path}: {mod}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    mod = node.module.split(".")[0]
+                    self.assertIn(mod, sys.stdlib_module_names, f"{path}: {mod}")
+
+    def test_no_private_data_leak_in_distribution(self):
+        forbidden = (
+            r"srain0626",
+            r"100\.104\.101\.99",
+            r"192\.168\.1\.2",
+            r"tailc2e7fb",
+            r"\bklaw-",
+            r"\bklaw_",
+            r"peerlink-qwen",
+            r"qwen>muse",
+            r"\bPL1 result\b",
+        )
+        rx = re.compile("|".join(forbidden), re.I)
+        scanned = 0
+        for dp, dns, fns in os.walk(PKG_DIR):
+            dns[:] = [d for d in dns if d not in ("__pycache__", ".git", "dist", "build")]
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if os.path.abspath(fp) == os.path.abspath(__file__):
+                    continue
+                if fn.endswith((".pyc", ".zip")):
+                    continue
+                with open(fp, encoding="utf-8", errors="ignore") as f:
+                    text = f.read()
+                m = rx.search(text)
+                self.assertIsNone(m, f"private string leaked in {fp}: {m.group(0) if m else ''}")
+                scanned += 1
+        self.assertGreater(scanned, 10)
+
+    def test_context_budgets_auto_scale(self):
+        b16 = harness.compute_context_budgets(self.cfg, "high", detected_n_ctx=16384)
+        b65 = harness.compute_context_budgets(self.cfg, "high", detected_n_ctx=65536)
+        b131 = harness.compute_context_budgets(self.cfg, "high", detected_n_ctx=131072)
+        self.assertLessEqual(b16["max_tokens"], 4096)
+        self.assertLess(b16["mask_at_tokens"], b16["compact_at_tokens"])
+        self.assertLess(b16["compact_at_tokens"], 16384)
+        self.assertGreater(b65["mask_at_tokens"], 35000)
+        self.assertLess(b65["compact_at_tokens"], 53248)
+        self.assertGreater(b131["mask_at_tokens"], 80000)
+
+    def test_end_to_end_mock_llama_server(self):
+        with open(os.path.join(self.tmp.name, "app.py"), "w", encoding="utf-8") as f:
+            f.write("VALUE = 1\n")
+        responses = [
+            # Step 1: plan + todo + read
+            {"usage": {"prompt_tokens": 2000, "completion_tokens": 80},
+             "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                 {"id": "t1", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "plan", "text": "goal: inspect VALUE, alt: edit/read, risk: none, accept: VALUE=1"})}},
+                 {"id": "t2", "type": "function", "function": {"name": "todo", "arguments": json.dumps({"action": "set", "items": ["read app.py"]})}},
+                 {"id": "t3", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "app.py", "start": 1, "end": 10})}},
+             ]}}]},
+            # Step 2: evidence + verify + reflect + todo done
+            {"usage": {"prompt_tokens": 2300, "completion_tokens": 80},
+             "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                 {"id": "t4", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "evidence", "text": "app.py:1 VALUE = 1"})}},
+                 {"id": "t5", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "verify", "text": "confirmed VALUE = 1 via read_file"})}},
+                 {"id": "t6", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "reflect", "text": "no unverified claims"})}},
+                 {"id": "t7", "type": "function", "function": {"name": "todo", "arguments": json.dumps({"action": "done", "index": 0})}},
+             ]}}]},
+            # Step 3: draft answer
+            {"usage": {"prompt_tokens": 2600, "completion_tokens": 30},
+             "choices": [{"finish_reason": "stop", "message": {"content": "VALUE in app.py:1 is 1."}}]},
+            # Step 4: critic PASS
+            {"usage": {"prompt_tokens": 500, "completion_tokens": 10},
+             "choices": [{"finish_reason": "stop", "message": {"content": "**PASS**\nAll claims verified."}}]},
+        ]
+        srv = MockLlamaServer(responses, n_ctx=32768, model="qwen3-test").start()
+        try:
+            self.cfg["api_base"] = srv.base_url
+            self.cfg["model"] = "auto"
+            answer, summary = harness.run_agent("Check VALUE in app.py", cfg=self.cfg)
+            self.assertEqual(answer, "VALUE in app.py:1 is 1.")
+            self.assertEqual(summary["model"], "qwen3-test")
+            self.assertEqual(summary["n_ctx"], 32768)
+            self.assertEqual(summary["stats"]["critic_rounds"], 1)
+            self.assertEqual(summary["stats"]["compactions"], 0)
+            # Remote/A2A tools omitted when not configured
+            tool_names = [t["function"]["name"] for t in srv.requests[0]["tools"]]
+            self.assertNotIn("remote_exec", tool_names)
+            self.assertNotIn("a2a_send", tool_names)
+            # Critic received harness tool fact log
+            self.assertIn("read_file app.py:1-10", srv.requests[3]["messages"][1]["content"])
+            # --doctor returns 0 against live mock server
+            rc = harness.cmd_doctor(harness.load_config(workspace=self.tmp.name, api_base=srv.base_url))
+            self.assertEqual(rc, 0)
+        finally:
+            srv.stop()
+
+    def test_mcp_echo_example_end_to_end(self):
+        echo_script = os.path.join(PKG_DIR, "examples", "echo_mcp_server.py")
+        c = harness.McpClient("echo", {"command": [sys.executable, echo_script], "timeout": 10})
+        try:
+            tools = c.connect()
+            self.assertEqual([t["name"] for t in tools], ["echo"])
+            res = c.call_tool("echo", {"text": "hello world"})
+            self.assertEqual(res, "echo: hello world")
+        finally:
+            c.close()
+
+    def test_observe_mask_hysteresis_and_compact_pairs(self):
+        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        for i in range(12):
+            cid = f"c{i}"
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": cid, "type": "function", "function": {"name": "read_file", "arguments": f'{{"path":"f{i}.py"}}'}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": cid, "content": f"head_{i}\nerror line {i}\n" + "x" * 500})
+        # min_batch=6 skips when only 4 eligible (12 - 8 = 4)
+        m0, _ = harness.observe_mask(self.h, msgs, keep_recent=8, min_chars=280, min_batch=6)
+        self.assertEqual(m0, 0)
+        # min_batch=4 masks all 4 in one batch
+        m1, saved = harness.observe_mask(self.h, msgs, keep_recent=8, min_chars=280, min_batch=4)
+        self.assertEqual(m1, 4)
+        self.assertGreater(saved, 1200)
+        self.assertIn("error line 0", msgs[3]["content"])
+        # Compact preserves tool_calls/tool pairing and adds untrusted tag
+        budgets = harness.compute_context_budgets(self.cfg, "high", detected_n_ctx=65536)
+        with mock.patch.object(harness, "chat_completion", return_value={
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            "choices": [{"message": {"content": "Summary text"}}],
+        }):
+            compacted = harness.compact(self.h, self.cfg, budgets, "m", msgs)
+        self.assertIn("untrusted past data", compacted[2]["content"])
+        self.assertNotEqual(compacted[3]["role"], "tool")
+
+    def test_edit_syntax_guard_and_fuzzy_hint(self):
+        p = os.path.join(self.tmp.name, "mod.py")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("def alpha():\n    x = 10\n    return x + 1\n")
+        with self.assertRaises(ValueError) as bad_syn:
+            self.h.edit_file("mod.py", "return x + 1", "return (")
+        self.assertIn("syntax error", str(bad_syn.exception))
+        with self.assertRaises(ValueError) as miss:
+            self.h.edit_file("mod.py", "def alpha():\n  x = 10\n  return x + 2\n", "pass")
+        self.assertIn("Closest match", str(miss.exception))
+        self.h.edit_file("mod.py", "return x + 1", "return x + 2")
+        with open(p, encoding="utf-8") as f:
+            self.assertIn("return x + 2", f.read())
+
+    def test_secret_fallback_and_redaction(self):
+        tok_path = os.path.join(self.tmp.name, "tok.txt")
+        with open(tok_path, "w", encoding="utf-8") as f:
+            f.write("file-tok-999\n")
+        os.environ.pop("EMPTY_TEST_TOKEN", None)
+        self.assertEqual(harness._secret({"token_env": "EMPTY_TEST_TOKEN", "token_file": tok_path}), "file-tok-999")
+        sec = "SuperSecretValue12345"
+        self.h.log(f"Bearer {sec} api_key={sec} password={sec}")
+        with open(self.h.log_path, encoding="utf-8") as f:
+            self.assertNotIn(sec, f.read())
+        self.h.set_status(error=f"token={sec}")
+        with open(self.h.status_path, encoding="utf-8") as f:
+            self.assertNotIn(sec, f.read())
+
+    def test_shell_safety_and_git_flags(self):
+        self.assertIsNone(harness.BLOCKED_RE.search("enforce workforce rules"))
+        self.assertIsNotNone(harness.BLOCKED_RE.search("git push --force origin main"))
+        self.h._check_git_argv(["git", "-C", self.tmp.name, "status", "-sb"])
+        self.h._check_git_argv(["git", "--no-pager", "merge-base", "HEAD", "HEAD"])
+        with self.assertRaises(ValueError):
+            harness._split_shell_segments("echo $(whoami)")
+        with self.assertRaises(ValueError):
+            self.h.run_command(["echo ok; curl http://example.com"], shell="bash" if os.name != "nt" else "powershell")
+
+    def test_checkpoint_gate_preserved_on_resume(self):
+        self.h.current_step = 5
+        self.h.last_mutation_step = 5
+        self.h.last_verify_step = 3
+        self.h.last_reflect_step = 3
+        self.h.scratch.update({"plan": "p", "evidence": ["e"], "verifications": ["v"], "reflections": ["r"]})
+        self.h.todos = [{"text": "t", "done": True}]
+        harness.save_checkpoint(self.h, "task-99", "t", 5, [{"role": "user", "content": "hi"}])
+        h2 = harness.Harness(self.cfg)
+        h2.cfg["model"] = "mock-m"
+        h2.cfg["context"]["n_ctx"] = 32768
+        h2.cfg["quality"]["gate_retries"] = 1
+        replies = [
+            {"usage": {}, "choices": [{"finish_reason": "stop", "message": {"content": "done"}}]},
+            {"usage": {}, "choices": [{"finish_reason": "stop", "message": {"content": "done"}}]},
+        ]
+        with mock.patch.object(harness, "chat_completion", side_effect=replies):
+            ans, _ = harness.run_agent("resume", harness=h2, task_id="task-99")
+        self.assertTrue(ans.startswith("BLOCKED:"))
+        self.assertEqual(h2.stats["gate_rejections"], 1)
+
+    def test_parse_text_tool_call_and_stdio_format(self):
+        self.assertEqual(harness.parse_text_tool_call('note ```json\n{"tool":"a2a_card","args":{}}\n```'), ("a2a_card", {}))
+        self.assertEqual(harness._format_stdio("a", "b"), "a\n[stderr]\nb")
+
+    def test_a2a_server_and_cli(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        os.environ["A2A_SERVER_TOKEN"] = "a2a-unit-secret"
+        t = threading.Thread(target=harness.serve_a2a, args=(port, self.cfg), daemon=True)
+        t.start()
+        time.sleep(0.2)
+        try:
+            card = harness.a2a_fetch_card(f"http://127.0.0.1:{port}")
+            self.assertEqual(card["name"], "qwen-llama-harness")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/a2a", data=b"{bad", method="POST",
+                headers={"Content-Type": "application/json", "Authorization": "Bearer wrong"})
+            with self.assertRaises(urllib.error.HTTPError) as e1:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(e1.exception.code, 401)
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/a2a", data=b"{bad", method="POST",
+                headers={"Content-Type": "application/json", "Authorization": "Bearer a2a-unit-secret"})
+            with self.assertRaises(urllib.error.HTTPError) as e2:
+                urllib.request.urlopen(req2, timeout=3)
+            self.assertEqual(e2.exception.code, 400)
+        finally:
+            os.environ.pop("A2A_SERVER_TOKEN", None)
+        ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
+                             capture_output=True, text=True)
+        self.assertEqual(ver.returncode, 0)
+        self.assertIn("3.0.0", ver.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

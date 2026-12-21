@@ -1,0 +1,26 @@
+{
+  "api_base": "http://127.0.0.1:8080/v1",
+  "api_key_env": "LLAMA_API_KEY",
+  "model": "auto",
+  "write_root": ".",
+  "max_steps": 48,
+  "think": "high",
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "default_shell": "auto",
+  "quality": {
+    "mode": "strict",
+    "critic_rounds": 2,
+    "gate_retries": 6,
+    "reflect_every": 10
+  },
+  "context": {
+    "n_ctx": 0,
+    "mask_at_tokens": 0,
+    "compact_at_tokens": 0,
+    "mask_keep_recent": 8,
+    "mask_min_batch": 6,
+    "mask_min_chars": 280
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "api_base": "http://127.0.0.1:8080/v1",
+  "api_key_env": "LLAMA_API_KEY",
+  "api_key_file": "",
+  "model": "auto",
+  "write_root": ".",
+  "read_roots": {
+    "docs": "~/my-docs"
+  },
+  "max_steps": 48,
+  "think": "high",
+  "allow_think_override": true,
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "timeout_s": 600,
+  "default_shell": "auto",
+  "extra_allowed_commands": [],
+  "extra_git_subcommands": [],
+  "commit_trailer": "Agent: qwen-llama-harness/3.0.0\nVerified-By: harness tool run",
+  "system_prompt_append": "",
+  "state_dir": ".qwen-harness",
+  "status_file": "",
+  "live_file": "",
+  "quality": {
+    "mode": "strict",
+    "critic_rounds": 2,
+    "gate_retries": 6,
+    "reflect_every": 10
+  },
+  "context": {
+    "n_ctx": 0,
+    "mask_at_tokens": 0,
+    "compact_at_tokens": 0,
+    "mask_keep_recent": 8,
+    "mask_min_batch": 6,
+    "mask_min_chars": 280
+  },
+  "remote": {
+    "host": "user@devbox.example",
+    "ssh": "ssh",
+    "key_file": "~/.ssh/id_ed25519",
+    "root": "/home/user/workspace",
+    "write_roots": ["/home/user/projects"],
+    "read_roots": ["/home/user/shared-repos"],
+    "env_file": ".env",
+    "extra_allowed_commands": [],
+    "heavy_command_wrapper": "",
+    "heavy_commands": []
+  },
+  "mcp_servers": {
+    "echo": {
+      "command": ["python", "examples/echo_mcp_server.py"],
+      "timeout": 30
+    },
+    "remote_http": {
+      "url": "https://mcp.example.com/mcp",
+      "token_env": "MCP_TOKEN",
+      "token_file": ""
+    }
+  },
+  "a2a": {
+    "url": "https://a2a.example.com",
+    "token_env": "A2A_TOKEN",
+    "token_file": ""
+  }
+}

@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.qwen-harness/
+*.log
+*.bak*
+.env
+*token*.txt
+*api-key*
+qwen-harness.json
