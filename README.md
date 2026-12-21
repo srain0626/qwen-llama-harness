@@ -29,7 +29,7 @@ An ultra-lightweight, **zero-dependency** (Python standard library only) agent h
 - **MCP & A2A ready**:
   - MCP client supporting Streamable HTTP (+SSE) and stdio (with read timeouts, `isError` handling, and clean shutdown).
   - A2A client (`a2a_send`, `a2a_get`, `a2a_card`) and optional A2A JSON-RPC server (`--a2a-server <port>`, `ThreadingHTTPServer`, constant-time Bearer auth, per-task checkpoint isolation).
-- **Checkpoint resume & long-term memory**: preserves `current_step`, mutation/verify/reflect markers, `stats`, and `fact_log`; loads `AGENTS.md` (or `CLAUDE.md`) and keyword-matched lines from `MEMORY.md`.
+- **Seamless mid-task update resume (`checkpoint_schema: 2`)**: saves redacted full conversation `messages`, `read_records`, `seen_calls`, retry counters, and token calibration after every tool call, gate rejection, and critic revision. Automatically repairs dangling `tool_calls` if killed mid-batch, ignores already-completed checkpoints, and gracefully falls back to summary resume for legacy checkpoints.
 - **Great DX**: `--doctor`, `--init`, `--chat` interactive REPL, `--output-format json`, live event stream (`@@think`/`@@say`/`@@cmd`/`@@result`/`@@sys`), and atomic `status.json`.
 
 ## Quick Start

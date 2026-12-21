@@ -48,7 +48,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -543,7 +543,7 @@ class Harness:
             "parse_failures": 0, "compactions": 0, "mask_events": 0,
             "mask_saved_chars": 0, "dedup_hits": 0, "prompt_tokens": 0,
             "completion_tokens": 0, "gate_rejections": 0, "critic_rounds": 0,
-            "critic_revisions": 0, "notes": 0,
+            "critic_revisions": 0, "notes": 0, "resumes": 0,
         }
         self.status = {
             "version": VERSION, "state": "idle", "task_id": None, "title": "",
@@ -1594,16 +1594,69 @@ def compact(h: Harness, cfg: dict, budgets: dict, model: str,
                     f"[Todos] {json.dumps(h.todos, ensure_ascii=False)}"}] + tail
 
 
-def save_checkpoint(h: Harness, task_id, title: str, step: int, messages: list[dict]) -> None:
+def _repair_dangling_tool_calls(messages: list[dict]) -> int:
+    """If an update/restart interrupted a tool-call batch, synthesize stub tool
+    responses so the next API call never fails with a protocol error."""
+    repaired = 0
+    out: list[dict] = []
+    i, n = 0, len(messages)
+    while i < n:
+        m = messages[i]
+        out.append(m)
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            expected = [str(tc.get("id") or "") for tc in m["tool_calls"]]
+            j = i + 1
+            seen_ids: set[str] = set()
+            while j < n and messages[j].get("role") == "tool":
+                seen_ids.add(str(messages[j].get("tool_call_id") or ""))
+                out.append(messages[j])
+                j += 1
+            for tid in expected:
+                if tid not in seen_ids:
+                    out.append({
+                        "role": "tool",
+                        "tool_call_id": tid,
+                        "content": "[interrupted by update/restart before tool completed; re-run if needed]",
+                    })
+                    repaired += 1
+            i = j
+            continue
+        i += 1
+    messages[:] = out
+    return repaired
+
+
+def save_checkpoint(h: Harness, task_id, title: str, step: int,
+                    messages: list[dict], *, runtime: dict | None = None,
+                    completed: bool = False) -> None:
+    rt = runtime or {}
+    raw_reads = rt.get("read_records") or {}
+    ser_reads = [[list(k), list(v)] for k, v in raw_reads.items()]
     data = {
-        "version": VERSION, "task_id": task_id, "title": title, "step": step,
+        "checkpoint_schema": 2,
+        "version": VERSION,
+        "task_id": task_id,
+        "title": title,
+        "step": step,
         "current_step": h.current_step,
         "last_mutation_step": h.last_mutation_step,
         "last_verify_step": h.last_verify_step,
         "last_reflect_step": h.last_reflect_step,
-        "todos": h.todos, "stats": h.stats, "scratch": h.scratch,
+        "completed": bool(completed),
+        "todos": h.todos,
+        "stats": h.stats,
+        "scratch": h.scratch,
         "fact_log": h.fact_log,
-        "summary": _redact(str(messages[-1].get("content") or "")[:1000]),
+        "messages": _redact_obj(messages),
+        "seen_calls": rt.get("seen_calls") or {},
+        "read_records": ser_reads,
+        "parse_retries": int(rt.get("parse_retries") or 0),
+        "gate_retries": int(rt.get("gate_retries") or 0),
+        "empty_retries": int(rt.get("empty_retries") or 0),
+        "last_prompt_tokens": int(rt.get("last_prompt_tokens") or 0),
+        "last_sent_chars": int(rt.get("last_sent_chars") or 0),
+        "chars_per_tok": float(rt.get("chars_per_tok") or CHARS_PER_TOKEN),
+        "summary": _redact(str(messages[-1].get("content") or "")[:1000]) if messages else "",
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     try:
@@ -1717,12 +1770,19 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     gate_limit = int(quality.get("gate_retries", 6))
     critic_limit = 0 if q_mode == "fast" else int(quality.get("critic_rounds", 2))
     reflect_every = 0 if q_mode == "fast" else int(quality.get("reflect_every", 10))
-    resume, base_step = "", 0
+    resume, base_step, start_step = "", 0, 0
+    restored_messages: list[dict] | None = None
+    seen_calls: dict[str, int] = {}
+    read_records: dict[tuple, tuple[str, str]] = {}
+    parse_retries = gate_retries = empty_retries = 0
+    last_prompt_tokens = last_sent_chars = 0
+    chars_per_tok = CHARS_PER_TOKEN
+    resumed_mode = None
     if task_id and os.path.exists(h.checkpoint_path):
         try:
             with open(h.checkpoint_path, encoding="utf-8") as f:
                 old = json.load(f)
-            if old.get("task_id") == task_id:
+            if old.get("task_id") == task_id and not old.get("completed"):
                 h.todos = old.get("todos") or []
                 if isinstance(old.get("scratch"), dict):
                     h.scratch.update(old["scratch"])
@@ -1732,11 +1792,34 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     for k in h.stats:
                         if isinstance(old["stats"].get(k), int):
                             h.stats[k] = old["stats"][k]
+                h.stats["resumes"] = h.stats.get("resumes", 0) + 1
                 h.last_mutation_step = int(old.get("last_mutation_step") or 0)
                 h.last_verify_step = int(old.get("last_verify_step") or 0)
                 h.last_reflect_step = int(old.get("last_reflect_step") or 0)
-                base_step = int(old.get("current_step") or old.get("step") or 0)
-                resume = f"\n[Resume] Previous step {base_step}, summary: {old.get('summary')}"
+                if isinstance(old.get("messages"), list) and old["messages"]:
+                    restored_messages = [dict(m) for m in old["messages"] if isinstance(m, dict)]
+                    repaired_n = _repair_dangling_tool_calls(restored_messages)
+                    start_step = max(0, int(old.get("step") or 0))
+                    base_step = max(0, int(old.get("current_step") or start_step) - start_step)
+                    if isinstance(old.get("seen_calls"), dict):
+                        seen_calls = {str(k): int(v) for k, v in old["seen_calls"].items()}
+                    if isinstance(old.get("read_records"), list):
+                        for pair in old["read_records"]:
+                            if (isinstance(pair, list) and len(pair) == 2
+                                    and isinstance(pair[0], list) and len(pair[0]) == 4
+                                    and isinstance(pair[1], list) and len(pair[1]) == 2):
+                                read_records[tuple(pair[0])] = (str(pair[1][0]), str(pair[1][1]))
+                    parse_retries = int(old.get("parse_retries") or 0)
+                    gate_retries = int(old.get("gate_retries") or 0)
+                    empty_retries = int(old.get("empty_retries") or 0)
+                    last_prompt_tokens = int(old.get("last_prompt_tokens") or 0)
+                    last_sent_chars = int(old.get("last_sent_chars") or 0)
+                    chars_per_tok = max(1.8, min(5.0, float(old.get("chars_per_tok") or CHARS_PER_TOKEN)))
+                    resumed_mode = f"full-trajectory (msgs={len(restored_messages)}, repaired={repaired_n})"
+                else:
+                    base_step = int(old.get("current_step") or old.get("step") or 0)
+                    resume = f"\n[Resume] Previous step {base_step}, summary: {old.get('summary')}"
+                    resumed_mode = f"summary (base_step={base_step})"
         except (OSError, ValueError):
             pass
 
@@ -1749,7 +1832,11 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         + (f"\n\n{extra_sys}" if extra_sys else "")
         + ("\n\n" + h.memory_text(task) if h.memory_text(task) else "")
     )
-    if conversation_messages is not None:
+    if restored_messages is not None and conversation_messages is None:
+        messages = restored_messages
+        if not messages or messages[0].get("role") != "system":
+            messages.insert(0, {"role": "system", "content": sys_content})
+    elif conversation_messages is not None:
         messages = conversation_messages
         if not messages:
             messages.append({"role": "system", "content": sys_content})
@@ -1763,22 +1850,27 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         atomic_write(h.live_path, header or f"# qwen-llama-harness v{VERSION} model={model} think={chosen_think} n_ctx={budgets['n_ctx']}\n")
     except OSError:
         pass
+    if resumed_mode:
+        h.event("sys", "resume", f"task={task_id} step={start_step}/{max_steps} mode={resumed_mode}")
     h.set_status(
         state="running", task_id=task_id, title=title or task[:80],
-        phase="thinking", step=0, max_steps=max_steps, model=model,
+        phase="resumed" if resumed_mode else "thinking",
+        step=start_step, max_steps=max_steps, model=model,
         n_ctx=budgets["n_ctx"], started_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
         recent_tools=[], error=None,
     )
 
-    seen_calls: dict[str, int] = {}
-    read_records: dict[tuple, tuple[str, str]] = {}
-    parse_retries = gate_retries = empty_retries = 0
-    last_prompt_tokens = last_sent_chars = 0
-    chars_per_tok = CHARS_PER_TOKEN
+    def _runtime() -> dict:
+        return {
+            "seen_calls": seen_calls, "read_records": read_records,
+            "parse_retries": parse_retries, "gate_retries": gate_retries,
+            "empty_retries": empty_retries, "last_prompt_tokens": last_prompt_tokens,
+            "last_sent_chars": last_sent_chars, "chars_per_tok": chars_per_tok,
+        }
 
     def _finish(state_label: str, phase: str, answer: str, step: int) -> tuple[str, dict]:
         h.set_status(state=state_label, phase=phase)
-        save_checkpoint(h, task_id, title, step, messages)
+        save_checkpoint(h, task_id, title, step, messages, runtime=_runtime(), completed=True)
         return answer, {
             "state": state_label, "phase": phase, "model": model,
             "n_ctx": budgets["n_ctx"], "steps": step,
@@ -1789,7 +1881,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     try:
         tool_schemas = h.active_tool_schemas()
         schema_chars = len(json.dumps(tool_schemas, ensure_ascii=False))
-        for step in range(1, max_steps + 1):
+        for step in range(start_step + 1, max_steps + 1):
             h.current_step = base_step + step
             if reflect_every and step > 1 and step % reflect_every == 0:
                 messages.append({"role": "user", "content":
@@ -1869,6 +1961,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                          "[Quality Gate] Cannot accept final answer yet. Missing:\n- "
                                          + "\n- ".join(gaps)
                                          + "\nVerify with tools, update your ledger, then answer again."})
+                        save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
                         continue
                     if gaps:
                         return _finish("done", "quality-gate-unmet",
@@ -1881,6 +1974,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                             messages.append({"role": "user", "content":
                                              "[Evaluator Critique]\n" + critique
                                              + "\nAddress these points with tools, update your ledger, and revise."})
+                            save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
                             continue
                     if conversation_messages is not None:
                         messages.append({"role": "assistant", "content": draft})
@@ -1931,7 +2025,8 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 if attempt == 3:
                     result += "\n[Warning] Identical call repeated 3 times. Change direction."
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
-            save_checkpoint(h, task_id, title, step, messages)
+                save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
+            save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
         return _finish("done", "max-steps",
                        f"BLOCKED: max steps ({max_steps}) exceeded. Todos: {json.dumps(h.todos, ensure_ascii=False)[:300]}",
                        max_steps)

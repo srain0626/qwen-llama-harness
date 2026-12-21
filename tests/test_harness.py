@@ -322,7 +322,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.1.0", ver.stdout)
+        self.assertIn("3.2.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -363,6 +363,75 @@ class PublicHarnessTests(unittest.TestCase):
             self.assertIn("/opt/bin/mytool status", captured["cmd"])
         finally:
             h.close()
+
+    def test_full_trajectory_checkpoint_resume_and_dangling_repair(self):
+        # 1. Interrupted mid-tool-call batch: t2 has no tool response yet
+        secret = "SecretInsideCheckpoint999"
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"a.py"}'}},
+                {"id": "t2", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"b.py"}'}},
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "content": f"Bearer {secret} content of a.py"},
+        ]
+        self.h.current_step = 3
+        self.h.todos = [{"text": "inspect", "done": True}]
+        self.h.scratch.update({"plan": "p", "evidence": ["e"], "verifications": ["v"], "reflections": ["r"]})
+        self.h.last_verify_step = 3
+        self.h.last_reflect_step = 3
+        harness.save_checkpoint(
+            self.h, "tid-resume", "title", 3, msgs,
+            runtime={
+                "seen_calls": {"read_file{\"path\": \"a.py\"}": 1},
+                "read_records": {("read_file", "a.py", 1, 200): ("t1", "deadbeef1234")},
+                "last_prompt_tokens": 4500, "last_sent_chars": 13500, "chars_per_tok": 3.0,
+                "gate_retries": 1, "parse_retries": 0, "empty_retries": 0,
+            },
+            completed=False,
+        )
+        # Verify secret redacted in checkpoint file
+        with open(self.h.checkpoint_path, encoding="utf-8") as f:
+            raw_ckpt = f.read()
+        self.assertNotIn(secret, raw_ckpt)
+        # Resume in a brand new Harness instance (simulating update/restart)
+        h2 = harness.Harness(self.cfg)
+        h2.cfg["model"] = "mock-m"
+        h2.cfg["context"]["n_ctx"] = 32768
+        seen_reqs = []
+
+        def fake_chat(cfg, budgets, model, messages, tools=True, tool_schemas=None, temperature=None):
+            seen_reqs.append(list(messages))
+            if tools:
+                return {"usage": {"prompt_tokens": 4600, "completion_tokens": 20},
+                        "choices": [{"finish_reason": "stop", "message": {"content": "resumed OK"}}]}
+            return {"usage": {"prompt_tokens": 400, "completion_tokens": 10},
+                    "choices": [{"finish_reason": "stop", "message": {"content": "PASS"}}]}
+
+        with mock.patch.object(harness, "chat_completion", side_effect=fake_chat):
+            ans, summary = harness.run_agent("task", harness=h2, task_id="tid-resume")
+        self.assertEqual(ans, "resumed OK")
+        self.assertEqual(summary["steps"], 4)  # continued from step 3 -> 4!
+        self.assertEqual(summary["stats"]["resumes"], 1)
+        # Dangling tool call t2 was synthesized cleanly
+        tool_ids = [m.get("tool_call_id") for m in seen_reqs[0] if m.get("role") == "tool"]
+        self.assertEqual(tool_ids, ["t1", "t2"])
+        self.assertIn("interrupted by update/restart", seen_reqs[0][4]["content"])
+        # Checkpoint is now marked completed and will NOT resurrect on same task_id
+        with open(h2.checkpoint_path, encoding="utf-8") as f:
+            self.assertTrue(json.load(f)["completed"])
+        h3 = harness.Harness(self.cfg)
+        h3.cfg["model"] = "mock-m"
+        h3.cfg["context"]["n_ctx"] = 32768
+        with mock.patch.object(harness, "chat_completion", return_value={
+            "usage": {}, "choices": [{"finish_reason": "stop", "message": {"content": "fresh"}}]
+        }):
+            h3.cfg["quality"]["mode"] = "fast"
+            ans3, sum3 = harness.run_agent("brand new", harness=h3, task_id="tid-resume")
+        self.assertEqual(ans3, "fresh")
+        self.assertEqual(sum3["stats"]["resumes"], 0)
+        self.assertEqual(sum3["steps"], 1)
 
 
 if __name__ == "__main__":
