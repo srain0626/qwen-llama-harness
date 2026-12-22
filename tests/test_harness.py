@@ -166,7 +166,7 @@ class PublicHarnessTests(unittest.TestCase):
              ]}}]},
             # Step 3: draft answer
             {"usage": {"prompt_tokens": 2600, "completion_tokens": 30},
-             "choices": [{"finish_reason": "stop", "message": {"content": "VALUE in app.py:1 is 1."}}]},
+             "choices": [{"finish_reason": "stop", "message": {"content": "VALUE in app.py:1 is 1.\nhead: n/a\nverify: read_file app.py => VALUE = 1"}}]},
             # Step 4: critic PASS
             {"usage": {"prompt_tokens": 500, "completion_tokens": 10},
              "choices": [{"finish_reason": "stop", "message": {"content": "**PASS**\nAll claims verified."}}]},
@@ -176,7 +176,7 @@ class PublicHarnessTests(unittest.TestCase):
             self.cfg["api_base"] = srv.base_url
             self.cfg["model"] = "auto"
             answer, summary = harness.run_agent("Check VALUE in app.py", cfg=self.cfg)
-            self.assertEqual(answer, "VALUE in app.py:1 is 1.")
+            self.assertTrue(answer.startswith("VALUE in app.py:1 is 1."))
             self.assertEqual(summary["model"], "qwen3-test")
             self.assertEqual(summary["n_ctx"], 32768)
             self.assertEqual(summary["stats"]["critic_rounds"], 1)
@@ -322,7 +322,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.2.1", ver.stdout)
+        self.assertIn("3.3.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -405,13 +405,13 @@ class PublicHarnessTests(unittest.TestCase):
             seen_reqs.append(list(messages))
             if tools:
                 return {"usage": {"prompt_tokens": 4600, "completion_tokens": 20},
-                        "choices": [{"finish_reason": "stop", "message": {"content": "resumed OK"}}]}
+                        "choices": [{"finish_reason": "stop", "message": {"content": "resumed OK\nhead: n/a\nverify: checkpoint resume => resumed at step 4"}}]}
             return {"usage": {"prompt_tokens": 400, "completion_tokens": 10},
                     "choices": [{"finish_reason": "stop", "message": {"content": "PASS"}}]}
 
         with mock.patch.object(harness, "chat_completion", side_effect=fake_chat):
             ans, summary = harness.run_agent("task", harness=h2, task_id="tid-resume")
-        self.assertEqual(ans, "resumed OK")
+        self.assertTrue(ans.startswith("resumed OK"))
         self.assertEqual(summary["steps"], 4)  # continued from step 3 -> 4!
         self.assertEqual(summary["stats"]["resumes"], 1)
         # Dangling tool call t2 was synthesized cleanly
@@ -472,6 +472,151 @@ class PublicHarnessTests(unittest.TestCase):
                     self.assertEqual(h2.live_path, os.path.join(fake_home, "env-dash", "l.txt"))
                 finally:
                     h2.close()
+
+
+    def test_tier_classification_and_budget_resolution(self):
+        self.assertEqual(harness.classify_task_tier("전수 스캔해서 목록 요약"), "scan")
+        self.assertEqual(harness.classify_task_tier("전수 감사로 검증"), "verify")
+        self.assertEqual(harness.classify_task_tier("fix the failing test"), "fix")
+        self.assertEqual(harness.classify_task_tier("explain this module"), "standard")
+        cfg = harness.default_config()
+        self.assertEqual(harness.resolve_step_budget(cfg, "scan the repo"), ("scan", 32))
+        self.assertEqual(harness.resolve_step_budget(cfg, "verify the PR"), ("verify", 96))
+        self.assertEqual(harness.resolve_step_budget(cfg, "anything", "fix"), ("fix", 96))
+        # Legacy default 48 in old configs must not cap tiered budgets.
+        cfg["max_steps"] = 48
+        self.assertEqual(harness.resolve_step_budget(cfg, "verify the PR"), ("verify", 96))
+        # Explicit non-default cap is respected.
+        cfg["max_steps"] = 10
+        self.assertEqual(harness.resolve_step_budget(cfg, "verify the PR"), ("verify", 10))
+
+    def test_evidence_field_gate(self):
+        gaps = harness.evidence_field_gaps("all done, trust me")
+        self.assertEqual(len(gaps), 2)
+        ok = "done\nhead: abc1234\nverify: pytest -q => 23 passed"
+        self.assertEqual(harness.evidence_field_gaps(ok), [])
+        ok_na = "done\nhead: n/a\nverify: read_file app.py => VALUE = 1"
+        self.assertEqual(harness.evidence_field_gaps(ok_na), [])
+        # Unsubstantiated non-blocking finding is rejected.
+        bad_nb = ok + "\nnb: naming could be better"
+        self.assertTrue(any("without repro" in g
+                            for g in harness.evidence_field_gaps(bad_nb)))
+        # Finding with file:line or probe passes; blk:0 summary is not a finding.
+        good_nb = ok + "\nnb: naming at app.py:12 could be better\nblk:0 nb:1"
+        self.assertEqual(harness.evidence_field_gaps(good_nb), [])
+        good_probe = ok + "\nnon-blocking: slow path, probe exit=0 in 3.1s"
+        self.assertEqual(harness.evidence_field_gaps(good_probe), [])
+
+    def _mock_tool_reply(self, name, args, cid):
+        return {"usage": {}, "choices": [{"finish_reason": "tool_calls", "message": {
+            "tool_calls": [{"id": cid, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(args)}}]}}]}
+
+    def test_auto_resume_extends_budget_on_progress(self):
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        self.cfg["steps"] = {"tier": "standard", "tiers": {"standard": 2},
+                             "auto_resume_rounds": 2, "max_total_steps": 0}
+        replies = [
+            self._mock_tool_reply("note", {"kind": "evidence", "text": "evidence at a.py:1 shows VALUE assignment"}, "c1"),
+            self._mock_tool_reply("note", {"kind": "evidence", "text": "evidence at a.py:2 shows second assignment"}, "c2"),
+            {"usage": {}, "choices": [{"finish_reason": "stop",
+                                       "message": {"content": "finished after resume"}}]},
+        ]
+        with mock.patch.object(harness, "chat_completion", side_effect=replies):
+            ans, summary = harness.run_agent("long task", cfg=self.cfg)
+        self.assertEqual(ans, "finished after resume")
+        self.assertEqual(summary["auto_resumes"], 1)
+        self.assertEqual(summary["steps"], 3)
+        self.assertEqual(summary["step_tier"], "standard")
+
+    def test_auto_resume_stops_without_progress(self):
+        with open(os.path.join(self.tmp.name, "a.py"), "w") as f:
+            f.write("x=1\n")
+        with open(os.path.join(self.tmp.name, "b.py"), "w") as f:
+            f.write("y=2\n")
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        self.cfg["steps"] = {"tier": "standard", "tiers": {"standard": 2},
+                             "auto_resume_rounds": 3, "max_total_steps": 0}
+        replies = [
+            self._mock_tool_reply("read_file", {"path": "a.py"}, "c1"),
+            self._mock_tool_reply("read_file", {"path": "b.py"}, "c2"),
+            {"usage": {}, "choices": [{"finish_reason": "stop",
+                                       "message": {"content": "should not reach"}}]},
+        ]
+        with mock.patch.object(harness, "chat_completion", side_effect=replies) as mc:
+            ans, summary = harness.run_agent("spinning task", cfg=self.cfg)
+        self.assertTrue(ans.startswith("BLOCKED: step budget exhausted"))
+        self.assertEqual(summary["auto_resumes"], 0)
+        self.assertEqual(mc.call_count, 2)
+
+    def test_evidence_gate_markdown_negation_and_bypass(self):
+        md = "done\n- **head:** abc1234\n- **verify:** pytest -q => 23 passed"
+        self.assertEqual(harness.evidence_field_gaps(md), [])
+        neg = md + "\n차단 없음, 비차단 지적 없음\nblocking I/O is used here"
+        self.assertEqual(harness.evidence_field_gaps(neg), [])
+        tally = md + "\n결과 blk:0 nb:1 (아래 참조)"
+        self.assertEqual(harness.evidence_field_gaps(tally), [])
+        # Weak verify / probe-word-only findings are rejected.
+        self.assertTrue(harness.evidence_field_gaps(
+            "done\nhead: deadbee\nverify: abc => xy"))
+        self.assertTrue(any("without repro" in g for g in
+                            harness.evidence_field_gaps(md + "\nnb: slow, probe pending")))
+        # Mutated work cannot claim head n/a.
+        self.assertTrue(harness.evidence_field_gaps(
+            "done\nhead: n/a\nverify: pytest -q => 3 passed", mutated=True))
+
+    def test_progress_gaming_and_explicit_cap(self):
+        # One-char evidence notes do not qualify as progress.
+        self.h.note("evidence", "a")
+        self.h.note("evidence", "b")
+        self.assertEqual(harness.progress_snapshot(self.h)[1], 0)
+        self.h.note("evidence", "evidence at a.py:1 shows the assignment")
+        self.h.note("evidence", "evidence at a.py:1 shows the assignment")
+        self.assertEqual(harness.progress_snapshot(self.h)[1], 1)
+        # Explicit max_steps is a hard cap (no auto-resume extension).
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        self.cfg["max_steps"] = 2
+        replies = [
+            self._mock_tool_reply("note", {"kind": "evidence",
+                                           "text": "evidence at a.py:1 shows x value"}, "c1"),
+            self._mock_tool_reply("note", {"kind": "evidence",
+                                           "text": "evidence at a.py:2 shows y value"}, "c2"),
+            {"usage": {}, "choices": [{"finish_reason": "stop",
+                                       "message": {"content": "should not reach"}}]},
+        ]
+        with mock.patch.object(harness, "chat_completion", side_effect=replies) as mc:
+            ans, summary = harness.run_agent("capped task", cfg=self.cfg)
+        self.assertTrue(ans.startswith("BLOCKED: step budget exhausted"))
+        self.assertEqual(summary["auto_resumes"], 0)
+        self.assertEqual(mc.call_count, 2)
+        # Malformed steps config must not crash.
+        cfg2 = harness.default_config()
+        cfg2["steps"] = "bogus"
+        self.assertEqual(harness.resolve_step_budget(cfg2, "verify x"), ("verify", 96))
+
+    def test_auto_resume_round_limit(self):
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        self.cfg["steps"] = {"tier": "standard", "tiers": {"standard": 1},
+                             "auto_resume_rounds": 1, "max_total_steps": 0}
+        replies = [
+            self._mock_tool_reply("note", {"kind": "evidence", "text": "evidence at a.py:1 shows VALUE assignment"}, "c1"),
+            self._mock_tool_reply("note", {"kind": "evidence", "text": "evidence at a.py:2 shows second assignment"}, "c2"),
+            {"usage": {}, "choices": [{"finish_reason": "stop",
+                                       "message": {"content": "should not reach"}}]},
+        ]
+        with mock.patch.object(harness, "chat_completion", side_effect=replies) as mc:
+            ans, summary = harness.run_agent("endless task", cfg=self.cfg)
+        self.assertTrue(ans.startswith("BLOCKED: step budget exhausted"))
+        self.assertEqual(summary["auto_resumes"], 1)
+        self.assertEqual(mc.call_count, 2)
 
 
 if __name__ == "__main__":

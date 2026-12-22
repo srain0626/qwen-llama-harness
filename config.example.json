@@ -3,7 +3,7 @@
   "api_key_env": "LLAMA_API_KEY",
   "model": "auto",
   "write_root": ".",
-  "max_steps": 48,
+  "max_steps": 0,
   "think": "high",
   "temperature": 0.6,
   "top_p": 0.95,
@@ -13,7 +13,8 @@
     "mode": "strict",
     "critic_rounds": 2,
     "gate_retries": 6,
-    "reflect_every": 10
+    "reflect_every": 10,
+    "evidence_fields": true
   },
   "context": {
     "n_ctx": 0,
@@ -22,5 +23,16 @@
     "mask_keep_recent": 8,
     "mask_min_batch": 6,
     "mask_min_chars": 280
+  },
+  "steps": {
+    "tier": "auto",
+    "tiers": {
+      "scan": 32,
+      "standard": 64,
+      "verify": 96,
+      "fix": 96
+    },
+    "auto_resume_rounds": 3,
+    "max_total_steps": 0
   }
 }

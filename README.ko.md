@@ -23,6 +23,8 @@
   - `git -C <허용경로>`, `--no-pager`, 읽기 전용 서브커맨드 허용.
   - 로그·실시간 출력·상태 JSON·체크포인트 전체 비밀정보 마스킹.
   - Windows 콘솔 창 숨김(헤드리스) 및 OS별 기본 쉘 자동 선택(`fastsh` → `pwsh` → `powershell` / `bash` → `sh`).
+- **등급별 스텝 예산 + 진전 판정 자동 재개(v3.3.0)**: 과제를 `scan`(32)/`standard`(64)/`verify`·`fix`(96)로 분류하고(`--tier`·`steps.tier`로 강제 가능), 예산 소진 시 해당 구간에 실제 진전(todo 완료·자격 있는 증거/검증 노트·작업 이벤트)이 있을 때만 최대 `steps.auto_resume_rounds`(기본 3)회 연장합니다. 진전 없는 구간은 토큰을 태우지 않고 중단합니다. 구 `max_steps: 48` 설정은 미설정으로 취급하며(하드 48이 필요하면 `steps.hard_cap`), 그 외 명시 `max_steps`는 연장 없는 하드 캡입니다.
+- **증거 필드 강제(v3.3.0)**: `strict`/`standard` 모드에서 최종 답변에 `head: <SHA|n/a>`와 `verify: <명령> => <결과>`가 없거나, 차단/비차단 지적에 재현 프로브·`file:line` 근거가 없으면 품질 게이트가 반려합니다(`quality.evidence_fields`로 끌 수 있음).
 - **작업 중 업데이트 무중단 재개(`checkpoint_schema: 2`)**: 매 도구 실행·품질 게이트 반려·`critic` 지적 시마다 마스킹된 전체 대화 `messages`, `read_records`, `seen_calls`, 재시도 횟수, 토큰 보정치를 원자적으로 저장합니다. 도구 호출 도중 재시작돼도 미응답 `tool_calls`를 자동 복구하며, 완료된 체크포인트는 재실행하지 않고 구형 체크포인트도 요약 재개로 호환됩니다.
 - **최소 도구 노출**: SSH 원격 도구와 A2A 도구는 설정했을 때만 모델 스키마에 포함되어 작은 모델의 토큰 낭비를 줄입니다.
 - **MCP / A2A 지원**: HTTP+SSE 및 stdio MCP 클라이언트, A2A 클라이언트 및 선택 실행 A2A 서버(`ThreadingHTTPServer`, Bearer 상수 시간 인증, 태스크별 체크포인트 격리).

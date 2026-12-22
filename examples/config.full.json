@@ -7,7 +7,7 @@
   "read_roots": {
     "docs": "~/my-docs"
   },
-  "max_steps": 48,
+  "max_steps": 0,
   "think": "high",
   "allow_think_override": true,
   "temperature": 0.6,
@@ -26,7 +26,8 @@
     "mode": "strict",
     "critic_rounds": 2,
     "gate_retries": 6,
-    "reflect_every": 10
+    "reflect_every": 10,
+    "evidence_fields": true
   },
   "context": {
     "n_ctx": 0,
@@ -41,8 +42,12 @@
     "ssh": "ssh",
     "key_file": "~/.ssh/id_ed25519",
     "root": "/home/user/workspace",
-    "write_roots": ["/home/user/projects"],
-    "read_roots": ["/home/user/shared-repos"],
+    "write_roots": [
+      "/home/user/projects"
+    ],
+    "read_roots": [
+      "/home/user/shared-repos"
+    ],
     "env_file": ".env",
     "extra_allowed_commands": [],
     "heavy_command_wrapper": "",
@@ -50,7 +55,10 @@
   },
   "mcp_servers": {
     "echo": {
-      "command": ["python", "examples/echo_mcp_server.py"],
+      "command": [
+        "python",
+        "examples/echo_mcp_server.py"
+      ],
       "timeout": 30
     },
     "remote_http": {
@@ -63,5 +71,16 @@
     "url": "https://a2a.example.com",
     "token_env": "A2A_TOKEN",
     "token_file": ""
+  },
+  "steps": {
+    "tier": "auto",
+    "tiers": {
+      "scan": 32,
+      "standard": 64,
+      "verify": 96,
+      "fix": 96
+    },
+    "auto_resume_rounds": 3,
+    "max_total_steps": 0
   }
 }
