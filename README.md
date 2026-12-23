@@ -47,6 +47,12 @@ An ultra-lightweight, **zero-dependency** (Python standard library only) agent h
   - Fast search router (`search.native_helper`, `search.prefer_rg`, `search.git_threads`): routes `qh-fast` → `rg --max-filesize 2M` (optionally pre-filtered by trigram `candidates`) / `fd`·`fdfind` → `git grep --threads=8` (bare git repos & revisions) → pure Python fallback.
   - Cross-platform persistent byte-length-prefixed `SshMultiplexer` (`remote.multiplex`, `remote.mux_pool_size`, `remote.mux_idle_s`, `remote.native_helper`): eliminates per-call SSH handshake overhead on Windows (where OpenSSH `ControlMaster` does not multiplex), Linux, and macOS. Runs `read`/`write`/`edit` in-process with zero child spawns, handles `symbols`/`impact` (including `base_rev..rev` diff extraction) in a single RTT, isolates child `stdin`, retries idempotent ops once on EOF, and falls back to one-shot SSH if spawning fails.
   - `--doctor` now reports detected local search tools (`native`, `rg`, `fd`, `ctags`) and live SSH mux cold/warm RTT + remote native helper status.
+- **Agent-native dual-tier headless web browser (v3.6.0)**:
+  - **Zero idle cost (`0 MB`, `0` child processes when unused)**: lazily initialized only on first `web_search` or `web_browse` call.
+  - **Tier 1 (`MicroEngine`, default, 100% Python stdlib)**: bounded HTTP/HTTPS client (`cookiejar`, gzip/deflate bomb guard, charset detection) + semantic Markdown & numbered interactive DOM distiller (`[1]..[N]` refs for links/inputs/buttons/forms, `#`–`####` `Outline` offsets, fenced `<pre><code>`, pipe tables, reader-mode chrome suppression, JSON & RSS/Atom XML handlers).
+  - **Tier 2 (`_LazyCdpEngine`, on-demand headless JS renderer)**: pure-stdlib RFC 6455 WebSocket + Chrome DevTools Protocol driving system Edge/Chrome/Chromium (`--headless=new`, images disabled, 128 MB V8 heap cap, `file://` blocked, Windows `SW_HIDE`). Activates only when `js=true`, clicking JS-only elements, or `auto` detects an unrendered SPA shell; tags live DOM elements with `data-qh-ref` so `click`/`fill` stay aligned, sends `Browser.close` before cleanup, deletes temp profiles, and **auto-reaps back to `0 MB`** after `web.cdp_idle_s` (default `45s`).
+  - **Minimal 2-tool ACI**: `web_search` (zero-key DDG Lite + Wikipedia/GitHub/HN/StackOverflow fallback, plus optional custom `web.search_url`) and `web_browse` (`open`/`next`/`prev`/`find`/`links`/`click`/`fill`/`submit`/`back`/`status`/`close`). Search results become `[1]..[N]` refs for immediate `web_browse(action='open', ref=1)`. Read-only subagents get web reading/search with `action='submit'` blocked.
+  - **Security & anti-bot guardrails**: SSRF IP/DNS check blocking private, loopback, link-local metadata (`169.254.0.0/16`), and CGNAT (`100.64.0.0/10`) across every redirect hop and CDP navigation; CAPTCHA/Turnstile/bot-check detection that immediately stops and reports `[BLOCKED: ...]` (never bypasses); untrusted-web-content boundary header on every response.
 - **Seamless mid-task update resume (`checkpoint_schema: 2`)**: saves redacted full conversation `messages`, `read_records`, `seen_calls`, retry counters, and token calibration after every tool call, gate rejection, and critic revision. Automatically repairs dangling `tool_calls` if killed mid-batch, ignores already-completed checkpoints, and gracefully falls back to summary resume for legacy checkpoints.
 - **Great DX**: `--doctor`, `--init`, `--chat` interactive REPL, `--output-format json`, live event stream (`@@think`/`@@say`/`@@cmd`/`@@result`/`@@sys`), and atomic `status.json`.
 
@@ -116,13 +122,15 @@ See [config.example.json](config.example.json) (minimal) and [examples/config.fu
 | `context.mask_at_tokens` | `0` | `0` = 72% of usable prompt budget (`n_ctx - max_tokens`) |
 | `context.compact_at_tokens` | `0` | `0` = 88% of usable prompt budget |
 | `search` | `native_helper: true`, `prefer_rg: true`, `git_threads: 8` | Auto-compile `qh-fast`, prefer `rg`/`fd`, and thread count for `git grep` |
+| `web` | `enabled: true`, `headless_js: "auto"`, `cdp_idle_s: 45` | Dual-tier stdlib + lazy headless CDP browser, SSRF guards, optional `search_url` |
 | `remote` | `{}` | Optional SSH host, roots, `env_file`, `heavy_command_wrapper`, `heavy_commands`, `multiplex`, `mux_pool_size`, `mux_idle_s`, `native_helper` |
 | `mcp_servers` | `{}` | HTTP+SSE (`url`) or stdio (`command`) MCP servers (`mcp__<server>__<tool>`) |
 | `a2a` | `{}` | Optional A2A endpoint (`url`, `token_env`/`token_file`) |
 
 ## Built-in Tools
 
-- **Local** (always enabled): `todo`, `note`, `list_dir`, `read_file`, `grep`, `write_file`, `edit_file`, `run_command`, `git`, `git_commit`, `memory_append`
+- **Local** (always enabled): `todo`, `note`, `list_dir`, `read_file`, `grep`, `write_file`, `edit_file`, `run_command`, `git`, `git_commit`, `memory_append`, `memory_search`, `repo_map`, `symbol_impact`
+- **Web** (enabled when `web.enabled` is `true`, zero idle cost): `web_search`, `web_browse`
 - **Remote** (enabled when `remote.host` is set): `remote_exec`, `remote_read`, `remote_grep`, `remote_write`, `remote_edit`
 - **A2A** (enabled when `a2a.url` is set): `a2a_send`, `a2a_get`, `a2a_card`
 - **MCP** (dynamic): `mcp__<server>__<tool>`

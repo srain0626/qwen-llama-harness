@@ -1,6 +1,7 @@
 import ast
 import base64
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+import gzip
 import json
 import os
 import re
@@ -323,7 +324,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.5.0", ver.stdout)
+        self.assertIn("3.6.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -1256,6 +1257,320 @@ class PublicHarnessTests(unittest.TestCase):
             self.assertIn("return 'hello'", r_rec["out"])
         finally:
             mux.close_all()
+
+    def test_web_ssrf_redirect_and_antibot_guards(self):
+        # Blocked schemes, creds, loopback, private, link-local metadata, CGNAT
+        for bad_url in (
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "http://user:pass@example.com/",
+            "http://127.0.0.1:8080/",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://100.64.0.10/",
+        ):
+            with self.assertRaises(ValueError, msg=bad_url):
+                harness._validate_web_url(bad_url, allow_private=False)
+
+        # Redirect-to-loopback SSRF guard
+        rh = harness._SafeRedirectHandler(allow_private=False)
+        req = urllib.request.Request("http://example.com/start")
+        with self.assertRaises(ValueError):
+            rh.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8080/secret")
+
+        # Bounded gzip bomb protection
+        bomb = gzip.compress(b"A" * 200_000)
+        with self.assertRaises(ValueError):
+            harness._decompress_http_body(bomb, "gzip", max_out=4096)
+        small_gz = gzip.compress(b"hello gzip")
+        self.assertEqual(harness._decompress_http_body(small_gz, "gzip", max_out=4096), b"hello gzip")
+
+        # Anti-bot / CAPTCHA detection (never bypassed)
+        self.assertIsNotNone(harness._detect_antibot_challenge(
+            403, {"cf-mitigated": "challenge"}, "<html>Verify you are human</html>"
+        ))
+        self.assertIsNotNone(harness._detect_antibot_challenge(
+            200, {}, '<html><div class="cf-turnstile"></div></html>'
+        ))
+        self.assertIsNone(harness._detect_antibot_challenge(
+            200, {"Content-Type": "text/html"}, "<html><body><h1>Docs</h1><p>Normal page.</p></body></html>"
+        ))
+
+    def test_agent_browser_tier1_distiller_refs_forms_pagination_and_find(self):
+        long_para = " ".join(f"TokenSection{i} paragraph body text explaining agent browser design." for i in range(120))
+        article_html = (
+            "<html><head><title>Agent Guide</title></head><body>"
+            "<nav><a href='/junk'>Menu Noise</a></nav>"
+            "<main><h1>Overview</h1>"
+            "<p>Welcome to the lightweight harness guide. Read the details below carefully to verify markdown distillation.</p>"
+            "<pre><code>def hello():\n    return 42\n</code></pre>"
+            "<table><tr><th>Tier</th><th>RAM</th></tr><tr><td>Micro</td><td>3MB</td></tr></table>"
+            "<p>Follow <a href='/next'>Next Page</a> or search below.</p>"
+            "<form action='/submit' method='post'>"
+            "<input type='text' name='q' placeholder='Search query'/>"
+            "<button type='submit'>Go</button>"
+            "</form>"
+            f"<h2>Details</h2><p>{long_para}</p>"
+            "</main>"
+            "<footer>Cookie consent banner noise</footer>"
+            "</body></html>"
+        )
+        rss_xml = (
+            '<?xml version="1.0"?><rss version="2.0"><channel><title>Test Feed</title>'
+            '<item><title>Release 3.6</title><link>/json</link><description>Fast browser</description></item>'
+            '</channel></rss>'
+        )
+
+        class WebHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/":
+                    body = article_html.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Set-Cookie", "qh_sid=abc123; Path=/")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/next":
+                    ck = self.headers.get("Cookie", "")
+                    body = f"<html><body><h1>Second</h1><p>Cookie={ck}</p></body></html>".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/json":
+                    body = json.dumps({"ok": True, "engine": "micro"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/feed":
+                    body = rss_xml.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/rss+xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n).decode("utf-8")
+                body = f"<html><body><h1>Posted</h1><p>PAYLOAD={raw}</p></body></html>".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), WebHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.cfg["web"] = {
+                "enabled": True, "headless_js": "auto", "cdp_idle_s": 10,
+                "viewport_chars": 1500, "allow_private_network": True,
+            }
+            h = harness.Harness(self.cfg)
+            try:
+                # Lazy init: nothing created yet
+                self.assertIsNone(h._browser)
+                out = h.web_browse(action="open", url=f"http://127.0.0.1:{port}/")
+                self.assertIn("[Untrusted web content", out)
+                self.assertIn("# Overview", out)
+                self.assertIn("def hello():", out)
+                self.assertIn("| Tier | RAM |", out)
+                self.assertIn("[Outline]", out)
+                self.assertNotIn("Menu Noise", out)
+                self.assertEqual(h.stats["web_cdp_launches"], 0)
+
+                # Pagination + full-snapshot find
+                nxt = h.web_browse(action="next")
+                self.assertNotEqual(nxt, out)
+                prv = h.web_browse(action="prev")
+                self.assertIn("# Overview", prv)
+                found = h.web_browse(action="find", query="TokenSection95")
+                self.assertIn("TokenSection95", found)
+
+                # Cookie-preserving link navigation & back
+                links = h.web_browse(action="links", query="Next Page")
+                m = re.search(r"\[(\d+)\]\s+link:", links)
+                self.assertIsNotNone(m, links)
+                sec = h.web_browse(action="open", ref=int(m.group(1)))
+                self.assertIn("qh_sid=abc123", sec)
+                bk = h.web_browse(action="back")
+                self.assertIn("Agent Guide", bk)
+
+                # Fill + POST form submit
+                all_refs = h.web_browse(action="links")
+                m_in = re.search(r"\[(\d+)\]\s+input:.*name=q", all_refs)
+                m_btn = re.search(r"\[(\d+)\]\s+button:.*Go", all_refs)
+                self.assertIsNotNone(m_in, all_refs)
+                self.assertIsNotNone(m_btn, all_refs)
+                h.web_browse(action="fill", ref=int(m_in.group(1)), text="qwen_test")
+                post_out = h.web_browse(action="submit", ref=int(m_btn.group(1)))
+                self.assertIn("PAYLOAD=q=qwen_test", post_out)
+
+                # JSON and RSS distillation
+                js_out = h.web_browse(action="open", url=f"http://127.0.0.1:{port}/json")
+                self.assertIn('"engine": "micro"', js_out)
+                fd_out = h.web_browse(action="open", url=f"http://127.0.0.1:{port}/feed")
+                self.assertIn("Release 3.6", fd_out)
+                fd_open = h.web_browse(action="open", ref=1)
+                self.assertIn('"ok": true', fd_open)
+
+                # Read-only subagent allows web_browse open/status but blocks submit
+                sub = harness.Harness(self.cfg)
+                sub._is_subagent = True
+                try:
+                    self.assertIn("disabled in read-only subagent", sub.call("web_browse", {"action": "submit"}))
+                    self.assertIn("web_search", [s["function"]["name"] for s in sub.active_tool_schemas()])
+                    self.assertIn("web_browse", [s["function"]["name"] for s in sub.active_tool_schemas()])
+                finally:
+                    sub.close()
+                self.assertEqual(h.stats["web_cdp_launches"], 0)
+            finally:
+                h.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_agent_browser_lazy_on_demand_headless_cdp_and_idle_reap(self):
+        browser_bin = harness._find_headless_browser()
+        if not browser_bin:
+            self.skipTest("no headless Chrome/Edge/Chromium installed")
+
+        spa_html = (
+            '<!doctype html><html><head><title>SPA Test</title></head><body>'
+            '<div id="root"></div>'
+            '<script>'
+            'document.getElementById("root").innerHTML = '
+            '\'<h1>Rendered SPA</h1><p>Dynamic content loaded via JavaScript successfully for agent testing.</p>'
+            '<button id="go" onclick="document.getElementById(\\\'st\\\').textContent=\\\'CLICKED_99\\\'">Trigger</button>'
+            '<div id="st">WAIT</div>\';'
+            '</script></body></html>'
+        )
+        static_html = "<html><body><h1>Static Only</h1><p>" + ("word " * 80) + "</p></body></html>"
+
+        class SpaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = (spa_html if self.path == "/spa" else static_html).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), SpaHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.cfg["web"] = {
+                "enabled": True, "headless_js": "auto", "cdp_idle_s": 0.6,
+                "timeout_s": 15, "allow_private_network": True,
+            }
+            h = harness.Harness(self.cfg)
+            try:
+                # Static page MUST NOT launch headless CDP
+                st = h.web_browse(action="open", url=f"http://127.0.0.1:{port}/static")
+                self.assertIn("engine=micro", st)
+                self.assertEqual(h.stats["web_cdp_launches"], 0)
+                self.assertIsNone(h._browser._cdp)
+
+                # Unrendered SPA auto-escalates to lazy headless CDP
+                spa = h.web_browse(action="open", url=f"http://127.0.0.1:{port}/spa")
+                self.assertIn("engine=cdp", spa)
+                self.assertIn("Rendered SPA", spa)
+                self.assertEqual(h.stats["web_cdp_launches"], 1)
+                profile_dir = h._browser._cdp._profile_dir
+                self.assertIsNotNone(profile_dir)
+
+                # Click JS button using data-qh-ref-aligned ref ID
+                links = h.web_browse(action="links")
+                m_btn = re.search(r"\[(\d+)\]\s+button:.*Trigger", links)
+                self.assertIsNotNone(m_btn, links)
+                clicked = h.web_browse(action="click", ref=int(m_btn.group(1)))
+                self.assertIn("CLICKED_99", clicked)
+
+                # Wait past idle_s and confirm automatic reap back to 0 processes & temp dir deleted
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if not h._browser._cdp.active and not os.path.exists(profile_dir):
+                        break
+                    time.sleep(0.1)
+                self.assertFalse(h._browser._cdp.active)
+                self.assertFalse(os.path.exists(profile_dir))
+                st_info = h.web_browse(action="status")
+                self.assertIn("cdp=sleeping (0 MB)", st_info)
+            finally:
+                h.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_web_search_multi_provider_and_ref_handoff(self):
+        self.cfg["web"] = {"enabled": True, "headless_js": "false", "allow_private_network": True}
+        h = harness.Harness(self.cfg)
+        try:
+            br = h._get_browser()
+            ddg_html = (
+                '<html><body><table>'
+                '<tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdoc" class="result-link">Example Doc</a></td></tr>'
+                '<tr><td class="result-snippet">Helpful snippet about llama harness</td></tr>'
+                '</table></body></html>'
+            )
+
+            def fake_fetch(url, data=None, headers=None):
+                if "lite.duckduckgo.com" in url:
+                    return 200, url, {"Content-Type": "text/html"}, ddg_html.encode("utf-8")
+                if url == "https://example.com/doc":
+                    return 200, url, {"Content-Type": "text/html"}, b"<html><body><h1>Example Doc</h1><p>Opened via search ref.</p></body></html>"
+                return 404, url, {"Content-Type": "text/plain"}, b""
+
+            with mock.patch.object(br, "_http_fetch", side_effect=fake_fetch):
+                sr = h.web_search("llama harness", limit=5)
+                self.assertIn("[1] Example Doc (ddg)", sr)
+                self.assertIn("https://example.com/doc", sr)
+                pg = h.web_browse(action="open", ref=1)
+                self.assertIn("Opened via search ref.", pg)
+
+            # Fallback to public JSON APIs when DDG returns challenge
+            def fake_fallback(url, data=None, headers=None):
+                if "lite.duckduckgo.com" in url:
+                    return 202, url, {"Server": "duckduckgo", "Content-Type": "text/html"}, b"<html>anomaly-modal</html>"
+                if "wikipedia.org" in url:
+                    return 200, url, {"Content-Type": "application/json"}, json.dumps({
+                        "query": {"search": [{"title": "Llama", "snippet": "LLM topic"}]}
+                    }).encode("utf-8")
+                if "api.github.com" in url:
+                    return 200, url, {"Content-Type": "application/json"}, json.dumps({
+                        "items": [{"full_name": "org/llama", "html_url": "https://github.com/org/llama", "stargazers_count": 99, "description": "demo"}]
+                    }).encode("utf-8")
+                if "hn.algolia.com" in url:
+                    return 200, url, {"Content-Type": "application/json"}, json.dumps({"hits": []}).encode("utf-8")
+                return 200, url, {"Content-Type": "application/json"}, json.dumps({"items": []}).encode("utf-8")
+
+            with mock.patch.object(br, "_http_fetch", side_effect=fake_fallback):
+                fb = h.web_search("llama", limit=5)
+                self.assertIn("ddg skipped", fb)
+                self.assertIn("wikipedia-en", fb)
+                self.assertIn("github", fb)
+        finally:
+            h.close()
 
 
 if __name__ == "__main__":

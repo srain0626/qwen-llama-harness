@@ -17,7 +17,7 @@
   "default_shell": "auto",
   "extra_allowed_commands": [],
   "extra_git_subcommands": [],
-  "commit_trailer": "Agent: qwen-llama-harness/3.5.0\nVerified-By: harness tool run",
+  "commit_trailer": "Agent: qwen-llama-harness/3.6.0\nVerified-By: harness tool run",
   "system_prompt_append": "",
   "state_dir": ".qwen-harness",
   "status_file": "",
@@ -67,6 +67,18 @@
     "native_helper": true,
     "prefer_rg": true,
     "git_threads": 8
+  },
+  "web": {
+    "enabled": true,
+    "headless_js": "auto",
+    "browser_path": "",
+    "cdp_idle_s": 45,
+    "timeout_s": 20,
+    "max_download_bytes": 2097152,
+    "viewport_chars": 4200,
+    "allow_private_network": false,
+    "allowed_hosts": [],
+    "search_url": ""
   },
   "remote": {
     "host": "user@devbox.example",

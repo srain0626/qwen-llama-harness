@@ -41,6 +41,12 @@
   - 검색 라우터(`search.native_helper`, `search.prefer_rg`, `search.git_threads`): `qh-fast` → `rg --max-filesize 2M`(블룸 `candidates` 사전 필터 연동) / `fd`·`fdfind` → `git grep --threads=8`(베어 git 레포·특정 리비전) → Python 폴백 순으로 자동 선택합니다.
   - 크로스플랫폼 바이트 길이 프레이밍 `SshMultiplexer`(`remote.multiplex`, `remote.mux_pool_size`, `remote.mux_idle_s`, `remote.native_helper`): Windows OpenSSH `ControlMaster` 미동작 문제를 우회해 Linux/macOS/Windows 모두에서 매 호출 SSH 핸드셰이크 병목을 제거합니다. `read`/`write`/`edit`는 자식 프로세스 없이 인프로세스로 처리하고, `symbols`/`impact`(`base_rev..rev` diff 추출 포함)는 단일 왕복(RTT)으로 실행하며, 자식 `stdin` 격리·EOF 1회 자동 재시도·단발 SSH 폴백을 지원합니다.
   - `--doctor`에서 로컬 검색 도구(`native`/`rg`/`fd`/`ctags`)와 원격 SSH mux 콜드/웜 RTT, 원격 `qh-fast` 상태를 함께 점검합니다.
+- **에이전트 전용 이중 계층 헤드리스 웹 브라우저(v3.6.0)**:
+  - **유휴 자원 0(`0 MB`, 프로세스 0개)**: `web_search`/`web_browse` 첫 호출 시에만 지연 초기화됩니다.
+  - **1계층(`MicroEngine`, 기본, 100% Python 표준 라이브러리)**: 쿠키·압축 폭탄 방어·인코딩 감지 HTTP/HTTPS 클라이언트 + 시맨틱 Markdown 및 번호형 상호작용 DOM 증류기(`[1]..[N]` 링크/입력/버튼/폼 ref, `#`~`####` 목차 오프셋, 코드 블록·표, 리더 모드 노이즈 제거, JSON 및 RSS/Atom XML 지원).
+  - **2계층(`_LazyCdpEngine`, 필요 시에만 기동되는 JS 헤드리스 렌더러)**: 표준 라이브러리 RFC 6455 WebSocket + CDP 클라이언트로 시스템 Edge/Chrome/Chromium(`--headless=new`, 이미지 비활성, V8 128MB 상한, `file://` 차단, Windows `SW_HIDE`)을 제어합니다. `js=true`, JS 전용 버튼 클릭, `auto`의 미렌더링 SPA 감지 시에만 기동하며, `data-qh-ref`로 라이브 DOM과 `[ref]` 번호를 정확히 일치시킵니다. `web.cdp_idle_s`(기본 45초) 유휴 시 `Browser.close` → 프로세스 종료 → 임시 프로필 삭제까지 자동 수행해 다시 `0 MB`로 복귀합니다.
+  - **최소 2개 도구 ACI**: `web_search`(API 키 없이 DDG Lite + Wikipedia/GitHub/HN/StackOverflow 자동 폴백, 선택적 `web.search_url`) 및 `web_browse`(`open`/`next`/`prev`/`find`/`links`/`click`/`fill`/`submit`/`back`/`status`/`close`). 검색 결과가 `[1]..[N]` ref로 저장되어 바로 `web_browse(action='open', ref=1)`로 열람 가능합니다. 읽기 전용 하위 에이전트에서도 검색·열람 가능(`action='submit'` 차단).
+  - **보안 및 안티봇 가드**: 모든 리다이렉트 홉·CDP 탐색에서 사설망/루프백/링크로컬 메타데이터(`169.254.0.0/16`)/CGNAT(`100.64.0.0/10`) SSRF 차단, CAPTCHA/Turnstile 감지 시 우회 없이 즉시 `[BLOCKED: ...]` 반환, 모든 응답에 비신뢰 웹 콘텐츠 경계 헤더 부착.
 - **작업 중 업데이트 무중단 재개(`checkpoint_schema: 2`)**: 매 도구 실행·품질 게이트 반려·`critic` 지적 시마다 마스킹된 전체 대화 `messages`, `read_records`, `seen_calls`, 재시도 횟수, 토큰 보정치를 원자적으로 저장합니다. 도구 호출 도중 재시작돼도 미응답 `tool_calls`를 자동 복구하며, 완료된 체크포인트는 재실행하지 않고 구형 체크포인트도 요약 재개로 호환됩니다.
 - **최소 도구 노출**: SSH 원격 도구와 A2A 도구는 설정했을 때만 모델 스키마에 포함되어 작은 모델의 토큰 낭비를 줄입니다.
 - **MCP / A2A 지원**: HTTP+SSE 및 stdio MCP 클라이언트, A2A 클라이언트 및 선택 실행 A2A 서버(`ThreadingHTTPServer`, Bearer 상수 시간 인증, 태스크별 체크포인트 격리).

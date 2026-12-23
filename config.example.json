@@ -55,6 +55,18 @@
     "prefer_rg": true,
     "git_threads": 8
   },
+  "web": {
+    "enabled": true,
+    "headless_js": "auto",
+    "browser_path": "",
+    "cdp_idle_s": 45,
+    "timeout_s": 20,
+    "max_download_bytes": 2097152,
+    "viewport_chars": 4200,
+    "allow_private_network": false,
+    "allowed_hosts": [],
+    "search_url": ""
+  },
   "steps": {
     "tier": "auto",
     "tiers": {
