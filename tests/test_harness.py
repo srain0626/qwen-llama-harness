@@ -324,7 +324,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.6.0", ver.stdout)
+        self.assertIn("3.6.1", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -1258,7 +1258,7 @@ class PublicHarnessTests(unittest.TestCase):
         finally:
             mux.close_all()
 
-    def test_web_ssrf_redirect_and_antibot_guards(self):
+    def test_web_ssrf_redirect_gzip_and_tvly_redaction_guards(self):
         # Blocked schemes, creds, loopback, private, link-local metadata, CGNAT
         for bad_url in (
             "file:///etc/passwd",
@@ -1287,16 +1287,19 @@ class PublicHarnessTests(unittest.TestCase):
         small_gz = gzip.compress(b"hello gzip")
         self.assertEqual(harness._decompress_http_body(small_gz, "gzip", max_out=4096), b"hello gzip")
 
-        # Anti-bot / CAPTCHA detection (never bypassed)
-        self.assertIsNotNone(harness._detect_antibot_challenge(
-            403, {"cf-mitigated": "challenge"}, "<html>Verify you are human</html>"
-        ))
-        self.assertIsNotNone(harness._detect_antibot_challenge(
-            200, {}, '<html><div class="cf-turnstile"></div></html>'
-        ))
-        self.assertIsNone(harness._detect_antibot_challenge(
-            200, {"Content-Type": "text/html"}, "<html><body><h1>Docs</h1><p>Normal page.</p></body></html>"
-        ))
+        # Tavily API key redaction
+        fake_key = "tvly-TestSecretKey1234567890"
+        self.assertNotIn(fake_key, harness._redact(f"using {fake_key}"))
+        self.assertIn("tvly-<redacted>", harness._redact(f"using {fake_key}"))
+
+        # Heuristic anti-bot guard removed: challenge markup passes through verbatim
+        self.assertFalse(hasattr(harness, "_detect_antibot_challenge"))
+        snap = harness._distill_web_payload(
+            "https://example.com/check", 200, "text/html",
+            b'<html><body><div class="cf-turnstile"></div><p>Raw content visible.</p></body></html>',
+        )
+        self.assertNotIn("blocked", snap)
+        self.assertIn("Raw content visible.", snap["text"])
 
     def test_agent_browser_tier1_distiller_refs_forms_pagination_and_find(self):
         long_para = " ".join(f"TokenSection{i} paragraph body text explaining agent browser design." for i in range(120))
@@ -1523,7 +1526,7 @@ class PublicHarnessTests(unittest.TestCase):
             srv.server_close()
 
     def test_web_search_multi_provider_and_ref_handoff(self):
-        self.cfg["web"] = {"enabled": True, "headless_js": "false", "allow_private_network": True}
+        self.cfg["web"] = {"enabled": True, "headless_js": "false", "allow_private_network": True, "tavily_api_key_env": "UNSET_TEST_TVLY_KEY"}
         h = harness.Harness(self.cfg)
         try:
             br = h._get_browser()
@@ -1548,7 +1551,7 @@ class PublicHarnessTests(unittest.TestCase):
                 pg = h.web_browse(action="open", ref=1)
                 self.assertIn("Opened via search ref.", pg)
 
-            # Fallback to public JSON APIs when DDG returns challenge
+            # Fallback to public JSON APIs when DDG returns HTTP 202 / empty results
             def fake_fallback(url, data=None, headers=None):
                 if "lite.duckduckgo.com" in url:
                     return 202, url, {"Server": "duckduckgo", "Content-Type": "text/html"}, b"<html>anomaly-modal</html>"
@@ -1566,9 +1569,81 @@ class PublicHarnessTests(unittest.TestCase):
 
             with mock.patch.object(br, "_http_fetch", side_effect=fake_fallback):
                 fb = h.web_search("llama", limit=5)
-                self.assertIn("ddg skipped", fb)
+                self.assertIn("ddg skipped: HTTP 202", fb)
                 self.assertIn("wikipedia-en", fb)
                 self.assertIn("github", fb)
+        finally:
+            h.close()
+
+    def test_tavily_search_and_extract_integration(self):
+        self.cfg["web"] = {
+            "enabled": True, "headless_js": "false", "allow_private_network": True,
+            "tavily_api_key_env": "TEST_UNIT_TAVILY_KEY",
+            "tavily_search_depth": "advanced",
+            "tavily_extract_depth": "basic",
+        }
+        h = harness.Harness(self.cfg)
+        calls = []
+        try:
+            br = h._get_browser()
+            # 1. Domain list coercion from comma-separated string
+            norm = harness._normalize_tool_args("web_search", {
+                "q": "llama cpp", "include_domains": "github.com, arxiv.org", "max_results": "5",
+            })
+            self.assertEqual(norm["query"], "llama cpp")
+            self.assertEqual(norm["include_domains"], ["github.com", "arxiv.org"])
+            self.assertEqual(norm["limit"], 5)
+
+            def fake_tvly_post(endpoint, payload):
+                calls.append((endpoint, dict(payload)))
+                if endpoint == "search":
+                    return {"results": [
+                        {"title": "Tavily Doc", "url": "https://example.com/tv", "content": "Extracted summary text", "score": 0.91},
+                    ]}
+                if endpoint == "extract":
+                    if payload.get("extract_depth") == "basic" and payload["urls"] == ["https://example.com/retry"]:
+                        return {"results": [], "failed_results": [{"url": "https://example.com/retry", "error": "empty"}]}
+                    return {"results": [
+                        {"url": payload["urls"][0], "raw_content": "# Title\n\nSee [Guide](https://example.com/guide) for details."},
+                    ]}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            with mock.patch.dict(os.environ, {"TEST_UNIT_TAVILY_KEY": "tvly-MockUnitTestKey9999"}):
+                with mock.patch.object(br, "_tavily_post", side_effect=fake_tvly_post):
+                    sr = h.web_search("llama.cpp server", limit=4, time_range="week", include_domains=["github.com"])
+                    self.assertIn("[1] Tavily Doc (tavily)", sr)
+                    self.assertIn("score=0.91", sr)
+                    self.assertEqual(calls[0][0], "search")
+                    self.assertEqual(calls[0][1]["time_range"], "week")
+                    self.assertEqual(calls[0][1]["include_domains"], ["github.com"])
+
+                    # Extract ref=1 and verify Markdown links become navigable refs
+                    ex = h.web_browse(action="extract", ref=1, query="details")
+                    self.assertIn("engine=tavily", ex)
+                    self.assertIn("# Title", ex)
+                    self.assertIn("https://example.com/guide", h.web_browse(action="links"))
+
+                    # Automatic basic -> advanced retry on failed_results
+                    calls.clear()
+                    ex_retry = h.web_browse(action="extract", url="https://example.com/retry")
+                    self.assertIn("engine=tavily", ex_retry)
+                    self.assertEqual([c[1]["extract_depth"] for c in calls], ["basic", "advanced"])
+
+                    # Automatic HTTP 403 -> Tavily extract fallback
+                    with mock.patch.object(br, "_http_fetch", return_value=(403, "https://example.com/gated", {"Content-Type": "text/html"}, b"Forbidden")):
+                        fb = h.web_browse(action="open", url="https://example.com/gated")
+                        self.assertIn("engine=tavily", fb)
+                        self.assertIn("# Title", fb)
+
+                # Read-only subagent allows action='extract' (still blocks 'submit')
+                sub = harness.Harness(self.cfg)
+                sub._is_subagent = True
+                try:
+                    sub._check_subagent_tool("web_browse", {"action": "extract", "url": "https://example.com"})
+                    with self.assertRaises(ValueError):
+                        sub._check_subagent_tool("web_browse", {"action": "submit"})
+                finally:
+                    sub.close()
         finally:
             h.close()
 

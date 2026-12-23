@@ -65,7 +65,11 @@
     "viewport_chars": 4200,
     "allow_private_network": false,
     "allowed_hosts": [],
-    "search_url": ""
+    "search_url": "",
+    "tavily_api_key_env": "TAVILY_API_KEY",
+    "tavily_api_key_file": "",
+    "tavily_search_depth": "advanced",
+    "tavily_extract_depth": "basic"
   },
   "steps": {
     "tier": "auto",

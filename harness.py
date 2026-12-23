@@ -82,7 +82,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.6.0"
+VERSION = "3.6.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -158,6 +158,7 @@ _REDACT_PATTERNS = (
         r"[A-Za-z0-9._~+/=-]{6,}", re.I), r"\g<1><redacted>"),
     (re.compile(r"(\btoken\s+)[A-Za-z0-9._~+/=-]{8,}", re.I),
      r"\g<1><redacted>"),
+    (re.compile(r"\btvly-[A-Za-z0-9_-]{8,}"), "tvly-<redacted>"),
 )
 
 DEFAULT_TRAILER = (
@@ -516,6 +517,10 @@ def default_config() -> dict:
             "allow_private_network": False,
             "allowed_hosts": [],
             "search_url": "",
+            "tavily_api_key_env": "TAVILY_API_KEY",
+            "tavily_api_key_file": "",
+            "tavily_search_depth": "advanced",
+            "tavily_extract_depth": "basic",
         },
         "remote": {},
         "mcp_servers": {},
@@ -2269,14 +2274,25 @@ class Harness:
     def _get_browser(self) -> AgentBrowser:
         with self._browser_lock:
             if self._browser is None:
-                self._browser = AgentBrowser(self.cfg.get("web") or {}, stats=self.stats, stats_lock=self._stats_lock)
+                self._browser = AgentBrowser(
+                    self.cfg.get("web") or {},
+                    stats=self.stats, stats_lock=self._stats_lock,
+                    base_dir=self.cfg_dir,
+                )
             return self._browser
 
-    def web_search(self, query: str, source: str = "auto", limit: int = 8) -> str:
+    def web_search(self, query: str, source: str = "auto", limit: int = 8,
+                   depth: str = "", topic: str = "general", time_range: str = "",
+                   include_domains: list[str] | None = None,
+                   exclude_domains: list[str] | None = None) -> str:
         web_cfg = self.cfg.get("web") if isinstance(self.cfg.get("web"), dict) else {}
         if not bool(web_cfg.get("enabled", True)):
             raise ValueError("web tools are disabled in config (web.enabled=false)")
-        return self._get_browser().search(query=query, source=source, limit=limit)
+        return self._get_browser().search(
+            query=query, source=source, limit=limit, depth=depth, topic=topic,
+            time_range=time_range, include_domains=include_domains,
+            exclude_domains=exclude_domains,
+        )
 
     def web_browse(self, action: str = "open", url: str = "", ref: int = 0,
                    query: str = "", text: str = "", fields: dict | None = None,
@@ -2744,9 +2760,10 @@ BASE_TOOLS = [
 ]
 
 WEB_TOOLS = [
-    _tool("web_search", "Search the web (zero API key: DDG Lite + Wikipedia/GitHub/HN/StackOverflow fallback). Returns numbered refs [1]..[N] usable with web_browse(action='open', ref=N). Example: {query:'llama.cpp server flags',limit:6}",
-          {"query": _S, "source": _S, "limit": _I}, ["query"]),
-    _tool("web_browse", "Ultra-lightweight headless browser for agents (lazy JS CDP on demand, auto-reaps when idle). action=open|next|prev|find|links|click|fill|submit|back|status|close. mode=reader|full|raw. Example: {action:'open',ref:1} or {action:'open',url:'https://example.com',js:true}",
+    _tool("web_search", "Search the web (uses Tavily when TAVILY_API_KEY is configured, else DDG Lite + Wikipedia/GitHub/HN/StackOverflow fallback). source=auto|tavily|ddg|github|stackoverflow|hn|wikipedia. Returns numbered refs [1]..[N] for web_browse. Example: {query:'llama.cpp server flags',limit:8}",
+          {"query": _S, "source": _S, "limit": _I, "depth": _S, "topic": _S,
+           "time_range": _S, "include_domains": _A, "exclude_domains": _A}, ["query"]),
+    _tool("web_browse", "Ultra-lightweight headless browser for agents (lazy JS CDP on demand, auto-reaps when idle; supports Tavily extract). action=open|extract|next|prev|find|links|click|fill|submit|back|status|close. mode=reader|full|raw|tavily. Example: {action:'open',ref:1} or {action:'extract',url:'https://example.com'}",
           {"action": _S, "url": _S, "ref": _I, "query": _S, "text": _S,
            "fields": {"type": "object"}, "js": {"type": "boolean"}, "mode": _S}, []),
 ]
@@ -2841,7 +2858,7 @@ _TOOL_ARG_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "repo_map": {"query": ("filter", "focus"), "path": ("dir", "root")},
     "symbol_impact": {"symbols": ("symbol", "names", "targets"), "path": ("dir", "root")},
     "memory_search": {"query": ("pattern", "text", "q")},
-    "web_search": {"query": ("q", "pattern", "text"), "source": ("provider", "engine"), "limit": ("max_results", "top_k", "count")},
+    "web_search": {"query": ("q", "pattern", "text"), "source": ("provider", "engine"), "limit": ("max_results", "top_k", "count"), "depth": ("search_depth",)},
     "web_browse": {"url": ("href", "link"), "text": ("value", "input"), "ref": ("id", "index"), "action": ("cmd",), "query": ("pattern", "find")},
 }
 
@@ -2890,6 +2907,11 @@ def _normalize_tool_args(name: str, args: dict, default_shell: str = "direct") -
                 pass
     if name == "delegate_subtasks" and isinstance(out.get("tasks"), str):
         out["tasks"] = [out["tasks"]]
+    if name == "web_search":
+        for dkey in ("include_domains", "exclude_domains"):
+            val = out.get(dkey)
+            if isinstance(val, str):
+                out[dkey] = [x.strip() for x in val.split(",") if x.strip()]
     if name == "web_browse":
         if not out.get("action"):
             if out.get("url") or out.get("ref"):
@@ -3548,14 +3570,6 @@ _TECH_QUERY_RE = re.compile(
     r"git|ssh|linux|windows|docker|kubernetes|sql|http|regex|compile|segfault|install|flag)\b",
     re.I,
 )
-_ANTIBOT_HEADERS = ("cf-mitigated",)
-_ANTIBOT_STRONG_RE = re.compile(
-    r"(?:challenges\.cloudflare\.com|cf-chl-bypass|__cf_chl_opt|cf-turnstile|"
-    r"class=[\"'][^\"']*\b(?:g-recaptcha|h-captcha|altcha-widget)\b|"
-    r"verify\s+you\s+are\s+human|attention\s+required!\s*\|\s*cloudflare|"
-    r"checking\s+your\s+browser\s+before\s+accessing|anomaly-modal)",
-    re.I,
-)
 _CDP_TAG_AND_CAPTURE_JS = r"""(() => {
   let idx = 1;
   document.querySelectorAll('[data-qh-ref]').forEach(el => el.removeAttribute('data-qh-ref'));
@@ -3732,20 +3746,6 @@ def _decode_http_bytes(raw: bytes, content_type: str) -> str:
         except LookupError:
             continue
     return raw.decode("utf-8", errors="replace")
-
-
-def _detect_antibot_challenge(status: int, headers: dict, body_text: str) -> str | None:
-    hdr_low = {str(k).lower(): str(v).lower() for k, v in (headers or {}).items()}
-    for hk in _ANTIBOT_HEADERS:
-        if "challenge" in hdr_low.get(hk, ""):
-            return "Cloudflare challenge header"
-    sample = (body_text or "")[:24000]
-    m = _ANTIBOT_STRONG_RE.search(sample)
-    if m and (status in (202, 403, 429, 503) or len(body_text or "") < 24000):
-        return m.group(0)[:80]
-    if status == 202 and ("duckduckgo" in hdr_low.get("server", "") or "anomaly" in sample.lower()):
-        return "bot verification challenge"
-    return None
 
 
 def _looks_like_unrendered_spa(raw_html: str, distilled_text: str) -> bool:
@@ -4622,9 +4622,10 @@ class AgentBrowser:
     """Dual-tier agent-native headless browser: stdlib MicroEngine + lazy CDP."""
 
     def __init__(self, web_cfg: dict | None = None, stats: dict | None = None,
-                 stats_lock: threading.Lock | None = None):
+                 stats_lock: threading.Lock | None = None, base_dir: str | None = None):
         cfg = web_cfg if isinstance(web_cfg, dict) else {}
         self.cfg = cfg
+        self.base_dir = base_dir or HERE
         self.stats = stats if stats is not None else {}
         self._stats_lock = stats_lock or threading.Lock()
         self.timeout_s = max(5.0, float(cfg.get("timeout_s", 20) or 20))
@@ -4636,6 +4637,10 @@ class AgentBrowser:
         self.allowed_hosts = list(cfg.get("allowed_hosts") or [])
         self.browser_path = _find_headless_browser(str(cfg.get("browser_path") or ""))
         self.search_url = str(cfg.get("search_url") or "").strip()
+        self.tavily_key_env = str(cfg.get("tavily_api_key_env") or "TAVILY_API_KEY")
+        self.tavily_key_file = str(cfg.get("tavily_api_key_file") or "")
+        self.tavily_search_depth = str(cfg.get("tavily_search_depth") or "advanced")
+        self.tavily_extract_depth = str(cfg.get("tavily_extract_depth") or "basic")
         self.cookie_jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.cookie_jar),
@@ -4702,8 +4707,6 @@ class AgentBrowser:
         self._offset = 0
 
     def _format_viewport(self, snap: dict, offset: int = 0) -> str:
-        if snap.get("blocked"):
-            return f"{_UNTRUSTED_WEB_BANNER}\n{snap['blocked']}"
         text = str(snap.get("text") or "")
         total = len(text)
         off = max(0, min(offset, max(0, total - 1))) if total else 0
@@ -4742,6 +4745,83 @@ class AgentBrowser:
                 return r
         raise ValueError(f"ref [{ref_id}] not found on current page")
 
+    def _tavily_key(self) -> str:
+        return _secret(
+            {"token_env": self.tavily_key_env, "token_file": self.tavily_key_file},
+            base_dir=self.base_dir,
+        )
+
+    def _tavily_post(self, endpoint: str, payload: dict) -> dict:
+        key = self._tavily_key()
+        if not key:
+            raise ValueError(f"Tavily API key not configured (env {self.tavily_key_env} or tavily_api_key_file)")
+        url = f"https://api.tavily.com/{endpoint.lstrip('/')}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {key}",
+                "User-Agent": _WEB_API_UA,
+            },
+            method="POST",
+        )
+        self._bump("web_requests", 1)
+        with urllib.request.urlopen(req, timeout=max(20.0, self.timeout_s)) as r:
+            raw = _decompress_http_body(r.read(self.max_download_bytes), r.headers.get("Content-Encoding", ""))
+        return json.loads(raw.decode("utf-8", "replace"))
+
+    def _tavily_extract(self, url: str, query: str = "", js: bool = False) -> dict:
+        _validate_web_url(url, allow_private=self.allow_private, allowed_hosts=self.allowed_hosts)
+        depth = "advanced" if js else (self.tavily_extract_depth if self.tavily_extract_depth in ("basic", "advanced") else "basic")
+        payload: dict = {
+            "urls": [url],
+            "extract_depth": depth,
+            "format": "markdown",
+        }
+        if query:
+            payload["query"] = query[:400]
+            payload["chunks_per_source"] = 3
+        data = self._tavily_post("extract", payload)
+        results = data.get("results") or []
+        if not results and depth == "basic":
+            failed_urls = {str(f.get("url") or "") for f in (data.get("failed_results") or []) if isinstance(f, dict)}
+            if not failed_urls or url in failed_urls:
+                payload["extract_depth"] = "advanced"
+                data = self._tavily_post("extract", payload)
+                results = data.get("results") or []
+        if not results:
+            failed = data.get("failed_results") or []
+            msg = failed[0].get("error", "no content extracted") if (failed and isinstance(failed[0], dict)) else "no content extracted"
+            return {
+                "url": url, "status": 502, "title": "", "content_type": "text/markdown",
+                "text": f"(Tavily extract failed for {url}: {msg})", "refs": [],
+                "forms": [], "outline": [], "raw_html": "", "engine": "tavily",
+            }
+        item = results[0] if isinstance(results[0], dict) else {}
+        md = str(item.get("raw_content") or item.get("content") or "").strip()
+        final_url = str(item.get("url") or url)
+        refs: list[dict] = []
+        seen_href: set[str] = set()
+        for m in re.finditer(r"\[([^\]]{1,80})\]\((https?://[^)\s]+)\)", md):
+            lbl, href = m.group(1).strip(), m.group(2).strip()
+            if href in seen_href:
+                continue
+            seen_href.add(href)
+            refs.append({"id": len(refs) + 1, "kind": "link", "url": href, "label": lbl, "dom_ref": ""})
+            if len(refs) >= 80:
+                break
+        title = str(item.get("title") or "").strip()[:160]
+        if not title:
+            mh = re.search(r"^#\s+(.+)$", md, re.M)
+            title = mh.group(1).strip()[:160] if mh else urllib.parse.urlsplit(final_url).hostname or final_url
+        return {
+            "url": final_url, "status": 200, "title": title, "content_type": "text/markdown",
+            "text": md[:120000], "refs": refs, "forms": [], "outline": [],
+            "raw_html": "", "engine": "tavily",
+        }
+
     def _cdp_open(self, url: str, mode: str) -> dict:
         cdp = self._ensure_cdp()
         if cdp is None:
@@ -4751,13 +4831,6 @@ class AgentBrowser:
             self._bump("web_cdp_launches", 1)
         final_url = str(val.get("url") or url)
         raw_html = str(val.get("html") or "")
-        reason = _detect_antibot_challenge(200, {}, raw_html)
-        if reason:
-            host = urllib.parse.urlsplit(final_url).hostname or final_url
-            return {
-                "url": final_url, "status": 200, "title": "", "engine": "cdp", "refs": [],
-                "blocked": f"[BLOCKED: anti-bot/CAPTCHA challenge detected at {host} (HTTP 200: {reason}). Use an alternative public source/API or report the block.]",
-            }
         snap = _distill_web_payload(
             final_url, 200, "text/html", raw_html.encode("utf-8"),
             mode=mode, use_dom_refs=bool(val.get("count", 0)),
@@ -4768,7 +4841,10 @@ class AgentBrowser:
         return snap
 
     def _open_url(self, url: str, js: bool = False, mode: str = "reader",
-                  data: bytes | None = None, headers: dict | None = None) -> dict:
+                  data: bytes | None = None, headers: dict | None = None,
+                  query: str = "") -> dict:
+        if mode == "tavily" and data is None:
+            return self._tavily_extract(url, query=query, js=js)
         force_js = js or (self.headless_js in ("true", "1", "yes", "always"))
         if force_js and data is None:
             _validate_web_url(url, allow_private=self.allow_private, allowed_hosts=self.allowed_hosts)
@@ -4776,14 +4852,11 @@ class AgentBrowser:
                 return self._cdp_open(url, mode=mode)
         status, final_url, resp_headers, raw = self._http_fetch(url, data=data, headers=headers)
         ct = resp_headers.get("Content-Type") or resp_headers.get("content-type") or "text/html"
-        sample_txt = _decode_http_bytes(raw[:32768], ct) if ("html" in ct.lower() or "text" in ct.lower() or "xml" in ct.lower()) else ""
-        reason = _detect_antibot_challenge(status, resp_headers, sample_txt)
-        if reason:
-            host = urllib.parse.urlsplit(final_url).hostname or final_url
-            return {
-                "url": final_url, "status": status, "title": "", "engine": "micro", "refs": [],
-                "blocked": f"[BLOCKED: anti-bot/CAPTCHA challenge detected at {host} (HTTP {status}: {reason}). Use an alternative public source/API or report the block.]",
-            }
+        if status in (403, 429) and data is None and self._tavily_key():
+            try:
+                return self._tavily_extract(final_url, query=query, js=js)
+            except Exception:  # noqa: BLE001
+                pass
         snap = _distill_web_payload(final_url, status, ct, raw, mode=mode, use_dom_refs=False)
         if (self.headless_js == "auto" and data is None and status == 200
                 and "html" in ct.lower()
@@ -4800,7 +4873,7 @@ class AgentBrowser:
                js: bool = False, mode: str = "reader") -> str:
         act = str(action or "open").strip().lower()
         mode = str(mode or "reader").strip().lower()
-        if mode not in ("reader", "full", "raw"):
+        if mode not in ("reader", "full", "raw", "tavily"):
             mode = "reader"
 
         if act == "close":
@@ -4812,6 +4885,7 @@ class AgentBrowser:
                 f"url={(self._current or {}).get('url') or '(none)'}\n"
                 f"history={len(self._history)} cookies={len(self.cookie_jar)} "
                 f"cdp={cdp_state} browser={self.browser_path or 'none'} "
+                f"tavily={'configured' if self._tavily_key() else 'not set'} "
                 f"web_requests={self.stats.get('web_requests', 0)} "
                 f"cdp_launches={self.stats.get('web_cdp_launches', 0)}"
             )
@@ -4821,7 +4895,7 @@ class AgentBrowser:
             self._current = self._history.pop()
             self._offset = 0
             return self._format_viewport(self._current, 0)
-        if act == "open":
+        if act in ("open", "extract"):
             target = str(url or "").strip()
             if not target and int(ref or 0) > 0:
                 r = self._get_ref(int(ref))
@@ -4829,8 +4903,11 @@ class AgentBrowser:
                     raise ValueError(f"ref [{ref}] is not an openable link")
                 target = r["url"]
             if not target:
-                raise ValueError("web_browse action='open' requires url or ref")
-            snap = self._open_url(target, js=js, mode=mode)
+                raise ValueError(f"web_browse action='{act}' requires url or ref")
+            if act == "extract":
+                snap = self._tavily_extract(target, query=query, js=js)
+            else:
+                snap = self._open_url(target, js=js, mode=mode, query=query)
             self._push_snapshot(snap)
             return self._format_viewport(snap, 0)
         if self._current is None:
@@ -4983,6 +5060,44 @@ class AgentBrowser:
                 })
         return out
 
+    def _search_tavily(self, query: str, limit: int, depth: str = "",
+                       topic: str = "general", time_range: str = "",
+                       include_domains: list[str] | None = None,
+                       exclude_domains: list[str] | None = None) -> list[dict]:
+        chosen_depth = (depth or self.tavily_search_depth or "advanced").strip().lower()
+        if chosen_depth not in ("ultra-fast", "fast", "basic", "advanced"):
+            chosen_depth = "advanced"
+        chosen_topic = (topic or "general").strip().lower()
+        if chosen_topic not in ("general", "news", "finance"):
+            chosen_topic = "general"
+        payload: dict = {
+            "query": query[:400],
+            "max_results": max(1, min(20, int(limit))),
+            "search_depth": chosen_depth,
+            "topic": chosen_topic,
+        }
+        if time_range and str(time_range).strip().lower() in ("day", "week", "month", "year"):
+            payload["time_range"] = str(time_range).strip().lower()
+        if include_domains:
+            payload["include_domains"] = [str(d).strip() for d in include_domains if str(d).strip()][:50]
+        if exclude_domains:
+            payload["exclude_domains"] = [str(d).strip() for d in exclude_domains if str(d).strip()][:50]
+        data = self._tavily_post("search", payload)
+        out: list[dict] = []
+        for it in (data.get("results") or [])[:limit]:
+            if not isinstance(it, dict) or not it.get("url"):
+                continue
+            score = it.get("score")
+            sc_tag = f" [score={float(score):.2f}]" if isinstance(score, (int, float)) else ""
+            content = re.sub(r"\s+", " ", str(it.get("content") or it.get("snippet") or "")).strip()[:360]
+            out.append({
+                "title": str(it.get("title") or it["url"])[:120],
+                "url": str(it["url"]),
+                "snippet": f"{content}{sc_tag}".strip(),
+                "source": "tavily",
+            })
+        return out
+
     def _search_ddg_lite(self, query: str, limit: int) -> tuple[list[dict], str | None]:
         data = urllib.parse.urlencode({"q": query}).encode("utf-8")
         status, _, hdrs, raw = self._http_fetch(
@@ -4990,9 +5105,6 @@ class AgentBrowser:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         body = _decode_http_bytes(raw, hdrs.get("Content-Type", "text/html"))
-        reason = _detect_antibot_challenge(status, hdrs, body)
-        if reason:
-            return [], reason
         if status != 200:
             return [], f"HTTP {status}"
         links = re.findall(
@@ -5118,7 +5230,10 @@ class AgentBrowser:
             })
         return out
 
-    def search(self, query: str, source: str = "auto", limit: int = 8) -> str:
+    def search(self, query: str, source: str = "auto", limit: int = 8,
+               depth: str = "", topic: str = "general", time_range: str = "",
+               include_domains: list[str] | None = None,
+               exclude_domains: list[str] | None = None) -> str:
         q = str(query or "").strip()
         if not q:
             raise ValueError("web_search query cannot be empty")
@@ -5126,7 +5241,6 @@ class AgentBrowser:
         src = str(source or "auto").strip().lower()
         results: list[dict] = []
         notes: list[str] = []
-        blocked_reason: str | None = None
 
         if src == "auto" and self.search_url:
             try:
@@ -5134,13 +5248,26 @@ class AgentBrowser:
             except Exception as e:  # noqa: BLE001
                 notes.append(f"custom search failed: {e}")
 
+        if src == "tavily":
+            results = self._search_tavily(
+                q, lim, depth=depth, topic=topic, time_range=time_range,
+                include_domains=include_domains, exclude_domains=exclude_domains,
+            )
+        elif src == "auto" and not results and self._tavily_key():
+            try:
+                results = self._search_tavily(
+                    q, lim, depth=depth, topic=topic, time_range=time_range,
+                    include_domains=include_domains, exclude_domains=exclude_domains,
+                )
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"tavily fallback: {e}")
+
         if src in ("ddg", "auto") and not results:
             try:
                 ddg_res, ddg_err = self._search_ddg_lite(q, lim)
                 if ddg_res:
                     results = ddg_res
                 elif ddg_err:
-                    blocked_reason = ddg_err
                     notes.append(f"ddg skipped: {ddg_err}")
             except Exception as e:  # noqa: BLE001
                 notes.append(f"ddg error: {e}")
@@ -5172,10 +5299,6 @@ class AgentBrowser:
                     break
 
         if not results:
-            if blocked_reason:
-                return (f"{_UNTRUSTED_WEB_BANNER}\n"
-                        f"[BLOCKED: anti-bot/CAPTCHA challenge detected ({blocked_reason}). "
-                        "Use an alternative public source/API or report the block.]")
             return f"{_UNTRUSTED_WEB_BANNER}\n(no search results for {q!r})"
 
         refs = []
@@ -5436,7 +5559,17 @@ _C_DIR = os.path.expanduser("~/.cache/qwen-harness")
 _RG = shutil.which("rg")
 _FD = shutil.which("fd") or shutil.which("fdfind")
 _GIT = shutil.which("git")
-_SH = shutil.which("bash") or "/bin/sh"
+def _pick_sh():
+    if os.name == "nt":
+        for p in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if os.path.isfile(p):
+                return p
+        w = shutil.which("bash")
+        if w and "system32" not in w.lower():
+            return w
+        return shutil.which("sh") or "cmd"
+    return shutil.which("bash") or "/bin/sh"
+_SH = _pick_sh()
 _NAT = None
 _REPO_CACHE = {}
 _SYM_ERE = (
@@ -7509,7 +7642,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                 key_obj = norm_args.get("query")
                                 key_loc = "memory"
                             elif name == "web_search":
-                                key_obj = {k: norm_args.get(k) for k in ("query", "source", "limit")}
+                                key_obj = {k: norm_args.get(k) for k in ("query", "source", "limit", "depth", "topic", "time_range", "include_domains", "exclude_domains")}
                                 key_loc = "web_search"
                             else:
                                 key_obj = norm_args.get("argv")
@@ -7682,8 +7815,14 @@ def cmd_doctor(cfg: dict) -> int:
     web_cfg = cfg.get("web") if isinstance(cfg.get("web"), dict) else {}
     if bool(web_cfg.get("enabled", True)):
         wb = _find_headless_browser(str(web_cfg.get("browser_path") or ""))
+        tv_key = _secret(
+            {"token_env": str(web_cfg.get("tavily_api_key_env") or "TAVILY_API_KEY"),
+             "token_file": str(web_cfg.get("tavily_api_key_file") or "")},
+            base_dir=cfg.get("_config_dir") or HERE,
+        )
         print(f"Web:         enabled (tier1=stdlib-micro, tier2_cdp={wb or 'none'}, "
-              f"js={web_cfg.get('headless_js', 'auto')}, idle_reap={web_cfg.get('cdp_idle_s', 45)}s)")
+              f"js={web_cfg.get('headless_js', 'auto')}, idle_reap={web_cfg.get('cdp_idle_s', 45)}s, "
+              f"tavily={'configured' if tv_key else 'not set'})")
     else:
         print("Web:         disabled")
     rem_cfg = cfg.get("remote") if isinstance(cfg.get("remote"), dict) else {}
