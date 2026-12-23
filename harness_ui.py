@@ -55,6 +55,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("model", "Model ID (auto)", "str", None, "Connection"),
     ("write_root", "Workspace Root", "str", None, "Connection"),
     ("default_shell", "Default Shell", "enum", ("auto", "fastsh", "pwsh", "powershell", "bash", "sh", "direct"), "Connection"),
+    ("allow_all_commands", "Allow All Commands", "bool", None, "Connection"),
     ("think", "Think Level", "enum", ("off", "low", "med", "high"), "Quality & Steps"),
     ("temperature", "Temperature", "float", (0.0, 2.0), "Quality & Steps"),
     ("top_p", "Top-P", "float", (0.0, 1.0), "Quality & Steps"),

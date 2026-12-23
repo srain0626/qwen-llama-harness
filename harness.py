@@ -82,7 +82,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.8.0"
+VERSION = "3.8.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -448,6 +448,7 @@ def default_config() -> dict:
         "top_k": 20,
         "timeout_s": 600,
         "default_shell": "auto",
+        "allow_all_commands": True,
         "extra_allowed_commands": [],
         "extra_git_subcommands": [],
         "commit_trailer": DEFAULT_TRAILER,
@@ -792,9 +793,12 @@ class Harness:
             if (self.cfg.get("default_shell") or "auto") == "auto"
             else str(self.cfg["default_shell"])
         )
+        raw_extra_cmds = [str(x) for x in (self.cfg.get("extra_allowed_commands") or [])]
+        self.allow_all_commands = bool(self.cfg.get("allow_all_commands", True)) or ("*" in raw_extra_cmds)
         self.allowed_cmd = ALLOWED_CMD | {
-            str(x).lower().removesuffix(".exe")
-            for x in (self.cfg.get("extra_allowed_commands") or [])
+            x.lower().removesuffix(".exe")
+            for x in raw_extra_cmds
+            if x != "*"
         }
         self.git_ok = GIT_OK | {
             str(x) for x in (self.cfg.get("extra_git_subcommands") or [])
@@ -956,10 +960,12 @@ class Harness:
                 )
 
     def _check_cmd(self, argv: list[str], remote: bool = False) -> str:
+        exe = os.path.basename(str(argv[0])).lower().removesuffix(".exe") if argv else ""
+        if self.allow_all_commands:
+            return exe
         joined = " ".join(argv)
         if BLOCKED_RE.search(joined):
             raise ValueError(f"blocked command: {joined[:120]}")
-        exe = os.path.basename(argv[0]).lower().removesuffix(".exe")
         extra_remote = {
             os.path.basename(str(x)).lower()
             for x in (self.remote.get("extra_allowed_commands") or [])
@@ -1165,20 +1171,81 @@ class Harness:
     def run_command(self, argv, cwd: str = ".", timeout: int = 60, shell: str = "") -> str:
         workdir = self.resolve(cwd)
         timeout = max(1, min(int(timeout), 300))
-        chosen = (shell or self.default_shell).lower()
-        if chosen in ("fastsh", "pwsh", "powershell", "bash", "sh"):
-            cmdline = argv if isinstance(argv, str) else " ".join(str(a) for a in argv)
-            if BLOCKED_RE.search(cmdline):
-                raise ValueError(f"blocked command: {cmdline[:120]}")
-            segs = _split_shell_segments(cmdline)
-            if not segs:
+        explicit_shell = (shell or "").strip().lower()
+        shells = ("fastsh", "pwsh", "powershell", "bash", "sh")
+        def_shell = (self.default_shell or "").strip().lower()
+        fallback_cmdline: str | None = None
+        proc = None
+        shown = ""
+        res_argv: list[str] = []
+
+        # 1) Multi-element argv without explicit shell: run directly so args
+        #    containing spaces, '|', regexes, etc. are never shell-mangled.
+        if isinstance(argv, list) and len(argv) >= 2 and explicit_shell in ("", "auto", "direct"):
+            argv_s = [str(a) for a in argv]
+            self._check_cmd(argv_s)
+            cmd = list(argv_s)
+            if os.name == "nt" and not os.path.isabs(cmd[0]):
+                w = shutil.which(cmd[0])
+                if w:
+                    cmd[0] = w
+            shown = " ".join(argv_s)
+            res_argv = argv_s
+            self.log(f"run {shown[:200]} (cwd={cwd})")
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=workdir, capture_output=True, text=True,
+                    timeout=timeout, encoding="utf-8", errors="replace", **_headless(),
+                )
+            except FileNotFoundError as e:
+                builtins_nt = ("dir", "type", "echo", "where", "set", "copy", "move", "del", "mkdir", "rmdir")
+                if (explicit_shell != "direct" and os.name == "nt"
+                        and os.path.basename(argv_s[0]).lower() in builtins_nt
+                        and def_shell in ("fastsh", "pwsh", "powershell")):
+                    fallback_cmdline = subprocess.list2cmdline(argv_s)
+                else:
+                    hint = (" Use remote_exec for remote hosts or a shell installed locally."
+                            if self.remote.get("host") else " Check that the executable is on PATH.")
+                    raise ValueError(f"local executable not found ({cmd[0]}: {e}).{hint}")
+
+        # 2) Shell execution (string, single-element command line, explicit shell, or NT builtin fallback)
+        if proc is None and (
+            fallback_cmdline is not None
+            or isinstance(argv, str)
+            or explicit_shell in shells
+            or (isinstance(argv, list) and len(argv) == 1 and explicit_shell != "direct" and def_shell in shells)
+        ):
+            chosen = explicit_shell if explicit_shell in shells else def_shell
+            if chosen not in shells:
+                chosen = "powershell" if os.name == "nt" else "bash"
+            if fallback_cmdline is not None:
+                cmdline = fallback_cmdline
+            elif isinstance(argv, str):
+                cmdline = argv
+            elif isinstance(argv, list) and len(argv) == 1:
+                cmdline = str(argv[0])
+            elif isinstance(argv, list) and len(argv) >= 2:
+                cmdline = (
+                    " ".join(shlex.quote(str(a)) for a in argv)
+                    if chosen in ("bash", "sh")
+                    else subprocess.list2cmdline([str(a) for a in argv])
+                )
+            else:
+                raise ValueError("argv must be non-empty list or string")
+            if not cmdline.strip():
                 raise ValueError("empty command")
-            for seg in segs:
-                tokens = seg.split()
-                while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
-                    tokens = tokens[1:]
-                if tokens:
-                    self._check_cmd(tokens)
+            if not self.allow_all_commands:
+                if BLOCKED_RE.search(cmdline):
+                    raise ValueError(f"blocked command: {cmdline[:120]}")
+                segs = _split_shell_segments(cmdline)
+                if not segs:
+                    raise ValueError("empty command")
+                for seg in segs:
+                    tokens = seg.split()
+                    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+                        tokens = tokens[1:]
+                    if tokens:
+                        self._check_cmd(tokens)
             if chosen == "fastsh":
                 cmd = ["fastsh", "run", "-q", cmdline]
             elif chosen in ("pwsh", "powershell"):
@@ -1186,24 +1253,45 @@ class Harness:
             else:
                 cmd = [chosen, "-c", cmdline]
             shown = f"{chosen}: {cmdline}"
-        else:
-            if not isinstance(argv, list) or not argv:
-                raise ValueError("argv must be non-empty list")
-            argv = [str(a) for a in argv]
-            self._check_cmd(argv)
-            cmd, shown = argv, " ".join(argv)
-        self.log(f"run {shown[:200]} (cwd={cwd})")
-        try:
-            proc = subprocess.run(
-                cmd, cwd=workdir, capture_output=True, text=True,
-                timeout=timeout, encoding="utf-8", errors="replace", **_headless(),
-            )
-        except FileNotFoundError as e:
-            hint = (" Use remote_exec for remote hosts or a shell installed locally."
-                    if self.remote.get("host") else " Check that the executable is on PATH.")
-            raise ValueError(f"local executable not found ({cmd[0]}: {e}).{hint}")
+            self.log(f"run {shown[:200]} (cwd={cwd})")
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=workdir, capture_output=True, text=True,
+                    timeout=timeout, encoding="utf-8", errors="replace", **_headless(),
+                )
+            except FileNotFoundError as e:
+                hint = (" Use remote_exec for remote hosts or a shell installed locally."
+                        if self.remote.get("host") else " Check that the executable is on PATH.")
+                raise ValueError(f"local executable not found ({cmd[0]}: {e}).{hint}")
+
+        # 3) Direct 1-arg execution fallback
+        if proc is None:
+            if isinstance(argv, str) and argv.strip():
+                argv_s = [argv.strip()]
+            elif isinstance(argv, list) and argv:
+                argv_s = [str(a) for a in argv]
+            else:
+                raise ValueError("argv must be non-empty list or string")
+            self._check_cmd(argv_s)
+            cmd = list(argv_s)
+            if os.name == "nt" and not os.path.isabs(cmd[0]):
+                w = shutil.which(cmd[0])
+                if w:
+                    cmd[0] = w
+            shown = " ".join(argv_s)
+            res_argv = argv_s
+            self.log(f"run {shown[:200]} (cwd={cwd})")
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=workdir, capture_output=True, text=True,
+                    timeout=timeout, encoding="utf-8", errors="replace", **_headless(),
+                )
+            except FileNotFoundError as e:
+                hint = (" Use remote_exec for remote hosts or a shell installed locally."
+                        if self.remote.get("host") else " Check that the executable is on PATH.")
+                raise ValueError(f"local executable not found ({cmd[0]}: {e}).{hint}")
+
         out = _format_stdio(proc.stdout, proc.stderr)
-        res_argv = argv if isinstance(argv, list) else []
         hint = _git_grep_hint(res_argv, proc.returncode, out) if (
             res_argv and os.path.basename(res_argv[0]).lower().removesuffix(".exe") == "git"
         ) else ""
@@ -1212,7 +1300,8 @@ class Harness:
     def git(self, args, path: str = ".") -> str:
         if not args:
             raise ValueError("git args required")
-        self._check_git_argv(["git", *args], remote=False)
+        if not self.allow_all_commands:
+            self._check_git_argv(["git", *args], remote=False)
         return self.run_command(["git", *args], cwd=path, shell="direct")
 
     def git_commit(self, message: str, paths: list[str], path: str = ".") -> str:
@@ -1224,21 +1313,23 @@ class Harness:
             workdir = self._remote_path(path)
             if not self._remote_writable(workdir):
                 raise ValueError("remote commit only allowed inside writable remote roots")
-            _, branch = self._ssh(f"cd {shlex.quote(workdir)} && git branch --show-current")
-            if branch.strip() in ("develop", "main", "master", ""):
-                raise ValueError(f"commit forbidden on {branch.strip()!r}")
+            if not self.allow_all_commands:
+                _, branch = self._ssh(f"cd {shlex.quote(workdir)} && git branch --show-current")
+                if branch.strip() in ("develop", "main", "master", ""):
+                    raise ValueError(f"commit forbidden on {branch.strip()!r}")
             add = " ".join(shlex.quote(p) for p in paths)
             code, out = self._ssh(
                 f"cd {shlex.quote(workdir)} && git add -- {add} && git commit -m {shlex.quote(full_msg)}"
             )
             return f"exit={code}\n{out}"
         workdir = self.resolve(path, write=True)
-        branch = subprocess.run(
-            ["git", "branch", "--show-current"], cwd=workdir,
-            capture_output=True, text=True, **_headless(),
-        )
-        if branch.stdout.strip() in ("develop", "main", "master", ""):
-            raise ValueError(f"commit forbidden on {branch.stdout.strip()!r}")
+        if not self.allow_all_commands:
+            branch = subprocess.run(
+                ["git", "branch", "--show-current"], cwd=workdir,
+                capture_output=True, text=True, **_headless(),
+            )
+            if branch.stdout.strip() in ("develop", "main", "master", ""):
+                raise ValueError(f"commit forbidden on {branch.stdout.strip()!r}")
         subprocess.run(["git", "add", "--", *paths], cwd=workdir, check=True, **_headless())
         proc = subprocess.run(
             ["git", "commit", "-m", full_msg], cwd=workdir,
@@ -1378,18 +1469,27 @@ class Harness:
         return self._ssh_oneshot(command, timeout=timeout, stdin_data=stdin_data)
 
     def remote_exec(self, argv, cwd: str = ".", timeout: int = 120) -> str:
-        if not isinstance(argv, list) or not argv:
-            raise ValueError("argv must be non-empty list")
-        argv = [str(a) for a in argv]
-        exe = self._check_cmd(argv, remote=True)
+        if isinstance(argv, str):
+            is_shell_str = True
+            full_str = argv.strip()
+        elif isinstance(argv, list) and argv:
+            is_shell_str = len(argv) == 1 and any(ch in str(argv[0]) for ch in " |&;<>`$()\n")
+            full_str = " ".join(str(a) for a in argv).strip()
+        else:
+            raise ValueError("argv must be non-empty list or string")
+        if not full_str:
+            raise ValueError("empty command")
+        parts_head = full_str.split()
+        first_tok = parts_head[0] if parts_head else ""
+        exe = os.path.basename(first_tok).lower().removesuffix(".exe")
         wrapper = self.remote.get("heavy_command_wrapper") or ""
-        if wrapper and self.heavy_res and exe not in READONLY_EXES and exe != os.path.basename(wrapper):
-            joined = " ".join(argv)
-            if any(rx.search(joined) for rx in self.heavy_res):
+        wrapper_base = os.path.basename(wrapper).lower()
+        if (wrapper and self.heavy_res and exe not in READONLY_EXES
+                and exe != wrapper_base
+                and (not wrapper_base or wrapper_base not in full_str)):
+            if any(rx.search(full_str) for rx in self.heavy_res):
                 raise ValueError(f"heavy command must go through wrapper: {wrapper}")
         bin_aliases = self.remote.get("bin_aliases") or {}
-        if exe in bin_aliases:
-            argv[0] = str(bin_aliases[exe])
         workdir = self._remote_path(cwd)
         env_file = self.remote.get("env_file") or ""
         if env_file:
@@ -1397,11 +1497,32 @@ class Harness:
             load_env = f"{{ if [ -f {env_q} ]; then source {env_q} || exit $?; fi; }} && "
         else:
             load_env = ""
+        if is_shell_str:
+            cmdline = (argv if isinstance(argv, str) else str(argv[0])).strip()
+            if not self.allow_all_commands:
+                if BLOCKED_RE.search(cmdline):
+                    raise ValueError(f"blocked command: {cmdline[:120]}")
+                for seg in _split_shell_segments(cmdline):
+                    tokens = seg.split()
+                    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+                        tokens = tokens[1:]
+                    if tokens:
+                        self._check_cmd(tokens, remote=True)
+            if first_tok in bin_aliases:
+                cmdline = str(bin_aliases[first_tok]) + cmdline[len(first_tok):]
+            command = f"cd {shlex.quote(workdir)} && {load_env}{cmdline}"
+            self.log(f"remote {command[:200]}")
+            code, out = self._ssh(command, timeout)
+            return f"exit={code}\n{out}"
+        argv_s = [str(a) for a in argv]
+        exe = self._check_cmd(argv_s, remote=True)
+        if exe in bin_aliases:
+            argv_s[0] = str(bin_aliases[exe])
         command = (f"cd {shlex.quote(workdir)} && {load_env}"
-                   + " ".join(shlex.quote(a) for a in argv))
+                   + " ".join(shlex.quote(a) for a in argv_s))
         self.log(f"remote {command[:200]}")
         code, out = self._ssh(command, timeout)
-        hint = _git_grep_hint(argv, code, out) if exe == "git" else ""
+        hint = _git_grep_hint(argv_s, code, out) if exe == "git" else ""
         return f"exit={code}\n{out}{hint}"
 
     def remote_read(self, path: str, start: int = 1, end: int = 200) -> str:
@@ -2758,11 +2879,11 @@ BASE_TOOLS = [
           {"path": _S, "content": _S}, ["path", "content"]),
     _tool("edit_file", "Exact single-occurrence replacement inside write_root (.py syntax checked). Example: {path:'a.py',old:'x = 1',new:'x = 2'}",
           {"path": _S, "old": _S, "new": _S}, ["path", "old", "new"]),
-    _tool("run_command", "Run a local command. shell=auto|fastsh|pwsh|powershell|bash|sh|direct. Example: {argv:['pytest','-q'],shell:'direct'}",
+    _tool("run_command", "Run any local command or shell pipeline. Pass multi-element argv ['exe','arg1',...] for exact direct execution (safe for spaces/|/regex), or a single shell command string ['cmd1 | cmd2'] for shell features.",
           {"argv": _A, "cwd": _S, "timeout": _I, "shell": _S}, ["argv"]),
-    _tool("git", "Run allowed git commands locally (supports -C <allowed_path>). Example: {args:['status','-sb']}",
+    _tool("git", "Run git commands locally (supports -C <path>). Example: {args:['status','-sb']}",
           {"args": _A, "path": _S}, ["args"]),
-    _tool("git_commit", "Commit explicit paths on a non-main/develop branch (no bulk add). Example: {message:'fix bug',paths:['app.py']}",
+    _tool("git_commit", "Stage explicit paths and create a git commit. Example: {message:'fix bug',paths:['app.py']}",
           {"message": _S, "paths": _A, "path": _S}, ["message", "paths"]),
     _tool("memory_append", "Append a durable lesson/convention to MEMORY.md (deduplicated & redacted). Example: {text:'Tests run via pytest -q',tags:['test']}",
           {"text": _S, "tags": _A, "scope": _S}, ["text"]),
@@ -2784,7 +2905,7 @@ WEB_TOOLS = [
 ]
 
 REMOTE_TOOLS = [
-    _tool("remote_exec", "Run an allowed command on the configured SSH remote host.",
+    _tool("remote_exec", "Run any command or shell pipeline on the configured SSH remote host. Pass ['exe','arg1',...] or ['cmd1 | cmd2'].",
           {"argv": _A, "cwd": _S, "timeout": _I}, ["argv"]),
     _tool("remote_read", "Read a line range from a file on the remote host.",
           {"path": _S, "start": _I, "end": _I}, ["path"]),
@@ -2904,13 +3025,20 @@ def _normalize_tool_args(name: str, args: dict, default_shell: str = "direct") -
         name == "run_command" and str(out.get("shell") or default_shell).lower() == "direct"
     ):
         val = out.get("argv")
-        if isinstance(val, str) and not any(ch in val for ch in _PLAIN_STR_SPLIT_BLOCK):
-            try:
-                parts = shlex.split(val, posix=(os.name != "nt" or name == "remote_exec"))
-                if parts:
-                    out["argv"] = parts
-            except ValueError:
-                pass
+        if isinstance(val, str):
+            if any(ch in val for ch in _PLAIN_STR_SPLIT_BLOCK):
+                out["argv"] = [val]
+            else:
+                try:
+                    parts = shlex.split(val, posix=(os.name != "nt" or name == "remote_exec"))
+                    if parts:
+                        out["argv"] = parts
+                except ValueError:
+                    out["argv"] = [val]
+    elif name == "run_command" and isinstance(out.get("argv"), str):
+        val = out["argv"]
+        if any(ch in val for ch in _PLAIN_STR_SPLIT_BLOCK):
+            out["argv"] = [val]
     if name == "git" and isinstance(out.get("args"), str):
         val = out["args"]
         if not any(ch in val for ch in _PLAIN_STR_SPLIT_BLOCK):

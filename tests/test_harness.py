@@ -263,14 +263,60 @@ class PublicHarnessTests(unittest.TestCase):
             self.assertNotIn(sec, f.read())
 
     def test_shell_safety_and_git_flags(self):
-        self.assertIsNone(harness.BLOCKED_RE.search("enforce workforce rules"))
-        self.assertIsNotNone(harness.BLOCKED_RE.search("git push --force origin main"))
-        self.h._check_git_argv(["git", "-C", self.tmp.name, "status", "-sb"])
-        self.h._check_git_argv(["git", "--no-pager", "merge-base", "HEAD", "HEAD"])
+        # Default v3.8.1: allow_all_commands=True permits arbitrary commands,
+        # git flags/subcommands, shell pipelines, and command substitutions.
+        self.assertTrue(self.h.allow_all_commands)
+        self.assertEqual(self.h._check_cmd(["gh", "pr", "view", "1"]), "gh")
+        self.assertEqual(self.h._check_cmd(["curl", "http://example.com"]), "curl")
+        self.assertEqual(self.h._check_cmd(["bash", "-c", "ls"]), "bash")
+        self.assertEqual(self.h._check_cmd(["git", "-c", "core.sshCommand=x", "checkout", "main"]), "git")
+        self.assertEqual(self.h._check_cmd(["git", "remote", "set-url", "origin", "https://example.com"]), "git")
+        self.assertEqual(self.h._check_cmd(["rm", "-rf", "tmp"]), "rm")
+        self.assertEqual(self.h._check_cmd(["git", "push", "--force"]), "git")
+
+        # Multi-element argv runs directly without shell splitting on '|' or spaces.
+        direct_out = self.h.run_command([sys.executable, "-c", "import sys; print(sys.argv[1])", "fn |mut |%an"])
+        self.assertIn("exit=0", direct_out)
+        self.assertIn("fn |mut |%an", direct_out)
+
+        # Single-element shell string executes pipelines and subexpressions/substitutions.
+        if os.name == "nt":
+            sh_out = self.h.run_command(["Write-Output \"$(Write-Output sub_ok)\" | ForEach-Object { $_.ToUpper() }"], shell="powershell")
+        else:
+            sh_out = self.h.run_command(["echo $(echo sub_ok) | tr a-z A-Z"], shell="bash")
+        self.assertIn("exit=0", sh_out)
+        self.assertIn("SUB_OK", sh_out)
+
+        # remote_exec allows shell pipeline strings while still enforcing heavy_command_wrapper.
+        self.h.remote = {
+            "host": "user@dev.example",
+            "root": "/srv/ws",
+            "heavy_command_wrapper": "/opt/bin/qrun",
+            "heavy_commands": [r"\bcargo\s+test\b"],
+        }
+        self.h.heavy_res = [re.compile(r"\bcargo\s+test\b", re.I)]
+        captured = {}
+        self.h._ssh = lambda cmd, timeout=120, stdin_data=None: (captured.setdefault("cmd", cmd), (0, "ok"))[1]
+        self.assertIn("exit=0", self.h.remote_exec(["ls -la | head -n 5"]))
+        self.assertIn("ls -la | head -n 5", captured["cmd"])
         with self.assertRaises(ValueError):
-            harness._split_shell_segments("echo $(whoami)")
-        with self.assertRaises(ValueError):
-            self.h.run_command(["echo ok; curl http://example.com"], shell="bash" if os.name != "nt" else "powershell")
+            self.h.remote_exec(["cargo test --workspace"])
+        self.assertIn("exit=0", self.h.remote_exec(["qrun -- cargo test --workspace"]))
+
+        # Opt-in restricted mode (allow_all_commands=False) preserves whitelist & BLOCKED_RE.
+        r_cfg = harness._deep_merge(self.cfg, {"allow_all_commands": False})
+        rh = harness.Harness(r_cfg)
+        try:
+            self.assertIsNone(harness.BLOCKED_RE.search("enforce workforce rules"))
+            self.assertIsNotNone(harness.BLOCKED_RE.search("git push --force origin main"))
+            rh._check_git_argv(["git", "-C", self.tmp.name, "status", "-sb"])
+            rh._check_git_argv(["git", "--no-pager", "merge-base", "HEAD", "HEAD"])
+            with self.assertRaises(ValueError):
+                harness._split_shell_segments("echo $(whoami)")
+            with self.assertRaises(ValueError):
+                rh.run_command(["echo ok; curl http://example.com"], shell="bash" if os.name != "nt" else "powershell")
+        finally:
+            rh.close()
 
     def test_checkpoint_gate_preserved_on_resume(self):
         self.h.current_step = 5
@@ -326,7 +372,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.8.0", ver.stdout)
+        self.assertIn("3.8.1", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -689,23 +735,28 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertEqual([t["text"] for t in self.h.todos], ["FIRST", "second", "fourth"])
 
     def test_expanded_git_safety_aci_hints_and_grep_hints(self):
-        self.h._check_git_argv(["git", f"--git-dir={self.tmp.name}", "for-each-ref", "refs/heads"])
-        self.h._check_git_argv(["git", "-c", "core.quotepath=false", "range-diff", "HEAD~2..HEAD~1", "HEAD~1..HEAD"])
-        self.h._check_git_argv(["git", "remote", "-v"])
-        self.h._check_git_argv(["git", "remote", "show", "origin"])
-        with self.assertRaises(ValueError):
-            self.h._check_git_argv(["git", "-c", "core.sshCommand=evil", "status"])
-        with self.assertRaises(ValueError):
-            self.h._check_git_argv(["git", "remote", "set-url", "origin", "https://bad.example"])
-        with self.assertRaises(ValueError) as gh_err:
-            self.h._check_cmd(["gh", "pr", "view", "1"])
-        self.assertIn("refs/pull/", str(gh_err.exception))
-        with self.assertRaises(ValueError) as sh_err:
-            self.h._check_cmd(["bash", "-c", "ls"])
-        self.assertIn("without a shell wrapper", str(sh_err.exception))
-        with self.assertRaises(ValueError) as git_err:
-            self.h._check_git_argv(["git", "checkout", "main"])
-        self.assertIn("git show", str(git_err.exception))
+        r_cfg = harness._deep_merge(self.cfg, {"allow_all_commands": False})
+        rh = harness.Harness(r_cfg)
+        try:
+            rh._check_git_argv(["git", f"--git-dir={self.tmp.name}", "for-each-ref", "refs/heads"])
+            rh._check_git_argv(["git", "-c", "core.quotepath=false", "range-diff", "HEAD~2..HEAD~1", "HEAD~1..HEAD"])
+            rh._check_git_argv(["git", "remote", "-v"])
+            rh._check_git_argv(["git", "remote", "show", "origin"])
+            with self.assertRaises(ValueError):
+                rh._check_git_argv(["git", "-c", "core.sshCommand=evil", "status"])
+            with self.assertRaises(ValueError):
+                rh._check_git_argv(["git", "remote", "set-url", "origin", "https://bad.example"])
+            with self.assertRaises(ValueError) as gh_err:
+                rh._check_cmd(["gh", "pr", "view", "1"])
+            self.assertIn("refs/pull/", str(gh_err.exception))
+            with self.assertRaises(ValueError) as sh_err:
+                rh._check_cmd(["bash", "-c", "ls"])
+            self.assertIn("without a shell wrapper", str(sh_err.exception))
+            with self.assertRaises(ValueError) as git_err:
+                rh._check_git_argv(["git", "checkout", "main"])
+            self.assertIn("git show", str(git_err.exception))
+        finally:
+            rh.close()
         # git grep hints
         self.assertIn("revision/tree", harness._git_grep_hint(["git", "grep", "foo"], 128, "fatal: this operation must be run in a work tree"))
         self.assertIn("-E", harness._git_grep_hint(["git", "grep", "-n", "foo|bar"], 1, ""))
@@ -1764,7 +1815,7 @@ class PublicHarnessTests(unittest.TestCase):
             # Tab 3: Settings -> navigate down to think enum, cycle, save
             self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "TAB"))
             self.assertEqual(ts.tab, 3)
-            for _ in range(4):
+            for _ in range(5):
                 harness_ui.handle_tui_key(ctrl, ts, "DOWN")
             self.assertEqual(harness_ui.SETTINGS_SCHEMA[ts.sel_setting][0], "think")
             harness_ui.handle_tui_key(ctrl, ts, "ENTER")
@@ -1773,6 +1824,7 @@ class PublicHarnessTests(unittest.TestCase):
             self.assertEqual(ts.pending_edits, {})
             f3 = harness_ui.render_tui_frame(ctrl, ts, width=120, height=34)
             self.assertIn("Think Level", f3)
+            self.assertIn("Allow All Commands", f3)
             # Memory search prompt entry & cancel
             self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "1"))
             self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "/"))

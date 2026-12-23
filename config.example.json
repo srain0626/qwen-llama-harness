@@ -9,6 +9,7 @@
   "top_p": 0.95,
   "top_k": 20,
   "default_shell": "auto",
+  "allow_all_commands": true,
   "quality": {
     "mode": "strict",
     "critic_rounds": 2,

@@ -19,8 +19,7 @@ An ultra-lightweight, **zero-dependency** (Python standard library only) agent h
   - Separate `critic_review` cross-checks the draft against both the ledger and a harness-recorded deterministic `fact_log` (commands, exit codes, `stderr` presence, MCP/A2A outputs) with repetition-loop truncation.
 - **SWE-agent style editing & safety**:
   - `.py` syntax validation (`compile()`) on `edit_file` and `remote_edit`, plus `difflib` closest-line-window hints and duplicate line numbers on mismatch.
-  - Word-boundary-safe dangerous command blocking (`enforce`/`workforce` allowed; `git push`, `--force`, `rm -rf`, `git reset --hard`, bulk `git add` blocked).
-  - Quote-aware shell chaining checks (`;`, `&&`, `||`, `|`, `&`, newline) and command substitution (`$(`, `` ` ``) blocking.
+  - All commands, shells, git subcommands/flags, pipelines, redirections, and command substitutions are allowed by default (`allow_all_commands: true`, `v3.8.1`). Set `"allow_all_commands": false` to enable the opt-in command/git whitelist and `BLOCKED_RE` guardrails. Multi-element `argv` lists run directly (preserving spaces, `|`, and regex metacharacters verbatim without shell mangling), while single-element strings run through the configured shell.
   - `stdout` / `[stderr]` separation for accurate verification evidence.
   - Supports `git -C <allowed_path>`, `--no-pager`, and read-only subcommands (`merge-base`, `cat-file`, `diff-tree`, `ls-remote`, `rev-list`, `blame`, `grep`, `ls-tree`, `show-ref`).
   - Secret redaction across logs, live stream, status JSON, and checkpoints.

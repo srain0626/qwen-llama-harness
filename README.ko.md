@@ -19,7 +19,7 @@
   - 하네스가 자동 기록한 `fact_log`(명령·종료코드·`stderr` 여부·MCP/A2A 응답)를 `critic_review`가 원장·초안과 함께 대조합니다.
 - **SWE-agent 스타일 편집 안전성**:
   - `.py` 문법 검사(`compile()`) 및 치환 실패 시 `difflib` 유사 구간(줄 번호·유사도)·중복 줄 번호 안내.
-  - `stdout`/`[stderr]` 분리 표기, 단어 경계 기반 위험 명령 차단, 따옴표 인지 쉘 체이닝 검사 및 명령 치환(`$(`, `` ` ``) 차단.
+  - `stdout`/`[stderr]` 분리 표기, 기본 전체 명령 허용(`allow_all_commands: true`, `v3.8.1` — 쉘 파이프·리다이렉션·명령 치환·모든 `git` 서브커맨드/플래그 허용; 다중 원소 `argv`는 쉘 파싱 없이 직접 실행해 공백·`|`·정규식 손상 방지). 제한 화이트리스트가 필요하면 `"allow_all_commands": false`로 전환할 수 있습니다.
   - `git -C <허용경로>`, `--no-pager`, 읽기 전용 서브커맨드 허용.
   - 로그·실시간 출력·상태 JSON·체크포인트 전체 비밀정보 마스킹.
   - Windows 콘솔 창 숨김(헤드리스) 및 OS별 기본 쉘 자동 선택(`fastsh` → `pwsh` → `powershell` / `bash` → `sh`).
