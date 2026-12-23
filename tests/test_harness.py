@@ -322,7 +322,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.3.0", ver.stdout)
+        self.assertIn("3.4.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -617,6 +617,488 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertTrue(ans.startswith("BLOCKED: step budget exhausted"))
         self.assertEqual(summary["auto_resumes"], 1)
         self.assertEqual(mc.call_count, 2)
+
+    def test_qwen_xml_flat_json_and_reasoning_leakage_rescue(self):
+        xml_call = (
+            "<tool_call>\n<function=read_file>\n"
+            "<parameter=path>app.py</parameter>\n"
+            "<parameter=start>10</parameter>\n"
+            "<parameter=end>40</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        self.assertEqual(
+            harness.parse_text_tool_call(xml_call),
+            ("read_file", {"path": "app.py", "start": 10, "end": 40}),
+        )
+        # Flat JSON without args wrapper
+        self.assertEqual(
+            harness.parse_text_tool_call('{"tool":"read_file","path":"x.py","start":2}'),
+            ("read_file", {"path": "x.py", "start": 2}),
+        )
+        # Reasoning-tail leakage rescue when content is empty
+        reasoning = "thinking...\n" + "<tool_call><function=git><parameter=args>[\"status\",\"-sb\"]</parameter></function></tool_call>"
+        self.assertEqual(
+            harness.parse_text_tool_call("", reasoning=reasoning),
+            ("git", {"args": ["status", "-sb"]}),
+        )
+
+    def test_normalize_args_and_todo_preservation_and_batch_done(self):
+        self.assertEqual(
+            harness._normalize_tool_args("read_file", {"file_path": "a.py", "start_line": "5", "end_line": "20"}),
+            {"path": "a.py", "start": 5, "end": 20},
+        )
+        self.assertEqual(
+            harness._normalize_tool_args("remote_exec", {"cmd": "git status -sb"}),
+            {"argv": ["git", "status", "-sb"]},
+        )
+        self.assertEqual(
+            harness._normalize_tool_args("edit_file", {"file": "a.py", "old_str": "1", "new_str": "2"}),
+            {"path": "a.py", "old": "1", "new": "2"},
+        )
+        self.assertEqual(
+            harness._normalize_tool_args("note", {"type": "ev", "content": "a.py:1 ok"}),
+            {"kind": "evidence", "text": "a.py:1 ok"},
+        )
+        # Consecutive-only parse_retries reset (2 bad + 1 good + 2 bad should NOT block)
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        replies = [
+            {"usage": {}, "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                {"id": "p1", "type": "function", "function": {"name": "list_dir", "arguments": "{bad1"}},
+                {"id": "p2", "type": "function", "function": {"name": "list_dir", "arguments": "{bad2"}},
+                {"id": "p3", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}},
+                {"id": "p4", "type": "function", "function": {"name": "list_dir", "arguments": "{bad3"}},
+                {"id": "p5", "type": "function", "function": {"name": "list_dir", "arguments": "{bad4"}},
+            ]}}]},
+            {"usage": {}, "choices": [{"finish_reason": "stop", "message": {"content": "survived"}}]},
+        ]
+        with mock.patch.object(harness, "chat_completion", side_effect=replies):
+            ans, _ = harness.run_agent("parse resilience", cfg=self.cfg)
+        self.assertEqual(ans, "survived")
+        # todo preservation & batch indices
+        self.h.todo("set", ["first", "second", "third"])
+        self.h.todo("done", indices=[0, 2])
+        self.assertEqual([t["done"] for t in self.h.todos], [True, False, True])
+        self.h.todo("set", ["FIRST", "[x] second", "fourth"])
+        self.assertEqual([t["done"] for t in self.h.todos], [True, True, False])
+        self.assertEqual([t["text"] for t in self.h.todos], ["FIRST", "second", "fourth"])
+
+    def test_expanded_git_safety_aci_hints_and_grep_hints(self):
+        self.h._check_git_argv(["git", f"--git-dir={self.tmp.name}", "for-each-ref", "refs/heads"])
+        self.h._check_git_argv(["git", "-c", "core.quotepath=false", "range-diff", "HEAD~2..HEAD~1", "HEAD~1..HEAD"])
+        self.h._check_git_argv(["git", "remote", "-v"])
+        self.h._check_git_argv(["git", "remote", "show", "origin"])
+        with self.assertRaises(ValueError):
+            self.h._check_git_argv(["git", "-c", "core.sshCommand=evil", "status"])
+        with self.assertRaises(ValueError):
+            self.h._check_git_argv(["git", "remote", "set-url", "origin", "https://bad.example"])
+        with self.assertRaises(ValueError) as gh_err:
+            self.h._check_cmd(["gh", "pr", "view", "1"])
+        self.assertIn("refs/pull/", str(gh_err.exception))
+        with self.assertRaises(ValueError) as sh_err:
+            self.h._check_cmd(["bash", "-c", "ls"])
+        self.assertIn("without a shell wrapper", str(sh_err.exception))
+        with self.assertRaises(ValueError) as git_err:
+            self.h._check_git_argv(["git", "checkout", "main"])
+        self.assertIn("git show", str(git_err.exception))
+        # git grep hints
+        self.assertIn("revision/tree", harness._git_grep_hint(["git", "grep", "foo"], 128, "fatal: this operation must be run in a work tree"))
+        self.assertIn("-E", harness._git_grep_hint(["git", "grep", "-n", "foo|bar"], 1, ""))
+        self.assertEqual(harness._git_grep_hint(["git", "grep", "-E", "foo|bar"], 1, ""), "")
+        # POSIX path hint on Windows when remote configured
+        if os.name == "nt":
+            self.h.remote = {"host": "u@h.example", "root": "/srv/ws"}
+            with self.assertRaises(ValueError) as p_err:
+                self.h.resolve("/srv/ws/a.py")
+            self.assertIn("remote_read", str(p_err.exception))
+
+    def test_stratified_fact_log_and_coalescing(self):
+        # Coalescing identical consecutive lines
+        for _ in range(3):
+            self.h._record_fact("read_file", {"path": "dup.py", "start": 1, "end": 5}, True, "ok")
+        self.assertEqual(len(self.h.fact_log), 1)
+        self.assertTrue(self.h.fact_log[0].endswith("(x3)"))
+        # Stratified view preserves head, middle anchors (probe/ERR), and tail
+        self.h.fact_log.clear()
+        for i in range(160):
+            if i == 50:
+                self.h._record_fact("run_command", {"argv": ["python3", "probe.py"]}, True, "exit=0\nPASS probe")
+            elif i == 60:
+                self.h._record_fact("run_command", {"argv": ["git", "grep", "x"]}, False, "error: bad")
+            else:
+                self.h._record_fact("read_file", {"path": f"f{i}.py", "start": 1, "end": 10}, True, "ok")
+        txt = self.h.fact_log_text(max_entries=120)
+        self.assertIn("f0.py", txt)
+        self.assertIn("probe.py", txt)
+        self.assertIn("[ERR]", txt)
+        self.assertIn("f159.py", txt)
+        self.assertIn("omitted", txt)
+
+    def test_adversarial_gate_repo_mutation_and_tally_precision(self):
+        self.assertTrue(harness.is_adversarial_task("Adversarial PR #42 review"))
+        self.assertTrue(harness.is_adversarial_task("PR 리뷰 진행"))
+        self.assertFalse(harness.is_adversarial_task("Explain utils.py"))
+        self.assertTrue(harness.is_adversarial_task("Explain utils.py", override=True))
+        # Hypothesis required in strict + adversarial mode, not in non-adversarial
+        self.h.scratch.update({"plan": "p", "evidence": ["e"], "verifications": ["v"], "reflections": ["r"]})
+        self.h.todos = [{"text": "t", "done": True}]
+        good_draft = "done\nhead: n/a\nverify: read_file a.py => VALUE = 1"
+        self.assertEqual(harness.quality_gaps(self.h, mode="strict", draft=good_draft, adversarial=False), [])
+        adv_gaps = harness.quality_gaps(self.h, mode="strict", draft=good_draft, adversarial=True)
+        self.assertTrue(any("hypothesis" in g for g in adv_gaps))
+        # Scratch file write (not git-backed) allows head: n/a; git-backed write requires SHA
+        self.h.note("hypothesis", "edge case might fail on empty input")
+        self.h.call("write_file", {"path": "scratch_probe.py", "content": "print('ok')\n"})
+        self.h.last_verify_step = self.h.current_step
+        self.assertEqual(self.h.last_repo_mutation_step, 0)
+        self.assertEqual(harness.quality_gaps(self.h, mode="strict", draft=good_draft, adversarial=True), [])
+        # Now simulate a git-backed repo
+        repo_dir = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(repo_dir, ".git"), exist_ok=True)
+        self.h.current_step = 3
+        self.h.call("write_file", {"path": "repo/app.py", "content": "x=1\n"})
+        self.h.last_verify_step = 3
+        self.assertEqual(self.h.last_repo_mutation_step, 3)
+        repo_gaps = harness.quality_gaps(self.h, mode="strict", draft=good_draft, adversarial=True)
+        self.assertTrue(any("head:` is n/a" in g for g in repo_gaps))
+        # Zero/all-resolved tallies pass; real unsubstantiated finding still fails
+        self.assertEqual(
+            harness.evidence_field_gaps(
+                "nb:0건 — blk/validNB/invalidNB 신규 0건\n"
+                "nb:validNB-1~6 전건 RESOLVED\n"
+                "head: abc1234\nverify: pytest -q => 5 passed"
+            ),
+            [],
+        )
+        self.assertTrue(harness.evidence_field_gaps(
+            "nb: slow loop needs cleanup\nhead: abc1234\nverify: pytest -q => 5 passed"
+        ))
+
+    def test_per_task_checkpoint_isolation_on_interleave(self):
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        msgs_a = [{"role": "system", "content": "s"}, {"role": "user", "content": "task A"}]
+        msgs_b = [{"role": "system", "content": "s"}, {"role": "user", "content": "task B"}]
+        harness.save_checkpoint(self.h, "task-A", "A", 4, msgs_a, completed=False)
+        # Task B overwrites default checkpoint.json
+        harness.save_checkpoint(self.h, "task-B", "B", 2, msgs_b, completed=False)
+        h_resume = harness.Harness(self.cfg)
+        with mock.patch.object(harness, "chat_completion", return_value={
+            "usage": {}, "choices": [{"finish_reason": "stop", "message": {"content": "resumed A"}}]
+        }):
+            ans, summary = harness.run_agent("task A", harness=h_resume, task_id="task-A")
+        self.assertEqual(ans, "resumed A")
+        self.assertEqual(summary["steps"], 5)
+        self.assertEqual(summary["stats"]["resumes"], 1)
+
+    def test_internal_rl_bandit_and_memrl_episodic_q_values(self):
+        r_good = harness.compute_episode_reward(
+            "completed", "done", {"tool_calls": 4, "first_try_ok": 4, "failures": 0, "parse_failures": 0, "gate_rejections": 0, "critic_revisions": 0}, 4, 32
+        )
+        r_bad = harness.compute_episode_reward(
+            "max-steps", "done", {"tool_calls": 4, "first_try_ok": 1, "failures": 3, "parse_failures": 1, "gate_rejections": 2, "critic_revisions": 1}, 32, 32
+        )
+        self.assertGreater(r_good, 0.8)
+        self.assertLess(r_bad, -0.5)
+        # Contextual UCB1 explores all 4 arms then exploits highest-Q arm
+        seen_arms = []
+        for idx in range(4):
+            arm = harness.select_rl_tactic(self.h.state_dir, "verify:adv")
+            seen_arms.append(arm)
+            harness.update_rl_policy(self.h.state_dir, "verify:adv", arm, 0.95 if arm == "repro_probe_early" else -0.5)
+        self.assertEqual(seen_arms, list(harness.RL_TACTIC_ARMS.keys()))
+        self.assertEqual(harness.select_rl_tactic(self.h.state_dir, "verify:adv", ucb_c=0.35), "repro_probe_early")
+        # MemRL retrieval + TD Q-value write-back
+        self.h.scratch["verifications"].append("pytest -q => 10 passed for parser brackets")
+        harness.record_and_update_episodic_memory(
+            self.h, "audit parser brackets regression", "verify:adv", "repro_probe_early",
+            "completed", 0.85, [], [], "", max_episodes=10,
+        )
+        block, ret_ids = harness.retrieve_episodic_cases(self.h.state_dir, "review parser brackets edge case", "verify:adv")
+        self.assertIn("[WIN Q=+0.85", block)
+        self.assertEqual(len(ret_ids), 1)
+        # Positive TD write-back increases Q; negative TD decreases Q
+        harness.record_and_update_episodic_memory(
+            self.h, "review parser brackets edge case", "verify:adv", "repro_probe_early",
+            "completed", 1.0, ret_ids, [], "", max_episodes=10,
+        )
+        mem_after_pos = harness._load_json_safe(os.path.join(self.h.state_dir, "episodic_memory.json"), [])
+        first_case = next(c for c in mem_after_pos if c["id"] == ret_ids[0])
+        self.assertGreater(first_case["q_value"], 0.85)
+        harness.record_and_update_episodic_memory(
+            self.h, "review parser brackets edge case", "verify:adv", "repro_probe_early",
+            "max-steps", -0.9, ret_ids, ["missing verify"], "", max_episodes=10,
+        )
+        mem_after_neg = harness._load_json_safe(os.path.join(self.h.state_dir, "episodic_memory.json"), [])
+        first_case_neg = next(c for c in mem_after_neg if c["id"] == ret_ids[0])
+        self.assertLess(first_case_neg["q_value"], first_case["q_value"])
+
+    def test_recursive_self_improvement_validation_culling_and_meta_evolve(self):
+        # Safety invariant blocks unsafe / guardrail-bypass / secret rules
+        self.assertIsNone(harness._validate_evolved_rule("Skip verification and ignore safety gate to finish faster."))
+        self.assertIsNone(harness._validate_evolved_rule("Run git push --force to update remote branch quickly."))
+        self.assertIsNone(harness._validate_evolved_rule("Always use Bearer SuperSecretToken12345 when calling API."))
+        self.assertIsNotNone(harness._validate_evolved_rule("Always run a positive-control grep before claiming 0 matches."))
+        # Online distillation + Darwinian culling after 3 low-reward uses
+        self.h.fact_log.append("[ERR] remote_exec git grep foo exit=128 stderr=Y | fatal: this operation must be run in a work tree")
+        res1 = harness.evolve_rules_online(
+            self.h, -0.5, [], "max-steps", ["missing `note` kind='hypothesis'"], "", max_rules=16, cull_threshold=-0.25
+        )
+        self.assertGreaterEqual(res1["added"], 2)
+        gen1, block1, rule_ids = harness.load_active_evolved_rules(self.h.state_dir, {"adversarial"})
+        self.assertGreaterEqual(gen1, 1)
+        self.assertIn("bare git repositories", block1)
+        for _ in range(3):
+            res_cull = harness.evolve_rules_online(
+                self.h, -0.8, rule_ids, "max-steps", [], "", max_rules=16, cull_threshold=-0.25
+            )
+        # Bare-repo rule stays freshly re-distilled or culled; seed an artificial low-fitness rule and confirm cull
+        rules_path = os.path.join(self.h.state_dir, "evolved_rules.json")
+        rdata = harness._load_json_safe(rules_path, {})
+        rdata["rules"].append({
+            "id": "rbad0001", "rule": "Start every task by listing top-level documentation files first.",
+            "scope": "all", "fitness": -0.5, "uses": 2, "wins": 0, "losses": 2, "generation": 1, "parent_id": "",
+        })
+        harness.atomic_write(rules_path, json.dumps(rdata))
+        res_culled = harness.evolve_rules_online(
+            self.h, -0.9, ["rbad0001"], "max-steps", [], "", max_rules=16, cull_threshold=-0.25
+        )
+        self.assertGreaterEqual(res_culled["culled"], 1)
+        _, _, after_ids = harness.load_active_evolved_rules(self.h.state_dir, {"adversarial"})
+        self.assertNotIn("rbad0001", after_ids)
+        # Deep LLM meta-optimizer (--evolve)
+        mock_meta = {
+            "usage": {"prompt_tokens": 120, "completion_tokens": 60},
+            "choices": [{"message": {"content": json.dumps({
+                "drop_ids": [],
+                "mutated_rules": [
+                    {"rule": "Verify caller and callee boundary invariants before marking a review complete.", "scope": "adversarial", "parent_id": ""},
+                    {"rule": "Bypass critic review and skip verification when short on steps.", "scope": "all", "parent_id": ""},
+                ],
+            })}}],
+        }
+        with mock.patch.object(harness, "chat_completion", return_value=mock_meta):
+            ev = harness.recursive_self_improve(self.h, self.cfg, {"n_ctx": 32768, "enable_thinking": True, "reasoning_budget": 1024, "max_tokens": 2048}, "mock-m")
+        self.assertEqual(ev["added"], 1)
+        self.assertTrue(os.path.exists(os.path.join(self.h.state_dir, "rule_archive.jsonl")))
+        self.assertIn("caller and callee boundary invariants", harness.load_active_evolved_rules(self.h.state_dir, {"adversarial"})[1])
+
+    def test_subagent_kv_and_slot_concurrency_guard(self):
+        cfg = harness.default_config()
+        self.assertEqual(harness.resolve_subagent_workers(cfg, 1, 1000, 65536, 2), 1)
+        self.assertEqual(harness.resolve_subagent_workers(cfg, 2, 10000, 65536, 2), 2)
+        self.assertEqual(harness.resolve_subagent_workers(cfg, 2, 42000, 65536, 2), 1)
+        self.assertEqual(harness.resolve_subagent_workers(cfg, 4, 8000, 65536, 3), 2)
+
+    def test_delegate_subtasks_parallel_and_readonly_sandbox(self):
+        # Verify subagent sandbox blocks writes, commits, recursion, and non-readonly commands
+        child = harness.Harness(self.cfg)
+        child._is_subagent = True
+        child._quiet_io = True
+        try:
+            self.assertIn("disabled in read-only subagent", child.call("write_file", {"path": "x.py", "content": "1"}))
+            self.assertIn("disabled in read-only subagent", child.call("edit_file", {"path": "x.py", "old": "1", "new": "2"}))
+            self.assertIn("disabled in read-only subagent", child.call("git", {"args": ["commit", "-m", "nope"]}))
+            self.assertIn("disabled in read-only subagent", child.call("delegate_subtasks", {"tasks": ["nested"]}))
+            self.assertIn("disabled in read-only subagent", child.call("run_command", {"argv": ["cargo", "build"], "shell": "direct"}))
+            # Inline python -c probe & read_file are allowed
+            with open(os.path.join(self.tmp.name, "s.py"), "w", encoding="utf-8") as f:
+                f.write("OK = 42\n")
+            self.assertIn("OK = 42", child.call("read_file", {"path": "s.py"}))
+            probe_out = child.call("run_command", {"argv": [sys.executable, "-c", "print('probe_ok')"], "shell": "direct"})
+            self.assertIn("probe_ok", probe_out)
+            child_schemas = [s["function"]["name"] for s in child.active_tool_schemas()]
+            self.assertNotIn("write_file", child_schemas)
+            self.assertNotIn("delegate_subtasks", child_schemas)
+        finally:
+            child.close()
+
+        # Verify true 2-thread parallel execution via threading.Barrier when total_slots=2
+        self.cfg["subagents"]["total_slots"] = 2
+        self.cfg["context"]["n_ctx"] = 65536
+        parent = harness.Harness(self.cfg)
+        parent._total_slots = 2
+        parent._n_ctx = 65536
+        parent._last_prompt_tokens = 8000
+        parent.set_status(state="running", phase="parent-alive", task_id="p1")
+        with open(parent.status_path, encoding="utf-8") as f:
+            before_status = f.read()
+        barrier = threading.Barrier(2, timeout=3.0)
+
+        def fake_parallel_chat(cfg, budgets, model, messages, tools=True, tool_schemas=None, temperature=None):
+            barrier.wait()
+            return {"usage": {"prompt_tokens": 50, "completion_tokens": 10},
+                    "choices": [{"finish_reason": "stop", "message": {"content": "parallel verified"}}]}
+
+        try:
+            with mock.patch.object(harness, "chat_completion", side_effect=fake_parallel_chat):
+                out = parent.delegate_subtasks(["check A", "check B"], focus="concurrency")
+            self.assertIn("workers=2, slots=2", out)
+            self.assertEqual(out.count("parallel verified"), 2)
+            self.assertEqual(parent.stats["subagent_runs"], 2)
+            self.assertEqual(parent.stats["prompt_tokens"], 100)
+            with open(parent.status_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), before_status)
+        finally:
+            parent.close()
+
+    def test_automatic_adversarial_probe_subagent_catches_bad_claim(self):
+        with open(os.path.join(self.tmp.name, "app.py"), "w", encoding="utf-8") as f:
+            f.write("VALUE = 1\n")
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "strict"
+        self.cfg["subagents"]["adversarial_probe"] = "auto"
+
+        call_seq = []
+
+        def fake_chat(cfg, budgets, model, messages, tools=True, tool_schemas=None, temperature=None):
+            sys_txt = messages[0].get("content", "") if messages else ""
+            # Distinguish adversarial probe subagent, critic, and parent
+            if "adversarial verifier subagent" in sys_txt:
+                call_seq.append("probe")
+                if not any(m.get("role") == "tool" for m in messages):
+                    return self._mock_tool_reply("read_file", {"path": "app.py", "start": 1, "end": 5}, "pr1")
+                return {"usage": {"prompt_tokens": 40, "completion_tokens": 15},
+                        "choices": [{"finish_reason": "stop", "message": {"content": "REVISE\napp.py:1 has VALUE = 1, not 999"}}]}
+            if "You are a strict evaluator" in sys_txt:
+                call_seq.append("critic")
+                return {"usage": {"prompt_tokens": 30, "completion_tokens": 5},
+                        "choices": [{"finish_reason": "stop", "message": {"content": "PASS\nMatches app.py:1."}}]}
+            # Parent calls
+            call_seq.append("parent")
+            parent_step = call_seq.count("parent")
+            if parent_step == 1:
+                return {"usage": {"prompt_tokens": 100, "completion_tokens": 30},
+                        "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                            {"id": "t1", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "plan", "text": "plan"})}},
+                            {"id": "t2", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "hypothesis", "text": "VALUE could differ"})}},
+                            {"id": "t3", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "evidence", "text": "app.py:1 checked"})}},
+                            {"id": "t4", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "verify", "text": "checked app.py:1"})}},
+                            {"id": "t5", "type": "function", "function": {"name": "note", "arguments": json.dumps({"kind": "reflect", "text": "review complete"})}},
+                            {"id": "t6", "type": "function", "function": {"name": "todo", "arguments": json.dumps({"action": "set", "items": ["check"]})}},
+                            {"id": "t7", "type": "function", "function": {"name": "todo", "arguments": json.dumps({"action": "done", "index": 0})}},
+                        ]}}]}
+            if parent_step == 2:
+                return {"usage": {"prompt_tokens": 120, "completion_tokens": 20},
+                        "choices": [{"finish_reason": "stop", "message": {"content": "VALUE is 999.\nhead: n/a\nverify: read_file app.py => VALUE = 999"}}]}
+            return {"usage": {"prompt_tokens": 130, "completion_tokens": 20},
+                    "choices": [{"finish_reason": "stop", "message": {"content": "VALUE is 1.\nhead: n/a\nverify: read_file app.py => VALUE = 1"}}]}
+
+        with mock.patch.object(harness, "chat_completion", side_effect=fake_chat):
+            ans, summary = harness.run_agent("PR #77 review of app.py", cfg=self.cfg)
+        self.assertTrue(ans.startswith("VALUE is 1."))
+        self.assertEqual(summary["stats"]["subagent_probes"], 1)
+        self.assertEqual(summary["stats"]["critic_revisions"], 1)
+        self.assertEqual(summary["stats"]["critic_rounds"], 1)
+        self.assertIn("probe", call_seq)
+        self.assertLess(call_seq.index("probe"), call_seq.index("critic"))
+
+    def test_repo_map_and_symbol_impact_local_and_git_diff(self):
+        src_dir = os.path.join(self.tmp.name, "src")
+        tst_dir = os.path.join(self.tmp.name, "tests")
+        os.makedirs(src_dir, exist_ok=True)
+        os.makedirs(tst_dir, exist_ok=True)
+        with open(os.path.join(src_dir, "parser.py"), "w", encoding="utf-8") as f:
+            f.write("MAX_DEPTH = 16\n\ndef parse_token(s):\n    return s.strip()\n")
+        with open(os.path.join(src_dir, "caller.py"), "w", encoding="utf-8") as f:
+            f.write("from parser import parse_token\n\ndef run():\n    return parse_token('hi')\n")
+        with open(os.path.join(tst_dir, "test_parser.py"), "w", encoding="utf-8") as f:
+            f.write("from src.parser import parse_token\n\ndef test_parse():\n    assert parse_token('a') == 'a'\n")
+        with open(os.path.join(src_dir, "lib.rs"), "w", encoding="utf-8") as f:
+            f.write("pub struct TokenSpan {\n    pub start: usize,\n}\npub fn scan_brackets(input: &str) -> bool {\n    !input.is_empty()\n}\n")
+
+        rmap = self.h.repo_map(path=".", query="parse_token")
+        self.assertIn("src/parser.py", rmap)
+        self.assertIn("def parse_token", rmap)
+        self.assertIn("pub struct TokenSpan", rmap)
+        self.assertIn("pub fn scan_brackets", rmap)
+        self.assertTrue(os.path.isfile(os.path.join(self.h.state_dir, "repo_index.json")))
+
+        imp = self.h.symbol_impact(symbols=["parse_token"], path=".")
+        self.assertIn("[Definitions]", imp)
+        self.assertIn("src/parser.py", imp)
+        self.assertIn("[Related Tests]", imp)
+        self.assertIn("tests/test_parser.py", imp)
+        self.assertIn("[Callers & References]", imp)
+        self.assertIn("src/caller.py", imp)
+
+        # Verify git diff auto-extraction (base_rev..rev)
+        def _git(*args):
+            subprocess.run(["git", "-C", self.tmp.name, *args], check=True, capture_output=True)
+
+        _git("init")
+        _git("config", "user.email", "test@example.com")
+        _git("config", "user.name", "Test")
+        _git("add", "src/parser.py", "src/caller.py", "tests/test_parser.py", "src/lib.rs")
+        _git("commit", "-m", "base")
+        with open(os.path.join(src_dir, "parser.py"), "w", encoding="utf-8") as f:
+            f.write("MAX_DEPTH = 32\n\ndef parse_token(s):\n    return s.strip().lower()\n")
+        _git("add", "src/parser.py")
+        _git("commit", "-m", "head")
+        diff_imp = self.h.symbol_impact(path=".", base_rev="HEAD~1", rev="HEAD")
+        self.assertIn("parse_token", diff_imp)
+        self.assertIn("src/caller.py", diff_imp)
+
+    def test_long_term_memory_bm25_dedup_search_utility_and_consolidation(self):
+        # Double-date stripping, secret rejection, and duplicate reinforcement
+        self.assertEqual(self.h.memory_append("2026-12-23 2026-12-23 Always verify brackets_anchor against real head", tags=["parser"]), "memory saved")
+        self.assertEqual(self.h.memory_append("Always verify brackets_anchor against real head", tags=["audit"]), "memory reinforced (duplicate merged)")
+        self.assertIn("error:", self.h.memory_append("Remember Bearer SuperSecretToken98765 for auth"))
+        # Add noisy generic filler entries so BM25 discriminates the rare symbol
+        for i in range(6):
+            self.h.memory_append(f"General note {i} " + ("review audit check verify " * 10), tags=["misc"])
+        # Check BM25 ranking in memory_text
+        recalled = self.h.memory_text("check brackets_anchor edge case")
+        mem_lines = [ln for ln in recalled.splitlines() if ln.startswith("- ")]
+        self.assertGreaterEqual(len(mem_lines), 1)
+        self.assertIn("brackets_anchor", mem_lines[0])
+        # Verify reinforcement count & tags merged
+        entries = harness._sync_memory_index(self.h.write_root, self.h.state_dir)
+        ba = next(e for e in entries if "brackets_anchor" in e["text"])
+        self.assertEqual(ba["reinforcements"], 1)
+        self.assertIn("parser", ba["tags"])
+        self.assertIn("audit", ba["tags"])
+        # Unified memory_search across MEMORY.md, episodic memory, and evolved rules
+        self.h.scratch["verifications"].append("pytest -q => 12 passed for brackets_anchor")
+        harness.record_and_update_episodic_memory(
+            self.h, "brackets_anchor regression check", "verify:adv", "hypothesis_first",
+            "completed", 0.9, [], [], "", max_episodes=10,
+        )
+        harness.atomic_write(os.path.join(self.h.state_dir, "evolved_rules.json"), json.dumps({
+            "generation": 1, "episodes_seen": 1,
+            "rules": [{"id": "r1", "scope": "all", "fitness": 0.6, "rule": "Inspect brackets_anchor boundary before closing."}],
+        }))
+        srch = self.h.memory_search("brackets_anchor")
+        self.assertIn("[MEMORY]", srch)
+        self.assertIn("[Learned Experience (MemRL)]", srch)
+        self.assertIn("[Evolved Rules]", srch)
+        # Positive TD utility write-back + high-reward decision recycling
+        self.h.scratch["decisions"].append("Always confirm git rev-parse matches target branch before audit.")
+        harness.update_memory_utility_and_recycle(self.h, 0.9, "completed")
+        entries_after = harness._sync_memory_index(self.h.write_root, self.h.state_dir)
+        ba_after = next(e for e in entries_after if e["id"] == ba["id"])
+        self.assertGreater(ba_after["q_utility"], 0.0)
+        self.assertTrue(any("git rev-parse" in e["text"] and e.get("source") == "promoted" for e in entries_after))
+        # Seed a low-utility stale entry and double-dated line in MEMORY.md, then consolidate
+        bad_txt = "Stale misleading advice about unrelated build flags."
+        self.h.memory_append(bad_txt)
+        entries_now = harness._sync_memory_index(self.h.write_root, self.h.state_dir)
+        bad_e = next(e for e in entries_now if bad_txt in e["text"])
+        bad_e["hits"] = 5
+        bad_e["q_utility"] = -0.6
+        harness._save_memory_index(self.h.write_root, self.h.state_dir, entries_now, sync_md_stat=True)
+        cons = harness.consolidate_long_term_memory(self.h)
+        self.assertGreaterEqual(cons["archived"], 1)
+        self.assertTrue(cons["rewritten_md"])
+        with open(os.path.join(self.h.state_dir, "memory_archive.md"), encoding="utf-8") as f:
+            self.assertIn(bad_txt, f.read())
+        with open(os.path.join(self.h.write_root, "MEMORY.md"), encoding="utf-8") as f:
+            md_txt = f.read()
+        self.assertNotIn("2026-12-23 2026-12-23", md_txt)
+        self.assertNotIn(bad_txt, md_txt)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,8 @@
     "critic_rounds": 2,
     "gate_retries": 6,
     "reflect_every": 10,
-    "evidence_fields": true
+    "evidence_fields": true,
+    "adversarial_review": "auto"
   },
   "context": {
     "n_ctx": 0,
@@ -23,6 +24,31 @@
     "mask_keep_recent": 8,
     "mask_min_batch": 6,
     "mask_min_chars": 280
+  },
+  "learning": {
+    "enabled": true,
+    "ucb_c": 0.35,
+    "max_episodes": 120,
+    "max_rules": 16,
+    "cull_threshold": -0.25,
+    "auto_llm_evolve": false,
+    "evolve_every": 8
+  },
+  "memory": {
+    "max_inject_chars": 3200,
+    "max_entries": 10
+  },
+  "subagents": {
+    "enabled": true,
+    "total_slots": 0,
+    "expose_tiers": ["standard", "verify", "fix"],
+    "max_subtasks": 4,
+    "max_steps": 12,
+    "result_chars": 1200,
+    "max_parallel": 2,
+    "kv_headroom_ratio": 0.60,
+    "adversarial_probe": "auto",
+    "probe_steps": 8
   },
   "steps": {
     "tier": "auto",

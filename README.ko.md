@@ -25,6 +25,17 @@
   - Windows 콘솔 창 숨김(헤드리스) 및 OS별 기본 쉘 자동 선택(`fastsh` → `pwsh` → `powershell` / `bash` → `sh`).
 - **등급별 스텝 예산 + 진전 판정 자동 재개(v3.3.0)**: 과제를 `scan`(32)/`standard`(64)/`verify`·`fix`(96)로 분류하고(`--tier`·`steps.tier`로 강제 가능), 예산 소진 시 해당 구간에 실제 진전(todo 완료·자격 있는 증거/검증 노트·작업 이벤트)이 있을 때만 최대 `steps.auto_resume_rounds`(기본 3)회 연장합니다. 진전 없는 구간은 토큰을 태우지 않고 중단합니다. 구 `max_steps: 48` 설정은 미설정으로 취급하며(하드 48이 필요하면 `steps.hard_cap`), 그 외 명시 `max_steps`는 연장 없는 하드 캡입니다.
 - **증거 필드 강제(v3.3.0)**: `strict`/`standard` 모드에서 최종 답변에 `head: <SHA|n/a>`와 `verify: <명령> => <결과>`가 없거나, 차단/비차단 지적에 재현 프로브·`file:line` 근거가 없으면 품질 게이트가 반려합니다(`quality.evidence_fields`로 끌 수 있음).
+- **적대적 PR 리뷰 모드 & 계층형 `fact_log`(v3.4.0)**: 리뷰·감사 프롬프트(또는 `--adversarial`, `quality.adversarial_review`)에서 5-벡터 차분 감사 프로토콜이 켜져 `strict` 모드에 `note(kind='hypothesis')` 제출, `git grep -E/-F` + 양성 대조군 확인, 재현기 충실도 검증을 강제합니다. `fact_log`를 최대 240건(`(xN)` 중복 병합)으로 확장하고 선두·중간 앵커·말미 계층 요약을 `critic_review`에 전달합니다. 스크래치 프로브 파일 쓰기는 `head: n/a` 오탐에서 제외(`last_repo_mutation_step`)했고, `0건`/`전건 RESOLVED` 요약 줄도 정확히 구분합니다.
+- **내부 강화 학습 & 재귀적 자기 개선(v3.4.0)**:
+  - **내부 강화 학습**(표준 라이브러리만, 추가 LLM 호출 0회): 밀집 에피소드 보상(`compute_episode_reward`), 맥락형 UCB1 추론 전술 밴딧(`rl_policy.json`), *MemRL* 2단계 $Q$-값 에피소딕 경험 은행(`episodic_memory.json`) 및 TD 역전파 업데이트.
+  - **재귀적 자기 개선(RSI)**: 온라인 다윈식 규칙 진화(`evolved_rules.json`)가 실제 도구·게이트·비평가 마찰에서 안전 검증을 통과한 규칙을 추출하고, 보상 기반 적합도 갱신·저적합 규칙 도태·`rule_archive.jsonl` 계보 보존을 수행합니다. `--evolve`(또는 `--chat`의 `/evolve`, `learning.auto_llm_evolve: true`)로 LLM 메타 최적화를 실행합니다.
+- **도구 호출 성공률 강화(v3.4.0)**: Qwen XML `<tool_call><function=...>`, 평탄 JSON, 빈 응답 시 추론 영역 말미 누출 도구 호출을 자동 복구하고, 인자 별칭 정규화·연속 파싱 실패 리셋·`todo(set)` 완료 상태 보존 및 `indices` 일괄 완료를 지원합니다. 안전한 읽기 전용 `git`(`--git-dir`, 표시 전용 `-c`, `for-each-ref`, `range-diff`, `describe`, `shortlog`, `cherry`, `name-rev`, `remote -v`/`show`), ACI 및 `git grep` 베어/BRE 복구 힌트, 읽기 전용 명령 중복 생략, 3연속 오류 `[Reasoning Pivot]`, 태스크별 체크포인트 격리(`checkpoints/ckpt-<id>.json`)를 추가했습니다.
+- **자율 KV-인지 하위 에이전트(v3.4.0)**:
+  - `delegate_subtasks`: 최대 4개의 읽기·프로브 전용 하위 에이전트(`read_file`/`grep`/읽기 전용 `git`/`python -c` 인라인 프로브만 허용, 수정·재귀 위임 차단)를 띄워 핵심 요약만 부모에게 반환합니다. `llama-server` `/props`의 `total_slots`와 부모 KV 여유(`kv_headroom_ratio`, 기본 `0.60`)를 자동 감지해 `total_slots >= 2`이고 여유가 있으면 `ThreadPoolExecutor` **병렬**, `-np 1`이거나 KV 점유가 높으면 컨텍스트 격리 **순차**로 자동 전환합니다.
+  - **도구 장착형 적대적 반증 하위 에이전트**(`subagents.adversarial_probe: "auto"`): 적대적 리뷰·감사 과제의 최종 결론 직전 하네스가 자체 판단으로 1회 자동 기동해 실제 파일·명령으로 초안의 핵심 주장과 `0건` 검색을 직접 반증합니다.
+- **코드베이스 인덱싱 & 장기기억 2.0(v3.4.0)**:
+  - `repo_map`(표준 라이브러리 `ast` + Rust/TS/JS/Go/C/C++/Java/Kotlin/Lean 시그니처 스캐너, 커밋 SHA/mtime 기준 `repo_index.json` 캐싱) 및 `symbol_impact`(로컬·원격·베어 git 레포 및 `base_rev..rev` diff 기반 정의/연관 테스트/호출자 분류 추적).
+  - 장기기억 2.0: Okapi BM25 + 태그 + 최신성 + $Q$-효용 하이브리드 검색(`memory_index.json`), 중복 날짜 정리·비밀정보 차단·유사 항목 병합이 적용된 `memory_append`, `MEMORY.md`/에피소딕/진화 규칙 통합 검색 `memory_search`, 고보상 결정 자동 재활용, `--evolve`(`/evolve`) 시 자동 중복 병합·저효용 아카이브.
 - **작업 중 업데이트 무중단 재개(`checkpoint_schema: 2`)**: 매 도구 실행·품질 게이트 반려·`critic` 지적 시마다 마스킹된 전체 대화 `messages`, `read_records`, `seen_calls`, 재시도 횟수, 토큰 보정치를 원자적으로 저장합니다. 도구 호출 도중 재시작돼도 미응답 `tool_calls`를 자동 복구하며, 완료된 체크포인트는 재실행하지 않고 구형 체크포인트도 요약 재개로 호환됩니다.
 - **최소 도구 노출**: SSH 원격 도구와 A2A 도구는 설정했을 때만 모델 스키마에 포함되어 작은 모델의 토큰 낭비를 줄입니다.
 - **MCP / A2A 지원**: HTTP+SSE 및 stdio MCP 클라이언트, A2A 클라이언트 및 선택 실행 A2A 서버(`ThreadingHTTPServer`, Bearer 상수 시간 인증, 태스크별 체크포인트 격리).

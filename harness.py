@@ -11,7 +11,22 @@ Qwen4 / reasoning models into a reliable coding & research agent with:
     Stage 2: Sparse LLM summarization (tool-pair safe, extractive fallback)
 - Unmasked-window read deduplication (SHA-1 fingerprint, never stale)
 - Structured ledger (todo + note: plan/hypothesis/evidence/verify/reflect/decision)
-- Quality gate & Evaluator-Optimizer critic loop with harness-recorded fact_log
+- Quality gate & Evaluator-Optimizer critic loop with stratified fact_log
+- Adversarial PR review mode (5-vector differential audit, hypothesis gate,
+  negative-search control & reproducer-fidelity checks)
+- Internal reinforcement learning (dense reward, Contextual UCB1 tactic bandit,
+  MemRL two-phase Q-value episodic case bank with TD write-back)
+- Recursive self-improvement (online Darwinian heuristic evolution with safety
+  invariant checks & culling, lineage archive, --evolve LLM meta-optimizer)
+- Autonomous KV-aware subagents (read/probe-only delegate_subtasks with /props
+  total_slots + KV headroom concurrency guard, and tool-equipped adversarial
+  probe subagent before final conclusions)
+- Lightweight stdlib codebase indexing (repo_map symbol map & diff-driven
+  symbol_impact caller/test tracer, cached by commit SHA or mtime)
+- Long-Term Memory 2.0 (BM25 + recency + Q-utility recall, deduplicated
+  memory_append, unified memory_search, automatic recycling & consolidation)
+- Qwen XML <tool_call> & reasoning-leakage rescue, argument normalization,
+  todo progress preservation, expanded read-only git, and ACI recovery hints
 - Tiered step budgets (scan/standard/verify-fix) with progress-gated
   checkpoint auto-resume instead of dying at a fixed step cap
 - Evidence-forced final answers (head / verify command+result fields,
@@ -32,13 +47,16 @@ Quick start:
 from __future__ import annotations
 
 import argparse
+import ast
 import atexit
 import base64
+import concurrent.futures
 import difflib
 import fnmatch
 import hashlib
 import hmac
 import json
+import math
 import os
 import posixpath
 import queue
@@ -52,7 +70,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -94,8 +112,23 @@ GIT_OK = {
     "status", "diff", "log", "show", "branch", "rev-parse", "ls-files",
     "worktree", "add", "commit", "fetch", "merge-base", "cat-file",
     "diff-tree", "ls-remote", "rev-list", "blame", "grep", "ls-tree",
-    "show-ref",
+    "show-ref", "for-each-ref", "range-diff", "describe", "shortlog",
+    "cherry", "name-rev", "remote",
 }
+
+SAFE_GIT_CONFIG_PREFIXES = (
+    "color.", "core.quotepath", "core.autocrlf", "core.safecrlf",
+    "core.abbrev", "diff.algorithm", "diff.renames", "diff.context",
+    "diff.noprefix", "log.", "grep.", "i18n.", "advice.", "safe.directory",
+)
+
+ADVERSARIAL_REVIEW_PROMPT = """
+Adversarial Review Protocol (5-Vector Differential Audit):
+1) Disconfirming hypotheses first: Record at least one falsifiable failure/regression hypothesis via `note` kind='hypothesis' before concluding. Try to break the change, not validate it.
+2) Base-vs-head & caller/callee contracts: Inspect the actual `base..head` diff AND check callers, callees, boundary conditions, and error/rollback paths.
+3) Reproducer fidelity (anti-mock-drift): Prefer running real target code/tests. If writing a standalone reproducer/port, match every branch of `head` line-by-line and run both base-bug and head-fix controls.
+4) Negative-search positive control: Never claim "0 matches / absent / removed" from a bare `git grep` `exit=1` without explicit `-E` (extended regex) or `-F` (fixed string) AND an `exit=0` positive-control grep on the same revision/tree.
+5) Refute-or-promote gate: Attempt to disprove every candidate finding against real code. Drop speculative nitpicks; report only findings backed by an exact `file:line` causal mechanism or executed probe output."""
 
 READONLY_EXES = {
     "ls", "cat", "head", "tail", "wc", "find", "grep", "rg", "git", "diff",
@@ -335,7 +368,7 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0) ->
     v1_base, root = _normalize_api(api_url)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     info: dict = {"api_base": v1_base, "root": root, "healthy": None,
-                  "model": None, "models": [], "n_ctx": None}
+                  "model": None, "models": [], "n_ctx": None, "total_slots": 1}
     # /health
     try:
         req = urllib.request.Request(root + "/health", headers=headers)
@@ -366,6 +399,9 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0) ->
             n_ctx = dgs.get("n_ctx") or props.get("n_ctx")
             if isinstance(n_ctx, int) and n_ctx > 0:
                 info["n_ctx"] = n_ctx
+            ts = props.get("total_slots")
+            if isinstance(ts, int) and ts > 0:
+                info["total_slots"] = ts
     except Exception:  # noqa: BLE001
         pass
     return info
@@ -414,6 +450,9 @@ def default_config() -> dict:
             # Final answer must carry head:/verify: evidence fields and
             # findings must carry a repro probe or file:line (strict/standard).
             "evidence_fields": True,
+            # auto | true | false — activates 5-vector differential audit &
+            # requires note(kind='hypothesis') in strict mode on review tasks.
+            "adversarial_review": "auto",
         },
         "context": {
             "n_ctx": 0,             # 0 = auto-detect from /props, fallback DEFAULT_N_CTX
@@ -422,6 +461,32 @@ def default_config() -> dict:
             "mask_keep_recent": MASK_KEEP_DEFAULT,
             "mask_min_batch": MASK_MIN_BATCH_DEFAULT,
             "mask_min_chars": MASK_MIN_CHARS_DEFAULT,
+        },
+        "learning": {
+            "enabled": True,
+            "ucb_c": 0.35,
+            "max_episodes": 120,
+            "max_rules": 16,
+            "cull_threshold": -0.25,
+            "auto_llm_evolve": False,
+            "evolve_every": 8,
+            "sync_promoted_to_md": False,
+        },
+        "memory": {
+            "max_inject_chars": 3200,
+            "max_entries": 10,
+        },
+        "subagents": {
+            "enabled": True,
+            "total_slots": 0,             # 0 = auto-detect from /props (fallback 1)
+            "expose_tiers": ["standard", "verify", "fix"],
+            "max_subtasks": 4,
+            "max_steps": 12,
+            "result_chars": 1200,
+            "max_parallel": 2,
+            "kv_headroom_ratio": 0.60,
+            "adversarial_probe": "auto",  # auto | true | false
+            "probe_steps": 8,
         },
         "remote": {},
         "mcp_servers": {},
@@ -514,6 +579,73 @@ def classify_task_tier(task: str) -> str:
     if _SCAN_RE.search(text):
         return "scan"
     return "standard"
+
+
+ADVERSARIAL_TASK_RE = re.compile(
+    r"\b(?:pr\s*#?\d+|pull\s+request|code\s+review|security\s+audit|"
+    r"adversarial\s+(?:review|audit|test|check)|refs/pull/\d+)\b|"
+    r"적대적?\s*(?:리뷰|검증|감사|검토)|PR\s*(?:리뷰|검토|감사)|"
+    r"전수\s*감사|차단\s*패턴",
+    re.I,
+)
+
+
+def is_adversarial_task(task: str, cfg: dict | None = None,
+                        override: bool | None = None) -> bool:
+    """Decide whether to activate the adversarial PR review protocol."""
+    if override is not None:
+        return bool(override)
+    quality = (cfg or {}).get("quality") if isinstance((cfg or {}).get("quality"), dict) else {}
+    setting = quality.get("adversarial_review", "auto")
+    if isinstance(setting, bool):
+        return setting
+    low = str(setting or "auto").strip().lower()
+    if low in ("true", "1", "yes", "on", "always"):
+        return True
+    if low in ("false", "0", "no", "off", "never"):
+        return False
+    text = _NEGATED_ACTION_RE.sub(" ", str(task or ""))
+    return bool(ADVERSARIAL_TASK_RE.search(text))
+
+
+def _git_grep_hint(argv: list[str], code: int, out: str) -> str:
+    """Actionable recovery hints for the two most common git grep mistakes."""
+    if not argv or "grep" not in argv:
+        return ""
+    if code == 128 and "must be run in a work tree" in out:
+        return ("\n[Hint] Bare git repo requires a revision/tree: "
+                "git -C <repo.git> grep -n -e <pattern> <rev> [-- <path>].")
+    if code == 1:
+        has_mode = any(
+            a in ("-E", "--extended-regexp", "-P", "--perl-regexp",
+                  "-F", "--fixed-strings")
+            or (a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in "EPF"))
+            for a in argv
+        )
+        if not has_mode:
+            grep_idx = argv.index("grep")
+            rest = argv[grep_idx + 1:]
+            patterns: list[str] = []
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok == "--":
+                    break
+                if tok == "-e" and i + 1 < len(rest):
+                    patterns.append(rest[i + 1])
+                    i += 2
+                    continue
+                if tok in ("-A", "-B", "-C", "--threads", "--max-depth") and i + 1 < len(rest):
+                    i += 2
+                    continue
+                if not tok.startswith("-"):
+                    patterns.append(tok)
+                i += 1
+            if any(any(ch in pat for ch in "|()+?{") for pat in patterns):
+                return ("\n[Hint] git grep defaults to basic BRE (| + ? () {} match literally); "
+                        "pass -E for extended regex or -F for literal search, and run a "
+                        "positive-control grep before claiming 0 matches.")
+    return ""
 
 
 def resolve_step_budget(cfg: dict, task: str = "",
@@ -635,6 +767,7 @@ class Harness:
         }
         self.fact_log: list[str] = []
         self.last_mutation_step = 0
+        self.last_repo_mutation_step = 0
         self.last_verify_step = 0
         self.last_reflect_step = 0
         self.current_step = 0
@@ -644,12 +777,20 @@ class Harness:
         self._evidence_total = 0
         self._work_total = 0
         self._progress_hashes: set[str] = set()
+        self._retrieved_memory_ids: set[str] = set()
+        self._is_subagent = False
+        self._quiet_io = False
+        self._total_slots = 1
+        self._n_ctx = DEFAULT_N_CTX
+        self._last_prompt_tokens = 0
+        self._stats_lock = threading.Lock()
         self.stats = {
             "tool_calls": 0, "first_try_ok": 0, "retry_ok": 0, "failures": 0,
             "parse_failures": 0, "compactions": 0, "mask_events": 0,
             "mask_saved_chars": 0, "dedup_hits": 0, "prompt_tokens": 0,
             "completion_tokens": 0, "gate_rejections": 0, "critic_rounds": 0,
             "critic_revisions": 0, "notes": 0, "resumes": 0, "auto_resumes": 0,
+            "subagent_runs": 0, "subagent_probes": 0,
         }
         self.status = {
             "version": VERSION, "state": "idle", "task_id": None, "title": "",
@@ -670,12 +811,16 @@ class Harness:
         self.status["stats"] = self.stats
         if self._started:
             self.status["elapsed_s"] = round(time.time() - self._started, 1)
+        if getattr(self, "_quiet_io", False):
+            return
         try:
             atomic_write(self.status_path, json.dumps(_redact_obj(self.status), ensure_ascii=False))
         except OSError:
             pass
 
     def log(self, text: object) -> None:
+        if getattr(self, "_quiet_io", False):
+            return
         safe = _redact(text)
         for path in (self.log_path, self.live_path):
             try:
@@ -704,30 +849,63 @@ class Harness:
         full = os.path.abspath(p if os.path.isabs(p) else os.path.join(root, p))
         allowed = [self.write_root] if write else list(self.roots.values())
         if not any(full == r or full.startswith(r + os.sep) for r in allowed):
-            raise ValueError(f"path outside allowed roots: {path}")
+            hint = ""
+            if os.name == "nt" and p.startswith("/") and self.remote.get("host"):
+                hint = " (looks like a remote POSIX path — use remote_read / remote_grep / remote_exec)"
+            raise ValueError(f"path outside allowed roots: {path}{hint}")
         return full
 
     def _check_git_argv(self, argv: list[str], remote: bool = False) -> None:
+        check_path = self._remote_path if remote else self.resolve
         i = 1
         while i < len(argv):
             tok = argv[i]
-            if tok == "--no-pager":
+            if tok in ("--no-pager", "-P", "-p", "--paginate", "--bare", "--no-optional-locks"):
                 i += 1
                 continue
-            if tok == "-C":
+            if tok in ("-C", "--git-dir", "--work-tree"):
                 if i + 1 >= len(argv):
-                    raise ValueError("git -C requires a path")
-                (self._remote_path if remote else self.resolve)(argv[i + 1])
+                    raise ValueError(f"git {tok} requires a path")
+                check_path(argv[i + 1])
                 i += 2
                 continue
             if tok.startswith("-C") and len(tok) > 2:
-                (self._remote_path if remote else self.resolve)(tok[2:])
+                check_path(tok[2:])
                 i += 1
+                continue
+            if tok.startswith(("--git-dir=", "--work-tree=")):
+                check_path(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if tok == "-c" or (tok.startswith("-c") and len(tok) > 2):
+                kv = argv[i + 1] if tok == "-c" and i + 1 < len(argv) else (tok[2:] if tok != "-c" else "")
+                if not kv or "=" not in kv:
+                    raise ValueError("git -c requires key=value")
+                key = kv.split("=", 1)[0].strip().lower()
+                if not any(key.startswith(pref) for pref in SAFE_GIT_CONFIG_PREFIXES):
+                    raise ValueError(f"git -c config key not allowed: {key}")
+                i += 2 if tok == "-c" else 1
                 continue
             break
         if i >= len(argv) or argv[i] not in self.git_ok:
             sub = argv[i] if i < len(argv) else "(none)"
-            raise ValueError(f"git subcommand not allowed: {sub}")
+            hint = ""
+            if sub in ("checkout", "switch", "reset", "restore", "merge", "rebase", "clone"):
+                hint = (" (read-only alternative: use git show <rev>:<path>, "
+                        "git diff <base>..<head>, or git log <rev>)")
+            raise ValueError(f"git subcommand not allowed: {sub}{hint}")
+        if argv[i] == "remote":
+            rest = argv[i + 1:]
+            allowed_remote = (
+                not rest
+                or rest in (["-v"], ["--verbose"])
+                or (rest[0] == "show" and len(rest) <= 2)
+            )
+            if not allowed_remote:
+                raise ValueError(
+                    f"git remote subcommand not allowed: {' '.join(rest[:2])} "
+                    "(read-only only: remote, remote -v, remote show [name])"
+                )
 
     def _check_cmd(self, argv: list[str], remote: bool = False) -> str:
         joined = " ".join(argv)
@@ -739,7 +917,14 @@ class Harness:
             for x in (self.remote.get("extra_allowed_commands") or [])
         } if remote else set()
         if exe not in self.allowed_cmd and exe not in extra_remote:
-            raise ValueError(f"command not allowed: {exe}")
+            hint = ""
+            if exe in ("bash", "sh", "cmd", "powershell", "pwsh"):
+                hint = " (pass the target executable directly in argv without a shell wrapper)"
+            elif exe == "gh":
+                hint = " (use git log/show/diff/ls-remote/for-each-ref on refs such as refs/pull/<id>/head)"
+            elif exe in ("mkdir", "rm", "cp", "mv"):
+                hint = " (use write_file/edit_file or remote_write/remote_edit instead)"
+            raise ValueError(f"command not allowed: {exe}{hint}")
         if exe == "git":
             self._check_git_argv(argv, remote=remote)
         return exe
@@ -843,7 +1028,11 @@ class Harness:
                     if self.remote.get("host") else " Check that the executable is on PATH.")
             raise ValueError(f"local executable not found ({cmd[0]}: {e}).{hint}")
         out = _format_stdio(proc.stdout, proc.stderr)
-        return f"exit={proc.returncode}\n{out[:RESULT_CAP]}"
+        res_argv = argv if isinstance(argv, list) else []
+        hint = _git_grep_hint(res_argv, proc.returncode, out) if (
+            res_argv and os.path.basename(res_argv[0]).lower().removesuffix(".exe") == "git"
+        ) else ""
+        return f"exit={proc.returncode}\n{out[:RESULT_CAP]}{hint}"
 
     def git(self, args, path: str = ".") -> str:
         if not args:
@@ -923,8 +1112,34 @@ class Harness:
                 p = posixpath.join(aliases[alias], rest or ".")
         full = posixpath.normpath(p if p.startswith("/") else posixpath.join(all_roots[0], p))
         if not any(full == r or full.startswith(r + "/") for r in all_roots):
-            raise ValueError(f"remote path outside allowed roots: {path}")
+            alias_s = ", ".join(f"{k}={v}" for k, v in aliases.items()) or "none"
+            raise ValueError(
+                f"remote path outside allowed roots: {path} "
+                f"(allowed roots: {', '.join(all_roots)}; aliases: {alias_s})"
+            )
         return full
+
+    def _is_git_backed_local(self, full_path: str) -> bool:
+        if os.path.basename(full_path) == "MEMORY.md":
+            return False
+        root = os.path.normpath(self.write_root)
+        cur = os.path.normpath(os.path.dirname(full_path))
+        while True:
+            if os.path.exists(os.path.join(cur, ".git")):
+                return True
+            if cur == root:
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur or not parent.startswith(root):
+                break
+            cur = parent
+        return False
+
+    def _is_repo_remote_write(self, full_path: str) -> bool:
+        repo_roots = [posixpath.normpath(p) for p in (self.remote.get("write_roots") or []) if p]
+        if not repo_roots:
+            return True
+        return any(full_path == r or full_path.startswith(r + "/") for r in repo_roots)
 
     def _remote_writable(self, full: str) -> bool:
         _, write_roots = self._remote_roots()
@@ -976,7 +1191,8 @@ class Harness:
                    + " ".join(shlex.quote(a) for a in argv))
         self.log(f"remote {command[:200]}")
         code, out = self._ssh(command, timeout)
-        return f"exit={code}\n{out}"
+        hint = _git_grep_hint(argv, code, out) if exe == "git" else ""
+        return f"exit={code}\n{out}{hint}"
 
     def remote_read(self, path: str, start: int = 1, end: int = 200) -> str:
         full = self._remote_path(path)
@@ -1062,25 +1278,56 @@ class Harness:
                       and self.last_verify_step >= self.last_mutation_step) else "!"
         rf = "OK" if (self.scratch["reflections"]
                       and self.last_reflect_step >= self.last_verify_step) else "!"
-        return (f"[ledger: plan={p} ev={len(self.scratch['evidence'])} "
+        return (f"[ledger: plan={p} hyp={len(self.scratch['hypotheses'])} "
+                f"ev={len(self.scratch['evidence'])} "
                 f"ver={len(self.scratch['verifications'])}({vr}) "
                 f"ref={len(self.scratch['reflections'])}({rf}) todo={done}/{tot}]")
 
-    def todo(self, action: str, items=None, index=None) -> str:
+    def todo(self, action: str, items=None, index=None, indices=None) -> str:
         if action == "set":
-            self.todos = [{"text": str(t), "done": False} for t in (items or [])]
-        elif action == "done" and index is not None:
-            idx = int(index)
-            if idx < 0 or idx >= len(self.todos):
-                raise ValueError(f"todo index out of range: {idx} (len={len(self.todos)})")
-            self.todos[idx]["done"] = True
+            prev_done = {
+                t["text"].strip().lower()
+                for t in self.todos if t.get("done")
+            }
+            new_todos = []
+            for raw in (items or []):
+                s = str(raw).strip()
+                m = re.match(r"^(?:\d+\s*:\s*)?\[([ xX✓✔])\]\s*(.*)$", s)
+                checked = False
+                if m:
+                    checked = m.group(1).strip() != ""
+                    s = m.group(2).strip()
+                new_todos.append({
+                    "text": s,
+                    "done": bool(checked or s.lower() in prev_done),
+                })
+            self.todos = new_todos
+        elif action == "done" and (index is not None or indices is not None):
+            raw_idxs = []
+            if indices is not None:
+                if not isinstance(indices, list):
+                    raise ValueError("indices must be a list of integers")
+                raw_idxs.extend(indices)
+            if index is not None:
+                if isinstance(index, list):
+                    raw_idxs.extend(index)
+                else:
+                    raw_idxs.append(index)
+            if not raw_idxs:
+                raise ValueError("todo done requires index or non-empty indices")
+            parsed_idxs = [int(x) for x in raw_idxs]
+            for idx in parsed_idxs:
+                if idx < 0 or idx >= len(self.todos):
+                    raise ValueError(f"todo index out of range: {idx} (len={len(self.todos)})")
+            for idx in parsed_idxs:
+                self.todos[idx]["done"] = True
         elif action == "done_all":
             for t in self.todos:
                 t["done"] = True
         elif action == "add":
             self.todos += [{"text": str(t), "done": False} for t in (items or [])]
         else:
-            raise ValueError("action must be set|add|done(index)|done_all")
+            raise ValueError("action must be set|add|done(index|indices)|done_all")
         self.set_status()
         if not self.todos:
             return f"(empty)\n{self.ledger_badge()}"
@@ -1088,11 +1335,396 @@ class Harness:
                          for i, t in enumerate(self.todos))
         return f"{body}\n{self.ledger_badge()}"
 
-    def memory_append(self, text: str) -> str:
+    def memory_append(self, text: str, tags=None, scope: str = "") -> str:
+        raw = _redact(str(text or ""))
+        if "<redacted>" in raw:
+            return "error: refused to store secret/redacted text in MEMORY.md"
+        clean = re.sub(r"\s+", " ", raw).strip()
+        _, existing_tags, body = _parse_memory_line(clean) or ("", [], clean)
+        clean = body[:500].strip()
+        if not clean:
+            raise ValueError("memory text empty")
+        if BLOCKED_RE.search(clean) or _RULE_BYPASS_RE.search(clean):
+            return "error: refused unsafe memory entry"
+        tag_list: list[str] = list(existing_tags)
+        if isinstance(tags, str):
+            tag_list.extend(t.strip().lower() for t in re.split(r"[,;\s]+", tags) if t.strip())
+        elif isinstance(tags, list):
+            tag_list.extend(str(t).strip().lower() for t in tags if str(t).strip())
+        if scope and str(scope).strip():
+            tag_list.append(str(scope).strip().lower())
+        tag_list = list(dict.fromkeys(tag_list))[:8]
+        today = time.strftime("%Y-%m-%d")
+        entries = _sync_memory_index(self.write_root, self.state_dir)
+        for e in entries:
+            if difflib.SequenceMatcher(None, clean.lower(), str(e.get("text") or "").lower()).ratio() >= 0.80:
+                e["reinforcements"] = int(e.get("reinforcements", 0) or 0) + 1
+                e["date"] = today
+                merged_tags = list(dict.fromkeys(list(e.get("tags") or []) + tag_list))[:8]
+                e["tags"] = merged_tags
+                e["keywords"] = _extract_keywords(f"{' '.join(merged_tags)} {e['text']}", limit=60)
+                _save_memory_index(self.write_root, self.state_dir, entries)
+                return "memory reinforced (duplicate merged)"
+        tag_prefix = f" [tags: {','.join(tag_list)}]" if tag_list else ""
         path = os.path.join(self.write_root, "MEMORY.md")
         with open(path, "a", encoding="utf-8") as f:
-            f.write(f"\n- {time.strftime('%Y-%m-%d')} {str(text).strip()}\n")
+            f.write(f"\n- {today}{tag_prefix} {clean}\n")
+        norm_hash = hashlib.sha1(clean.lower().encode("utf-8", "replace")).hexdigest()[:12]
+        entries.append({
+            "id": norm_hash,
+            "date": today,
+            "tags": tag_list,
+            "text": clean,
+            "keywords": _extract_keywords(f"{' '.join(tag_list)} {clean}", limit=60),
+            "hits": 0,
+            "q_utility": 0.0,
+            "reinforcements": 0,
+            "source": "memory_md",
+        })
+        _save_memory_index(self.write_root, self.state_dir, entries, sync_md_stat=True)
         return "memory saved"
+
+    def memory_search(self, query: str, limit: int = 8) -> str:
+        q = str(query or "").strip()
+        if not q:
+            raise ValueError("query required")
+        lim = max(1, min(20, int(limit or 8)))
+        parts: list[str] = []
+        entries = _sync_memory_index(self.write_root, self.state_dir)
+        scored_ltm = _score_memory_entries(entries, q, limit=lim)
+        if scored_ltm:
+            parts.append("[MEMORY]")
+            for e in scored_ltm:
+                eid = str(e.get("id") or "")
+                if eid:
+                    self._retrieved_memory_ids.add(eid)
+                tag_s = f" [{','.join(e['tags'])}]" if e.get("tags") else ""
+                parts.append(
+                    f"- ({e.get('date') or 'undated'} q={float(e.get('q_utility', 0.0)):+.2f}"
+                    f" r={int(e.get('reinforcements', 0))}){tag_s} {str(e.get('text') or '')[:320]}"
+                )
+        epi_block, _ = retrieve_episodic_cases(self.state_dir, q, "")
+        if epi_block:
+            parts.append(epi_block)
+        q_words = set(_extract_keywords(q))
+        evr = _load_json_safe(os.path.join(self.state_dir, "evolved_rules.json"), {"rules": []})
+        matched_rules = []
+        for r in (evr.get("rules") or []):
+            if not isinstance(r, dict):
+                continue
+            r_words = set(_extract_keywords(str(r.get("rule") or "")))
+            if q_words and (q_words & r_words):
+                matched_rules.append(r)
+        if matched_rules:
+            parts.append("[Evolved Rules]")
+            for r in matched_rules[:4]:
+                parts.append(f"- [{r.get('id','?')} fit={float(r.get('fitness',0.0)):+.2f}] {r.get('rule','')}")
+        if not parts:
+            return "(no matching memories)"
+        return (f"[Long-Term Memory Search: {q}]\n" + "\n".join(parts))[:3500]
+
+    def _build_or_load_repo_index(self, path: str = ".", rev: str = "") -> dict:
+        is_remote = self._is_remote_path_spec(path)
+        full = self._remote_path(path) if is_remote else self.resolve(path)
+        cache_path = os.path.join(self.state_dir, "repo_index.json")
+        cache = _load_json_safe(cache_path, {})
+        use_git = (
+            bool(rev)
+            or full.endswith(".git")
+            or (not is_remote and os.path.isfile(os.path.join(full, "HEAD")))
+            or is_remote
+        )
+        sym_ere = (
+            r"^[[:space:]]*(pub[[:space:]]+)?(async[[:space:]]+)?"
+            r"(fn|struct|enum|trait|type|class|def|func|interface|theorem|lemma|inductive|"
+            r"export[[:space:]]+(async[[:space:]]+)?(function|class|interface|type))"
+            r"[[:space:]]+[A-Za-z_][A-Za-z0-9_]*"
+        )
+        def _run_git_text(git_args: list[str], timeout: int = 45) -> tuple[int, str]:
+            if is_remote:
+                cmd = " ".join(shlex.quote(a) for a in ["git", "-C", full, *git_args])
+                return self._ssh(cmd, timeout=timeout)
+            try:
+                p = subprocess.run(
+                    ["git", "-C", full, *git_args],
+                    capture_output=True, text=True, timeout=timeout,
+                    encoding="utf-8", errors="replace", **_headless(),
+                )
+                return p.returncode, p.stdout
+            except (OSError, subprocess.SubprocessError):
+                return 1, ""
+
+        def _store_cache(ckey: str, payload: dict) -> dict:
+            cache[ckey] = {**payload, "_ts": time.time()}
+            if len(cache) > 8:
+                oldest = sorted(cache.items(), key=lambda kv: float((kv[1] or {}).get("_ts", 0.0)))
+                for k, _ in oldest[:-8]:
+                    cache.pop(k, None)
+            try:
+                atomic_write(cache_path, json.dumps(cache, ensure_ascii=False))
+            except OSError:
+                pass
+            return payload
+
+        if use_git:
+            target_rev = rev or "HEAD"
+            if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", target_rev):
+                raise ValueError(f"invalid git revision: {target_rev}")
+            rc_sha, sha_out = _run_git_text(["rev-parse", target_rev], timeout=20)
+            head_sha = sha_out.strip().splitlines()[0] if (rc_sha == 0 and sha_out.strip()) else ""
+            if re.fullmatch(r"[0-9a-f]{7,40}", head_sha):
+                ckey = f"{full}@{head_sha}"
+                if isinstance(cache.get(ckey), dict) and cache[ckey].get("files") is not None:
+                    return cache[ckey]
+                rc_ls, ls_out = _run_git_text(["ls-tree", "-r", "--name-only", head_sha], timeout=45)
+                files = [ln.strip() for ln in ls_out.splitlines() if ln.strip()][:2000] if rc_ls == 0 else []
+                rc_gr, gr_out = _run_git_text(["grep", "-n", "-I", "-E", sym_ere, head_sha], timeout=60)
+                symbols: dict[str, list[str]] = {}
+                if rc_gr == 0:
+                    prefix = head_sha + ":"
+                    for ln in gr_out.splitlines():
+                        if ln.startswith(prefix):
+                            ln = ln[len(prefix):]
+                        parts = ln.split(":", 2)
+                        if len(parts) == 3:
+                            fp, lno, snippet = parts
+                            lst = symbols.setdefault(fp, [])
+                            if len(lst) < 24:
+                                lst.append(f":{lno} {snippet.strip()[:90]}")
+                return _store_cache(ckey, {"head": head_sha, "files": files, "symbols": symbols})
+            if is_remote:
+                cmd = (
+                    f"find {shlex.quote(full)} -maxdepth 5 -type f "
+                    f"! -path '*/.git/*' ! -path '*/target/*' ! -path '*/node_modules/*' "
+                    f"! -path '*/__pycache__/*' | head -n 400"
+                )
+                _, f_out = self._ssh(cmd, timeout=30)
+                files = [os.path.relpath(ln.strip(), full).replace("\\", "/") if ln.strip().startswith(full) else ln.strip()
+                         for ln in f_out.splitlines() if ln.strip()]
+                _, g_out = self._ssh(
+                    f"grep -rn -I -E {shlex.quote(sym_ere)} {shlex.quote(full)} "
+                    f"--exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules 2>/dev/null | head -n 800",
+                    timeout=45,
+                )
+                symbols = {}
+                for ln in g_out.splitlines():
+                    if ln.startswith(full + "/"):
+                        ln = ln[len(full) + 1:]
+                    parts = ln.split(":", 2)
+                    if len(parts) == 3:
+                        fp, lno, snippet = parts
+                        lst = symbols.setdefault(fp, [])
+                        if len(lst) < 24:
+                            lst.append(f":{lno} {snippet.strip()[:90]}")
+                return {"head": "remote-fs", "files": files, "symbols": symbols}
+
+        # Local filesystem walk + mtime fingerprint cache
+        files_abs: list[tuple[str, str]] = []
+        max_mtime = 0
+        skip_dirs = {".git", "target", "node_modules", "__pycache__", ".venv", "dist", "build", ".qwen-harness"}
+        for dp, dns, fns in os.walk(full):
+            dns[:] = sorted(d for d in dns if d not in skip_dirs)
+            for fn in sorted(fns):
+                fp = os.path.join(dp, fn)
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in _INDEX_SOURCE_EXTS:
+                    continue
+                try:
+                    st = os.stat(fp)
+                    if st.st_size > 524_288:
+                        continue
+                    max_mtime = max(max_mtime, int(st.st_mtime_ns))
+                except OSError:
+                    continue
+                rel = os.path.relpath(fp, full).replace("\\", "/")
+                files_abs.append((rel, fp))
+                if len(files_abs) >= 1500:
+                    break
+            if len(files_abs) >= 1500:
+                break
+        ckey = f"local:{full}:{len(files_abs)}:{max_mtime}"
+        if isinstance(cache.get(ckey), dict) and cache[ckey].get("files") is not None:
+            return cache[ckey]
+        symbols = {}
+        rel_files = []
+        for rel, fp in files_abs:
+            rel_files.append(rel)
+            try:
+                with open(fp, encoding="utf-8", errors="replace") as f:
+                    src = f.read()
+                syms = extract_symbols_from_source(rel, src, max_symbols=24)
+                if syms:
+                    symbols[rel] = syms
+            except OSError:
+                continue
+        return _store_cache(ckey, {"head": "", "files": rel_files, "symbols": symbols})
+
+    def repo_map(self, path: str = ".", query: str = "", rev: str = "",
+                 max_files: int = 40) -> str:
+        idx = self._build_or_load_repo_index(path=path, rev=rev)
+        files: list[str] = list(idx.get("files") or [])
+        symbols: dict[str, list[str]] = dict(idx.get("symbols") or {})
+        q_words = _extract_keywords(query, limit=20)
+        scored: list[tuple[float, str]] = []
+        for rel in files:
+            low = rel.lower()
+            syms = symbols.get(rel) or []
+            sym_blob = " ".join(syms).lower()
+            score = 0.05 * min(10, len(syms))
+            if any(tok in low for tok in ("src/", "lib.", "main.", "mod.", "__init__.py", "index.")):
+                score += 0.5
+            for w in q_words:
+                if w in low:
+                    score += 3.0
+                if w in sym_blob:
+                    score += 2.0
+            scored.append((score, rel))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        limit = max(1, min(80, int(max_files or 40)))
+        picked = scored[:limit]
+        head = idx.get("head") or ""
+        head_tag = f"@{head[:8]}" if re.fullmatch(r"[0-9a-f]{7,40}", head) else (f" ({head})" if head else "")
+        lines = [f"[Repo Map: {path}{head_tag} ({len(files)} files, top {len(picked)})]"]
+        total_len = len(lines[0])
+        for _, rel in picked:
+            syms = symbols.get(rel) or []
+            block = f"{rel}"
+            if syms:
+                block += "\n  " + " | ".join(syms[:12])
+            if total_len + len(block) + 1 > 4000:
+                lines.append("... (truncated)")
+                break
+            lines.append(block)
+            total_len += len(block) + 1
+        return "\n".join(lines)
+
+    def symbol_impact(self, symbols=None, path: str = ".", rev: str = "",
+                      base_rev: str = "") -> str:
+        is_remote = self._is_remote_path_spec(path)
+        full = self._remote_path(path) if is_remote else self.resolve(path)
+        if isinstance(symbols, str):
+            sym_list = [s.strip() for s in re.split(r"[\s,;]+", symbols) if s.strip()]
+        elif isinstance(symbols, list):
+            sym_list = [str(s).strip() for s in symbols if str(s).strip()]
+        else:
+            sym_list = []
+
+        def _git_raw(gargs: list[str], timeout: int = 45) -> tuple[int, str]:
+            if is_remote:
+                cmd = " ".join(shlex.quote(a) for a in ["git", "-C", full, *gargs])
+                return self._ssh(cmd, timeout=timeout)
+            try:
+                p = subprocess.run(
+                    ["git", "-C", full, *gargs],
+                    capture_output=True, text=True, timeout=timeout,
+                    encoding="utf-8", errors="replace", **_headless(),
+                )
+                return p.returncode, p.stdout
+            except (OSError, subprocess.SubprocessError):
+                return 1, ""
+
+        if not sym_list and base_rev:
+            end_rev = rev or "HEAD"
+            if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", base_rev) or not re.fullmatch(r"[A-Za-z0-9._/~^-]+", end_rev):
+                raise ValueError("invalid git ref in base_rev/rev")
+            rc_d, d_out = _git_raw(["diff", "-U0", f"{base_rev}..{end_rev}"], timeout=45)
+            if rc_d == 0:
+                extracted: list[str] = []
+                def_tok_rx = re.compile(
+                    r"\b(?:fn|def|class|struct|enum|trait|interface|type|func|theorem|lemma|function|const)\s+([A-Za-z_][A-Za-z0-9_]{2,})"
+                )
+                for ln in d_out.splitlines():
+                    if ln.startswith("@@") or (ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))):
+                        for m in def_tok_rx.finditer(ln):
+                            tok = m.group(1)
+                            if tok not in extracted:
+                                extracted.append(tok)
+                            if len(extracted) >= 12:
+                                break
+                    if len(extracted) >= 12:
+                        break
+                sym_list = extracted
+
+        clean_syms = list(dict.fromkeys(
+            s for s in sym_list if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,}", s)
+        ))[:12]
+        if not clean_syms:
+            raise ValueError("provide valid symbols or a base_rev with diffed definitions")
+
+        pattern = r"\b(" + "|".join(re.escape(s) for s in clean_syms) + r")\b"
+        raw_hits: list[str] = []
+        use_git = bool(rev) or full.endswith(".git") or (not is_remote and os.path.isfile(os.path.join(full, "HEAD"))) or is_remote
+        if use_git:
+            target_rev = rev or "HEAD"
+            if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", target_rev):
+                raise ValueError(f"invalid git revision: {target_rev}")
+            rc_g, g_out = _git_raw(["grep", "-n", "-I", "-E", pattern, target_rev], timeout=45)
+            if rc_g == 0:
+                prefix = target_rev + ":"
+                for ln in g_out.splitlines()[:300]:
+                    raw_hits.append(ln[len(prefix):] if ln.startswith(prefix) else ln)
+            elif is_remote and rc_g == 128:
+                _, r_out = self._ssh(
+                    f"grep -rn -I -E {shlex.quote(pattern)} {shlex.quote(full)} "
+                    f"--exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules 2>/dev/null | head -n 200",
+                    timeout=45,
+                )
+                for ln in r_out.splitlines():
+                    raw_hits.append(ln[len(full) + 1:] if ln.startswith(full + "/") else ln)
+        if not raw_hits and not is_remote and not full.endswith(".git"):
+            rx = re.compile(pattern)
+            skip_dirs = {".git", "target", "node_modules", "__pycache__", ".venv", "dist", "build", ".qwen-harness"}
+            for dp, dns, fns in os.walk(full):
+                dns[:] = sorted(d for d in dns if d not in skip_dirs)
+                for fn in sorted(fns):
+                    if os.path.splitext(fn)[1].lower() not in _INDEX_SOURCE_EXTS:
+                        continue
+                    fp = os.path.join(dp, fn)
+                    rel = os.path.relpath(fp, full).replace("\\", "/")
+                    try:
+                        if os.path.getsize(fp) > 524_288:
+                            continue
+                        with open(fp, encoding="utf-8", errors="replace") as f:
+                            for lno, line in enumerate(f, 1):
+                                if rx.search(line):
+                                    raw_hits.append(f"{rel}:{lno}: {line.rstrip()[:160]}")
+                                    if len(raw_hits) >= 250:
+                                        break
+                    except OSError:
+                        continue
+                    if len(raw_hits) >= 250:
+                        break
+
+        def_rx = re.compile(
+            r"\b(?:pub\s+)?(?:async\s+)?(?:fn|def|class|struct|enum|trait|interface|type|func|theorem|lemma|function|inductive)\s+"
+            r"(?:" + "|".join(re.escape(s) for s in clean_syms) + r")\b"
+        )
+        defs, tests, callers = [], [], []
+        for hit in raw_hits:
+            parts = hit.split(":", 2)
+            if len(parts) < 3:
+                continue
+            fp, lno, snip = parts[0], parts[1], parts[2].strip()[:140]
+            fmt = f"{fp}:{lno}: {snip}"
+            low_fp = fp.lower()
+            if def_rx.search(snip):
+                defs.append(fmt)
+            elif "test" in low_fp or "spec" in low_fp or "#[test]" in snip or "def test_" in snip:
+                tests.append(fmt)
+            else:
+                callers.append(fmt)
+        sections = [f"[Symbol Impact: {', '.join(clean_syms)} ({len(raw_hits)} hit(s))]"]
+        for label, bucket, cap in (
+            ("[Definitions]", defs, 12),
+            ("[Related Tests]", tests, 15),
+            ("[Callers & References]", callers, 25),
+        ):
+            sections.append(label)
+            if bucket:
+                sections.extend(f"- {x}" for x in bucket[:cap])
+            else:
+                sections.append("- (none)")
+        return "\n".join(sections)[:4500]
 
     def note(self, kind: str, text: str) -> str:
         text = str(text).strip()
@@ -1109,7 +1741,7 @@ class Harness:
             self.scratch["plan"] = text[:3000]
         else:
             self.scratch[key].append(text[:1000])
-            self.scratch[key] = self.scratch[key][-30:]
+            self.scratch[key] = self.scratch[key][-60:]
         if kind == "verify":
             self.last_verify_step = self.current_step
         if kind == "reflect":
@@ -1141,7 +1773,10 @@ class Harness:
                 parts.append(f"[{label}]\n" + "\n".join(f"- {x}" for x in self.scratch[key]))
         return "\n".join(parts) or "(no notes yet)"
 
-    def memory_text(self, task: str = "") -> str:
+    def memory_text(self, task: str = "", max_chars: int | None = None) -> str:
+        mem_cfg = (self.cfg.get("memory") or {}) if isinstance(getattr(self, "cfg", None), dict) else {}
+        cap = int(max_chars or mem_cfg.get("max_inject_chars", 3200) or 3200)
+        max_entries = max(1, int(mem_cfg.get("max_entries", 10) or 10))
         out = []
         for fn, label in (("AGENTS.md", "AGENTS.md"), ("CLAUDE.md", "CLAUDE.md")):
             path = os.path.join(self.write_root, fn)
@@ -1149,39 +1784,86 @@ class Harness:
                 with open(path, encoding="utf-8", errors="replace") as f:
                     out.append(f"[{label}]\n" + f.read()[-4000:])
                 break
-        mem_path = os.path.join(self.write_root, "MEMORY.md")
-        if os.path.exists(mem_path):
-            with open(mem_path, encoding="utf-8", errors="replace") as f:
-                lines = [ln.rstrip() for ln in f if ln.strip()]
-            words = {w.lower() for w in re.findall(r"[\w\uac00-\ud7a3]{3,}", task)}
-            scored = sorted(lines, key=lambda ln: -sum(1 for w in words if w in ln.lower()))
-            picked = [ln for ln in scored if any(w in ln.lower() for w in words)][:15]
-            if len(picked) < 5:
-                picked = (picked + lines[-5:])[:15]
-            if picked:
-                out.append("[MEMORY.md relevant entries]\n" + "\n".join(picked))
+        entries = _sync_memory_index(self.write_root, self.state_dir)
+        picked = _score_memory_entries(entries, task, limit=max_entries)
+        if picked:
+            lines = []
+            used = 0
+            for e in picked:
+                eid = str(e.get("id") or "")
+                if eid:
+                    self._retrieved_memory_ids.add(eid)
+                tag_s = f" [{','.join(e['tags'])}]" if e.get("tags") else ""
+                item = f"- {e.get('date') or ''}{tag_s} {str(e.get('text') or '')[:320]}".replace("-  ", "- ")
+                if used + len(item) + 1 > cap:
+                    break
+                lines.append(item)
+                used += len(item) + 1
+            if lines:
+                out.append("[MEMORY.md relevant entries]\n" + "\n".join(lines))
         return "\n".join(out)
 
     def _record_fact(self, name: str, args: dict, ok: bool, result: str) -> None:
         tag = "ok" if ok else "ERR"
         line = None
         if name in ("run_command", "remote_exec"):
-            first = result.splitlines()[0][:40] if result else ""
+            rlines = [ln.strip() for ln in result.splitlines() if ln.strip()]
+            first = rlines[0][:40] if rlines else ""
+            detail = ""
+            for cand in rlines[1:]:
+                if cand != "[stderr]":
+                    detail = f" | {cand[:70]}"
+                    break
             has_err = " stderr=Y" if "[stderr]" in result else ""
-            line = f"[{tag}] {name} {str(args.get('argv', ''))[:70]} {first}{has_err}"
+            line = f"[{tag}] {name} {str(args.get('argv', ''))[:160]} {first}{has_err}{detail}"
         elif name in ("read_file", "remote_read"):
             line = f"[{tag}] {name} {args.get('path','')}:{args.get('start',1)}-{args.get('end',200)}"
         elif name in ("write_file", "edit_file", "remote_write", "remote_edit", "git_commit"):
             line = f"[{tag}] {name} {args.get('path','.')}"
+        elif name in ("repo_map", "symbol_impact", "memory_search"):
+            first = result.splitlines()[0][:80] if result else ""
+            line = f"[{tag}] {name} {first}"
         elif name.startswith("mcp__") or name.startswith("a2a_") or name in self._extra_tools:
             first = result.splitlines()[0][:80] if result else ""
             line = f"[{tag}] {name} -> {first}"
         if line:
-            self.fact_log.append(_redact(line)[:180])
-            self.fact_log = self.fact_log[-40:]
+            entry = _redact(line)[:260]
+            if self.fact_log:
+                prev = self.fact_log[-1]
+                base_prev = re.sub(r" \(x(\d+)\)$", "", prev)
+                if base_prev == entry:
+                    m = re.search(r" \(x(\d+)\)$", prev)
+                    cnt = (int(m.group(1)) if m else 1) + 1
+                    self.fact_log[-1] = f"{entry} (x{cnt})"
+                    return
+            self.fact_log.append(entry)
+            self.fact_log = self.fact_log[-240:]
 
-    def fact_log_text(self) -> str:
-        return "\n".join(f"- {x}" for x in self.fact_log[-25:]) or "(none)"
+    def fact_log_text(self, max_entries: int = 120) -> str:
+        if not self.fact_log:
+            return "(none)"
+        n = len(self.fact_log)
+        if n <= max_entries:
+            return "\n".join(f"- {x}" for x in self.fact_log)
+        head_n, mid_cap, tail_n = 20, 20, max(20, max_entries - 40)
+        head = self.fact_log[:head_n]
+        tail_start = max(head_n, n - tail_n)
+        mid_all = self.fact_log[head_n:tail_start]
+        anchor_rx = re.compile(
+            r"\[ERR\]|\b(?:write_file|edit_file|remote_write|remote_edit|git_commit)\b|"
+            r"\b(?:python3?|pytest|cargo|go|node|npm|npx|make)\b",
+            re.I,
+        )
+        mid_anchors = [x for x in mid_all if anchor_rx.search(x)][:mid_cap]
+        omitted = len(mid_all) - len(mid_anchors)
+        parts = [f"- {x}" for x in head]
+        if mid_anchors:
+            parts.append(f"- ... ({max(0, omitted)} intermediate read-only calls omitted; {len(mid_anchors)} anchors kept) ...")
+            parts.extend(f"- {x}" for x in mid_anchors)
+        elif omitted > 0:
+            parts.append(f"- ... ({omitted} intermediate read-only calls omitted) ...")
+        parts.extend(f"- {x}" for x in self.fact_log[tail_start:])
+        return "\n".join(parts)
 
     # ---------- MCP & A2A ----------
     def close(self) -> None:
@@ -1238,13 +1920,138 @@ class Harness:
         card = a2a_fetch_card(url or spec.get("url", ""))
         return json.dumps(card, ensure_ascii=False)[:RESULT_CAP]
 
-    def active_tool_schemas(self) -> list[dict]:
+    def _check_subagent_tool(self, name: str, args: dict) -> None:
+        if name not in SUBAGENT_TOOL_NAMES:
+            raise ValueError(f"tool '{name}' disabled in read-only subagent")
+        if name == "git":
+            git_args = args.get("args") or []
+            if isinstance(git_args, list):
+                sub = self._extract_git_subcommand(["git", *[str(x) for x in git_args]])
+                if sub in SUBAGENT_GIT_BLOCK:
+                    raise ValueError(f"git subcommand '{sub}' disabled in read-only subagent")
+        elif name in ("run_command", "remote_exec"):
+            if name == "run_command":
+                args["shell"] = "direct"
+            argv = args.get("argv") or []
+            if not isinstance(argv, list) or not argv:
+                raise ValueError("argv must be non-empty list in subagent")
+            argv_s = [str(a) for a in argv]
+            exe = os.path.basename(argv_s[0]).lower().removesuffix(".exe")
+            if exe == "git":
+                sub = self._extract_git_subcommand(argv_s)
+                if sub in SUBAGENT_GIT_BLOCK:
+                    raise ValueError(f"git subcommand '{sub}' disabled in read-only subagent")
+            elif exe in READONLY_EXES:
+                return
+            elif exe in ("python", "python3", "py") and "-c" in argv_s:
+                return
+            elif exe == "node" and "-e" in argv_s:
+                return
+            else:
+                raise ValueError(
+                    f"command '{exe}' disabled in read-only subagent "
+                    "(only read-only commands or python -c inline probes allowed)"
+                )
+
+    @staticmethod
+    def _extract_git_subcommand(argv: list[str]) -> str:
+        i = 1
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "--":
+                return ""
+            if tok in ("--no-pager", "-P", "-p", "--paginate", "--bare", "--no-optional-locks"):
+                i += 1
+                continue
+            if tok in ("-C", "--git-dir", "--work-tree", "-c"):
+                i += 2
+                continue
+            if tok.startswith(("-C", "-c", "--git-dir=", "--work-tree=")):
+                i += 1
+                continue
+            return tok
+        return ""
+
+    def delegate_subtasks(self, tasks, focus: str = "") -> str:
+        if self._is_subagent:
+            raise ValueError("nested subagent delegation is disabled")
+        if isinstance(tasks, str):
+            tasks = [tasks]
+        if not isinstance(tasks, list):
+            raise ValueError("tasks must be a non-empty list of strings")
+        sub_cfg = self.cfg.get("subagents") if isinstance(self.cfg.get("subagents"), dict) else {}
+        max_subtasks = max(1, min(8, int(sub_cfg.get("max_subtasks", 4) or 4)))
+        clean_tasks = [str(t).strip() for t in tasks if str(t).strip()][:max_subtasks]
+        if not clean_tasks:
+            raise ValueError("tasks must contain at least one non-empty subtask")
+        max_steps = max(2, min(32, int(sub_cfg.get("max_steps", 12) or 12)))
+        result_chars = max(200, min(4000, int(sub_cfg.get("result_chars", 1200) or 1200)))
+        workers = resolve_subagent_workers(
+            self.cfg, self._total_slots, self._last_prompt_tokens, self._n_ctx, len(clean_tasks)
+        )
+        self.event(
+            "sys", "subagent",
+            f"delegate count={len(clean_tasks)} workers={workers} "
+            f"slots={self._total_slots} parent_tok={self._last_prompt_tokens}",
+        )
+        role_prompt = (
+            "You are a focused read-only investigation/verification subagent. "
+            "Use your tools to inspect real files, git history, or inline probes "
+            "(python -c / node -e). Do not propose edits. Return concise verified "
+            f"facts with exact file:line or command outputs.{f' Focus: {focus}' if focus else ''}"
+        )
+
+        def _run_one(item: tuple[int, str]) -> tuple[int, str, str, dict]:
+            idx, sub_task = item
+            try:
+                ans, meta = _run_isolated_subagent(
+                    self, sub_task, role_prompt,
+                    max_steps=max_steps, result_chars=result_chars,
+                )
+                return idx, sub_task, ans, meta
+            except Exception as e:  # noqa: BLE001
+                return idx, sub_task, f"error: {e}", {"steps": 0, "tool_calls": 0, "facts": []}
+
+        indexed = list(enumerate(clean_tasks, 1))
+        if workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(_run_one, indexed))
+        else:
+            results = [_run_one(it) for it in indexed]
+        results.sort(key=lambda x: x[0])
+        with self._stats_lock:
+            self.stats["subagent_runs"] = int(self.stats.get("subagent_runs", 0) or 0) + len(clean_tasks)
+            for idx, _, _, meta in results:
+                for fact in (meta.get("facts") or [])[-4:]:
+                    self.fact_log.append(_redact(f"[subagent#{idx}] {fact}")[:260])
+            self.fact_log = self.fact_log[-240:]
+        lines = [
+            f"[Subagent Batch: {len(clean_tasks)} subtask(s), workers={workers}, slots={self._total_slots}]"
+        ]
+        for idx, sub_task, ans, meta in results:
+            lines.append(
+                f"\n--- Subtask #{idx} (steps={meta.get('steps', 0)}, "
+                f"tools={meta.get('tool_calls', 0)}): {sub_task[:120]} ---\n{ans}"
+            )
+        return "\n".join(lines)[:RESULT_CAP]
+
+    def active_tool_schemas(self, step_tier: str = "standard",
+                            is_adversarial: bool = False) -> list[dict]:
         """Expose only relevant tools to save prompt tokens on smaller models."""
+        if getattr(self, "_is_subagent", False):
+            pool = list(BASE_TOOLS) + (list(REMOTE_TOOLS) if self.remote.get("host") else [])
+            return [s for s in pool if s["function"]["name"] in SUBAGENT_TOOL_NAMES]
         schemas = list(BASE_TOOLS)
         if self.remote.get("host"):
             schemas += REMOTE_TOOLS
         if (self.cfg.get("a2a") or {}).get("url") or (self.cfg.get("a2a") or {}).get("enabled"):
             schemas += A2A_TOOLS
+        sub_cfg = self.cfg.get("subagents") if isinstance(self.cfg.get("subagents"), dict) else {}
+        expose_tiers = sub_cfg.get("expose_tiers")
+        if not isinstance(expose_tiers, list):
+            expose_tiers = ["standard", "verify", "fix"]
+        if bool(sub_cfg.get("enabled", True)) and (is_adversarial or step_tier in expose_tiers):
+            schemas.append(SUBAGENT_DELEGATE_TOOL)
         for name in sorted(self._extra_tools):
             schemas.append(self._extra_tools[name]["schema"])
         schemas += self.mcp_tool_schemas()
@@ -1254,31 +2061,55 @@ class Harness:
         "list_dir", "read_file", "grep", "write_file", "edit_file",
         "run_command", "git", "git_commit",
         "remote_exec", "remote_read", "remote_grep", "remote_write", "remote_edit",
-        "todo", "note", "memory_append",
+        "todo", "note", "memory_append", "memory_search",
+        "repo_map", "symbol_impact",
         "a2a_send", "a2a_get", "a2a_card",
+        "delegate_subtasks",
     )
 
     def call(self, name: str, args: dict, attempt: int = 1) -> str:
         self.stats["tool_calls"] += 1
         self.set_status(phase=f"tool {name}")
+        if name in self.TOOL_NAMES and isinstance(args, dict):
+            args = _normalize_tool_args(name, args, default_shell=self.default_shell)
         self.event("cmd", name, json.dumps(args, ensure_ascii=False)[:300])
         try:
+            if getattr(self, "_is_subagent", False):
+                self._check_subagent_tool(name, args)
             if name in self._extra_tools:
                 spec = self._extra_tools[name]
                 result = str(spec["fn"](**args))[:RESULT_CAP]
                 mutating = bool(spec.get("mutating", False))
+                repo_mutating = mutating
             elif name.startswith("mcp__"):
                 _, server, tool = name.split("__", 2)
                 result = str(self._mcp_clients()[server].call_tool(tool, args))[:RESULT_CAP]
                 mutating = False
+                repo_mutating = False
             elif name not in self.TOOL_NAMES:
                 raise ValueError(f"unknown tool: {name}")
             else:
                 result = str(getattr(self, name)(**args))[:RESULT_CAP]
                 mutating = name in ("write_file", "edit_file", "remote_write", "remote_edit", "git_commit")
+                repo_mutating = False
+                if mutating:
+                    if name == "git_commit":
+                        repo_mutating = True
+                    elif name in ("write_file", "edit_file"):
+                        try:
+                            repo_mutating = self._is_git_backed_local(self.resolve(args.get("path", "."), write=True))
+                        except ValueError:
+                            repo_mutating = False
+                    elif name in ("remote_write", "remote_edit"):
+                        try:
+                            repo_mutating = self._is_repo_remote_write(self._remote_path(args.get("path", ".")))
+                        except ValueError:
+                            repo_mutating = False
             ok = not result.startswith("error")
             if ok and mutating:
                 self.last_mutation_step = self.current_step
+                if repo_mutating:
+                    self.last_repo_mutation_step = self.current_step
             if ok:
                 # Qualified work progress: mutations, non-readonly exec, and
                 # mutating MCP/extra tools — deduplicated by call signature
@@ -1508,8 +2339,8 @@ _I = {"type": "integer"}
 _A = {"type": "array", "items": _S}
 
 BASE_TOOLS = [
-    _tool("todo", "Track tasks. action=set|add|done|done_all. 'done' uses 0-based index, 'done_all' marks all done, 'set' replaces the list. Example: {action:'done',index:0}",
-          {"action": _S, "items": _A, "index": _I}, ["action"]),
+    _tool("todo", "Track tasks. action=set|add|done|done_all. 'done' accepts 0-based index or indices list, 'done_all' marks all done, 'set' preserves done state of matching items. Example: {action:'done',indices:[0,1]}",
+          {"action": _S, "items": _A, "index": _I, "indices": {"type": "array", "items": _I}}, ["action"]),
     _tool("note", "Structured ledger (required in strict mode). kind=plan|hypothesis|evidence|verify|reflect|decision. Example: {kind:'evidence',text:'found bug at app.py:42'}",
           {"kind": _S, "text": _S}, ["kind", "text"]),
     _tool("list_dir", "List directory contents. Example: {path:'.'}", {"path": _S}, []),
@@ -1527,8 +2358,14 @@ BASE_TOOLS = [
           {"args": _A, "path": _S}, ["args"]),
     _tool("git_commit", "Commit explicit paths on a non-main/develop branch (no bulk add). Example: {message:'fix bug',paths:['app.py']}",
           {"message": _S, "paths": _A, "path": _S}, ["message", "paths"]),
-    _tool("memory_append", "Append a durable lesson/convention to MEMORY.md. Example: {text:'Tests run via pytest -q'}",
-          {"text": _S}, ["text"]),
+    _tool("memory_append", "Append a durable lesson/convention to MEMORY.md (deduplicated & redacted). Example: {text:'Tests run via pytest -q',tags:['test']}",
+          {"text": _S, "tags": _A, "scope": _S}, ["text"]),
+    _tool("memory_search", "Search long-term MEMORY.md, episodic Q-value cases, and evolved rules. Example: {query:'bare repo grep'}",
+          {"query": _S, "limit": _I}, ["query"]),
+    _tool("repo_map", "Lightweight symbol & file map across local or remote/bare git repos (cached). Example: {path:'.',query:'parser'}",
+          {"path": _S, "query": _S, "rev": _S, "max_files": _I}, []),
+    _tool("symbol_impact", "Trace definitions, callers, and related tests for symbols or git diff base_rev..rev. Example: {symbols:['parse_token'],path:'.'}",
+          {"symbols": _A, "path": _S, "rev": _S, "base_rev": _S}, []),
 ]
 
 REMOTE_TOOLS = [
@@ -1551,6 +2388,23 @@ A2A_TOOLS = [
           {"task_id": _S, "url": _S}, ["task_id"]),
     _tool("a2a_card", "Fetch an A2A agent card.", {"url": _S}, []),
 ]
+
+SUBAGENT_TOOL_NAMES = (
+    "list_dir", "read_file", "grep", "run_command", "git",
+    "remote_exec", "remote_read", "remote_grep", "note",
+    "repo_map", "symbol_impact", "memory_search",
+)
+SUBAGENT_GIT_BLOCK = {"add", "commit", "worktree", "fetch"}
+
+SUBAGENT_DELEGATE_TOOL = _tool(
+    "delegate_subtasks",
+    "Spawn up to 4 read/probe-only subagents to investigate independent targets "
+    "(e.g. compare base vs head, inspect multiple PRs/modules, run isolated probes). "
+    "Runs in parallel when llama-server total_slots>=2 and KV headroom permits, "
+    "otherwise sequentially with isolated context. Returns concise cited summaries.",
+    {"tasks": _A, "focus": _S},
+    ["tasks"],
+)
 
 
 # ---------- LLM API ----------
@@ -1584,17 +2438,145 @@ def chat_completion(cfg: dict, budgets: dict, model: str, messages: list[dict],
         return json.loads(r.read())
 
 
-# ---------- Context Management ----------
-def parse_text_tool_call(content: str, extra_names=None) -> tuple[str, dict] | None:
-    """Fallback JSON tool-call parser when native tool_calls are absent."""
-    text = re.sub(r"```(?:json)?|```", "", content or "").strip()
-    decoder = json.JSONDecoder()
+# ---------- Tool-Call Normalization & Parsing ----------
+_TOOL_ARG_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
+    "read_file": {"path": ("file_path", "filepath", "file"), "start": ("start_line", "offset"), "end": ("end_line", "limit")},
+    "remote_read": {"path": ("file_path", "filepath", "file"), "start": ("start_line", "offset"), "end": ("end_line", "limit")},
+    "write_file": {"path": ("file_path", "filepath", "file"), "content": ("text",)},
+    "remote_write": {"path": ("file_path", "filepath", "file"), "content": ("text",)},
+    "edit_file": {"path": ("file_path", "filepath", "file"), "old": ("old_str", "old_text", "target"), "new": ("new_str", "new_text", "replacement")},
+    "remote_edit": {"path": ("file_path", "filepath", "file"), "old": ("old_str", "old_text", "target"), "new": ("new_str", "new_text", "replacement")},
+    "list_dir": {"path": ("file_path", "filepath", "file")},
+    "grep": {"pattern": ("query", "regex"), "glob": ("include",)},
+    "remote_grep": {"pattern": ("query", "regex"), "glob": ("include",)},
+    "run_command": {"argv": ("cmd", "command", "args"), "cwd": ("workdir", "dir")},
+    "remote_exec": {"argv": ("cmd", "command", "args"), "cwd": ("workdir", "dir")},
+    "git": {"args": ("argv",), "path": ("cwd",)},
+    "note": {"text": ("content", "body"), "kind": ("type", "category")},
+    "delegate_subtasks": {"tasks": ("subtasks", "prompts", "queries")},
+    "repo_map": {"query": ("filter", "focus"), "path": ("dir", "root")},
+    "symbol_impact": {"symbols": ("symbol", "names", "targets"), "path": ("dir", "root")},
+    "memory_search": {"query": ("pattern", "text", "q")},
+}
+
+_NOTE_KIND_ALIASES = {
+    "ev": "evidence", "evidences": "evidence",
+    "ver": "verify", "verifications": "verify", "verification": "verify",
+    "ref": "reflect", "reflections": "reflect", "reflection": "reflect",
+    "hyp": "hypothesis", "hypotheses": "hypothesis",
+    "decisions": "decision", "plans": "plan",
+}
+
+_PLAIN_STR_SPLIT_BLOCK = set(";|&$`\n><")
+
+
+def _normalize_tool_args(name: str, args: dict, default_shell: str = "direct") -> dict:
+    """Normalize common LLM argument-name aliases and scalar coercions."""
+    out = dict(args)
+    for canon, aliases in (_TOOL_ARG_ALIASES.get(name) or {}).items():
+        if canon not in out:
+            for al in aliases:
+                if al in out:
+                    out[canon] = out.pop(al)
+                    break
+    if name == "note" and isinstance(out.get("kind"), str):
+        k = out["kind"].strip().lower()
+        out["kind"] = _NOTE_KIND_ALIASES.get(k, k)
+    if name == "remote_exec" or (
+        name == "run_command" and str(out.get("shell") or default_shell).lower() == "direct"
+    ):
+        val = out.get("argv")
+        if isinstance(val, str) and not any(ch in val for ch in _PLAIN_STR_SPLIT_BLOCK):
+            try:
+                parts = shlex.split(val, posix=(os.name != "nt" or name == "remote_exec"))
+                if parts:
+                    out["argv"] = parts
+            except ValueError:
+                pass
+    if name == "git" and isinstance(out.get("args"), str):
+        val = out["args"]
+        if not any(ch in val for ch in _PLAIN_STR_SPLIT_BLOCK):
+            try:
+                parts = shlex.split(val)
+                if parts:
+                    out["args"] = parts
+            except ValueError:
+                pass
+    if name == "delegate_subtasks" and isinstance(out.get("tasks"), str):
+        out["tasks"] = [out["tasks"]]
+    for int_key in ("start", "end", "timeout", "index"):
+        v = out.get(int_key)
+        if isinstance(v, str) and re.fullmatch(r"-?\d+", v.strip()):
+            out[int_key] = int(v.strip())
+    return out
+
+
+def _is_known_tool_name(name: object, allowed_extra: set[str]) -> bool:
+    return isinstance(name, str) and (
+        name in Harness.TOOL_NAMES or name in allowed_extra or name.startswith("mcp__")
+    )
+
+
+def _parse_xml_tool_call(text: str, allowed_extra: set[str]) -> tuple[str, dict] | None:
+    """Parse Qwen XML <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>."""
+    if "<function=" not in text:
+        return None
+    blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.S)
+    candidates = blocks if blocks else [text]
+    for blk in reversed(candidates):
+        m = re.search(r"<function=([A-Za-z0-9_.-]+)>\s*(.*?)\s*</function>", blk, re.S)
+        if not m:
+            continue
+        name, inner = m.group(1).strip(), m.group(2)
+        if not _is_known_tool_name(name, allowed_extra):
+            continue
+        stripped = inner.strip()
+        if stripped.startswith("{") and "<parameter=" not in stripped:
+            try:
+                obj = json.loads(stripped)
+                if isinstance(obj, dict):
+                    return name, obj
+            except json.JSONDecodeError:
+                pass
+        params: dict = {}
+        for pm in re.finditer(r"<parameter=([A-Za-z0-9_.-]+)>(.*?)</parameter>", inner, re.S):
+            pk, raw_v = pm.group(1).strip(), pm.group(2)
+            if raw_v.startswith("\r\n"):
+                raw_v = raw_v[2:]
+            elif raw_v.startswith("\n"):
+                raw_v = raw_v[1:]
+            if raw_v.endswith("\r\n"):
+                raw_v = raw_v[:-2]
+            elif raw_v.endswith("\n"):
+                raw_v = raw_v[:-1]
+            v_str = raw_v.strip()
+            val: object = raw_v
+            if v_str and (v_str[0] in "{[\"" or v_str in ("true", "false", "null")
+                          or re.fullmatch(r"-?\d+(?:\.\d+)?", v_str)):
+                try:
+                    val = json.loads(v_str)
+                except json.JSONDecodeError:
+                    val = raw_v
+            params[pk] = val
+        return name, params
+    return None
+
+
+def parse_text_tool_call(content: str, extra_names=None,
+                         reasoning: str = "") -> tuple[str, dict] | None:
+    """Fallback JSON / Qwen-XML tool-call parser (with reasoning-tail rescue)."""
     allowed_extra = set(extra_names or ())
+    raw_content = content or ""
+    xml_call = _parse_xml_tool_call(raw_content, allowed_extra)
+    if xml_call:
+        return xml_call
+    text = re.sub(r"```(?:json)?|```", "", raw_content).strip()
+    decoder = json.JSONDecoder()
     pos = 0
     while True:
         idx = text.find("{", pos)
         if idx < 0:
-            return None
+            break
         try:
             obj, end = decoder.raw_decode(text, idx)
         except json.JSONDecodeError:
@@ -1604,15 +2586,25 @@ def parse_text_tool_call(content: str, extra_names=None) -> tuple[str, dict] | N
         if not isinstance(obj, dict):
             continue
         name = obj.get("tool") or obj.get("name")
-        if not (name in Harness.TOOL_NAMES or name in allowed_extra or str(name).startswith("mcp__")):
+        if not _is_known_tool_name(name, allowed_extra):
             continue
         args = None
+        has_wrapper = False
         for key in ("args", "arguments", "parameters"):
             if key in obj:
                 args = obj[key]
+                has_wrapper = True
                 break
-        if isinstance(args, dict):
+        if has_wrapper and isinstance(args, dict):
             return name, args
+        if not has_wrapper:
+            flat_args = {k: v for k, v in obj.items() if k not in ("tool", "name")}
+            return name, flat_args
+    # Rescue llama.cpp reasoning-content leakage when content is empty.
+    if not raw_content.strip() and reasoning and "<tool_call>" in reasoning[-1500:]:
+        tail = reasoning[-1500:]
+        return _parse_xml_tool_call(tail, allowed_extra)
+    return None
 
 
 def _msg_chars(m: dict) -> int:
@@ -1770,9 +2762,16 @@ def _repair_dangling_tool_calls(messages: list[dict]) -> int:
     return repaired
 
 
+def _task_ckpt_path(h: Harness, task_id) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task_id)).strip("._") or "task"
+    return os.path.join(h.state_dir, "checkpoints", f"ckpt-{safe_id[:80]}.json")
+
+
 def save_checkpoint(h: Harness, task_id, title: str, step: int,
                     messages: list[dict], *, runtime: dict | None = None,
-                    completed: bool = False) -> None:
+                    completed: bool = False, mirror_per_task: bool = True) -> None:
+    if getattr(h, "_quiet_io", False):
+        return
     rt = runtime or {}
     raw_reads = rt.get("read_records") or {}
     ser_reads = [[list(k), list(v)] for k, v in raw_reads.items()]
@@ -1784,13 +2783,14 @@ def save_checkpoint(h: Harness, task_id, title: str, step: int,
         "step": step,
         "current_step": h.current_step,
         "last_mutation_step": h.last_mutation_step,
+        "last_repo_mutation_step": getattr(h, "last_repo_mutation_step", 0),
         "last_verify_step": h.last_verify_step,
         "last_reflect_step": h.last_reflect_step,
         "completed": bool(completed),
         "todos": h.todos,
         "stats": h.stats,
         "scratch": h.scratch,
-        "fact_log": h.fact_log,
+        "fact_log": h.fact_log[-240:],
         "messages": _redact_obj(messages),
         "seen_calls": rt.get("seen_calls") or {},
         "read_records": ser_reads,
@@ -1810,10 +2810,32 @@ def save_checkpoint(h: Harness, task_id, title: str, step: int,
         "summary": _redact(str(messages[-1].get("content") or "")[:1000]) if messages else "",
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
+    encoded = json.dumps(data, ensure_ascii=False)
     try:
-        atomic_write(h.checkpoint_path, json.dumps(data, ensure_ascii=False))
+        atomic_write(h.checkpoint_path, encoded)
     except OSError:
         pass
+    if task_id and mirror_per_task:
+        try:
+            mirror_path = _task_ckpt_path(h, task_id)
+            atomic_write(mirror_path, encoded)
+            ckpt_dir = os.path.dirname(mirror_path)
+            files = []
+            for fn in os.listdir(ckpt_dir):
+                if fn.startswith("ckpt-") and fn.endswith(".json"):
+                    fp = os.path.join(ckpt_dir, fn)
+                    files.append((os.path.getmtime(fp), fp))
+            if len(files) > 16:
+                files.sort()
+                for _, fp in files[:-16]:
+                    try:
+                        with open(fp, encoding="utf-8") as f:
+                            if json.load(f).get("completed"):
+                                os.remove(fp)
+                    except (OSError, ValueError):
+                        pass
+        except OSError:
+            pass
 
 
 _HEAD_FIELD_RE = re.compile(
@@ -1834,6 +2856,16 @@ _PROBE_RE = re.compile(
 _TALLY_RE = re.compile(r"(?:blk|nb|차단|비차단)\s*[:=]?\s*\d+", re.I)
 _NEGATED_FINDING_RE = re.compile(
     r"(?:차단|비차단)\s*(?:지적\s*)?없음|no\s+(?:blocking|non[- ]?blocking)", re.I)
+_FINDING_TOKEN_RE = re.compile(
+    r"\b(?:blk|nb|non[- ]?blocking|blocking)\s*[:=]?\s*(?:0(?:\b|건)|[1-9]\d*(?:\b|건)|none\b|없음|\S)|"
+    r"(?:차단|비차단)\s*(?:[:=]\s*\S|지적|사항|0(?:건|\b)|[1-9]\d*(?:건|\b))",
+    re.I,
+)
+_ZERO_TOKEN_RE = re.compile(
+    r"(?:\b(?:blk|nb|non[- ]?blocking|blocking)|차단|비차단)\s*[:=]?\s*(?:0(?:\b|건)|none\b|없음)",
+    re.I,
+)
+_ALL_RESOLVED_RE = re.compile(r"전건\s*RESOLVED|all\s+resolved\b|신규\s*0건", re.I)
 
 
 def evidence_field_gaps(draft: str, mutated: bool = False) -> list[str]:
@@ -1865,6 +2897,12 @@ def evidence_field_gaps(draft: str, mutated: bool = False) -> list[str]:
         if _NEGATED_FINDING_RE.search(ln):
             continue
         if _FINDING_RE.search(ln) and not (_FILE_LINE_RE.search(ln) or _PROBE_RE.search(ln)):
+            if _ALL_RESOLVED_RE.search(ln) and not re.search(
+                    r"(?:blk|차단)\s*[:=]?\s*[1-9]\d*", ln, re.I):
+                continue
+            tokens = _FINDING_TOKEN_RE.findall(ln)
+            if tokens and all(_ZERO_TOKEN_RE.search(tok) for tok in tokens):
+                continue
             # Tally mentions like "결과 blk:0 nb:1 (아래 참조)" are counts,
             # not findings; findings are checked on their own lines.
             if _TALLY_RE.search(ln) and not re.search(
@@ -1878,12 +2916,15 @@ def evidence_field_gaps(draft: str, mutated: bool = False) -> list[str]:
 
 
 def quality_gaps(h: Harness, mode: str = "strict", draft: str = "",
-                 evidence_fields: bool = True) -> list[str]:
+                 evidence_fields: bool = True, adversarial: bool = False) -> list[str]:
     if mode == "fast":
         return []
     gaps = []
     if not h.scratch["plan"]:
         gaps.append("missing `note` kind='plan' (goal, steps, alternatives, risks, acceptance criteria)")
+    qcfg = (h.cfg.get("quality") or {}) if isinstance(getattr(h, "cfg", None), dict) else {}
+    if mode == "strict" and (adversarial or qcfg.get("require_hypothesis") is True) and not h.scratch["hypotheses"]:
+        gaps.append("missing `note` kind='hypothesis' (formulate and test at least one falsifiable failure/regression hypothesis)")
     if mode == "strict" and not h.scratch["evidence"]:
         gaps.append("missing `note` kind='evidence' (cite file:line or command output)")
     if not h.scratch["verifications"]:
@@ -1902,13 +2943,21 @@ def quality_gaps(h: Harness, mode: str = "strict", draft: str = "",
         if open_todos:
             gaps.append(f"incomplete todos: {open_todos[:3]}")
     if evidence_fields and draft:
-        gaps.extend(evidence_field_gaps(
-            draft, mutated=bool(h.last_mutation_step)))
+        mutated = bool(h.last_repo_mutation_step) if hasattr(h, "last_repo_mutation_step") else bool(h.last_mutation_step)
+        gaps.extend(evidence_field_gaps(draft, mutated=mutated))
     return gaps
 
 
 def critic_review(h: Harness, cfg: dict, budgets: dict, model: str,
-                  task: str, draft: str) -> tuple[bool, str]:
+                  task: str, draft: str, adversarial: bool = False) -> tuple[bool, str]:
+    adv_rules = (
+        " Also apply adversarial review checks: flag (a) claims of '0 matches / absent / removed' "
+        "based on basic BRE `git grep` `exit=1` without `-E`/`-F` and a positive-control grep, "
+        "(b) findings backed only by simplified hand-ported mock scripts that may diverge from "
+        "`head`, (c) false-consensus approval without disconfirming hypothesis tests, and "
+        "(d) any blocking/non-blocking finding lacking exact `file:line` or executed probe output."
+        if adversarial else ""
+    )
     try:
         body = chat_completion(
             cfg, budgets, model,
@@ -1917,12 +2966,12 @@ def critic_review(h: Harness, cfg: dict, budgets: dict, model: str,
                  "You are a strict evaluator. Check whether every claim in the draft "
                  "is backed by the ledger and the harness tool-execution fact log, "
                  "whether verification truly tests the acceptance criteria, and whether "
-                 "unverified items are labeled clearly. Output PASS or REVISE on the "
-                 "first line; if REVISE, list concrete fixes."},
+                 "unverified items are labeled clearly." + adv_rules +
+                 " Output PASS or REVISE on the first line; if REVISE, list concrete fixes."},
                 {"role": "user", "content":
-                 f"[Task]\n{task[:2000]}\n\n[Ledger]\n{h.scratch_text()}"
+                 f"[Task]\n{task[:3000]}\n\n[Ledger]\n{h.scratch_text()}"
                  f"\n\n[Harness Tool Fact Log]\n{h.fact_log_text()}"
-                 f"\n\n[Draft Answer]\n{draft[:3000]}"},
+                 f"\n\n[Draft Answer]\n{draft[:6000]}"},
             ],
             tools=False,
         )
@@ -1945,16 +2994,1044 @@ def critic_review(h: Harness, cfg: dict, budgets: dict, model: str,
 def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
     configured_model = (cfg.get("model") or "auto").strip()
     configured_ctx = int((cfg.get("context") or {}).get("n_ctx") or 0)
+    sub_cfg = cfg.get("subagents") if isinstance(cfg.get("subagents"), dict) else {}
     detected_ctx = None
+    detected_slots = 1
     if configured_model == "auto" or configured_ctx == 0:
         info = probe_llama_server(cfg.get("api_base") or DEFAULT_API, _resolve_api_key(cfg))
         if configured_model == "auto":
             configured_model = info.get("model") or "qwen"
         detected_ctx = info.get("n_ctx")
+        detected_slots = int(info.get("total_slots") or 1)
     if not cfg.get("allow_think_override", True):
         think = str(cfg.get("think") or "high")
     budgets = compute_context_budgets(cfg, think, detected_n_ctx=detected_ctx)
+    cfg_slots = int(sub_cfg.get("total_slots") or 0)
+    budgets["total_slots"] = cfg_slots if cfg_slots > 0 else detected_slots
     return configured_model, budgets
+
+
+def resolve_subagent_workers(cfg: dict, total_slots: int, parent_prompt_tokens: int,
+                             n_ctx: int, n_tasks: int) -> int:
+    """Compute safe subagent concurrency from llama-server total_slots & KV headroom."""
+    sub_cfg = cfg.get("subagents") if isinstance(cfg.get("subagents"), dict) else {}
+    max_parallel = max(1, min(4, int(sub_cfg.get("max_parallel", 2) or 2)))
+    slots = max(1, int(total_slots or 1))
+    if n_tasks <= 1 or slots < 2:
+        return 1
+    ratio = float(sub_cfg.get("kv_headroom_ratio", 0.60) or 0.60)
+    if int(parent_prompt_tokens or 0) >= int(max(4096, int(n_ctx or DEFAULT_N_CTX)) * ratio):
+        return 1
+    return max(1, min(int(n_tasks), slots, max_parallel))
+
+
+def _run_isolated_subagent(parent_h: Harness, prompt: str, system_role: str,
+                           max_steps: int, result_chars: int,
+                           model: str | None = None,
+                           budgets: dict | None = None) -> tuple[str, dict]:
+    """Run one context-isolated read/probe-only subagent with quiet I/O."""
+    sub_cfg = json.loads(json.dumps({
+        k: v for k, v in parent_h.cfg.items() if not str(k).startswith("_")
+    }))
+    sub_cfg["_config_dir"] = parent_h.cfg_dir
+    sub_cfg["mcp_servers"] = {}
+    sub_cfg["a2a"] = {}
+    sub_cfg["max_steps"] = max_steps
+    sub_cfg["steps"] = {
+        "tier": "scan", "tiers": {"scan": max_steps},
+        "auto_resume_rounds": 0, "max_total_steps": max_steps, "hard_cap": max_steps,
+    }
+    sub_cfg["quality"] = {
+        "mode": "fast", "critic_rounds": 0, "gate_retries": 0,
+        "reflect_every": 0, "evidence_fields": False, "adversarial_review": False,
+    }
+    sub_cfg["learning"] = {"enabled": False}
+    sub_cfg["subagents"] = {"enabled": False, "adversarial_probe": False}
+    use_model = model or str(parent_h.status.get("model") or sub_cfg.get("model") or "auto")
+    child_budgets = dict(budgets) if budgets else compute_context_budgets(
+        sub_cfg,
+        "med" if sub_cfg.get("allow_think_override", True) else str(sub_cfg.get("think") or "high"),
+        detected_n_ctx=parent_h._n_ctx,
+    )
+    child_budgets["max_tokens"] = min(int(child_budgets.get("max_tokens", 4096)), 4096)
+    child_budgets["reasoning_budget"] = min(int(child_budgets.get("reasoning_budget", 2048)), 2048)
+    child = Harness(sub_cfg, remote_write_guard=parent_h._remote_write_guard)
+    child._is_subagent = True
+    child._quiet_io = True
+    try:
+        answer, summary = run_agent(
+            prompt, cfg=sub_cfg, harness=child, task_id=None,
+            task_tier="scan", adversarial=False,
+            _subagent_override={
+                "system": system_role,
+                "model": use_model,
+                "budgets": child_budgets,
+            },
+        )
+    finally:
+        with parent_h._stats_lock:
+            parent_h.stats["prompt_tokens"] += int(child.stats.get("prompt_tokens", 0) or 0)
+            parent_h.stats["completion_tokens"] += int(child.stats.get("completion_tokens", 0) or 0)
+        child.close()
+    return (
+        str(answer or "")[:result_chars],
+        {
+            "steps": summary.get("steps", 0),
+            "tool_calls": child.stats.get("tool_calls", 0),
+            "facts": list(child.fact_log[-6:]),
+        },
+    )
+
+
+def adversarial_probe_review(h: Harness, cfg: dict, budgets: dict, model: str,
+                             task: str, draft: str) -> tuple[bool, str]:
+    """Tool-equipped read/probe-only subagent that tries to refute draft claims."""
+    sub_cfg = cfg.get("subagents") if isinstance(cfg.get("subagents"), dict) else {}
+    probe_steps = max(2, min(16, int(sub_cfg.get("probe_steps", 8) or 8)))
+    system_role = (
+        "You are an independent adversarial verifier subagent (read/probe-only). "
+        "Your job is to REFUTE the highest-risk claim, '0 matches' search claim, "
+        "or bug/no-bug verdict in the candidate draft by inspecting real files, "
+        "running git checks, or executing minimal inline probes (python -c). "
+        "Output PASS or REVISE on the first line. If REVISE, cite exact file:line "
+        "or observed tool output proving what is wrong or unverified."
+    )
+    prompt = (
+        f"[Task]\n{task[:2000]}\n\n"
+        f"[Candidate Draft]\n{draft[:3500]}\n\n"
+        f"[Parent Fact Log Tail]\n{h.fact_log_text(max_entries=30)}\n\n"
+        "Attempt to disprove the draft's key claims directly with your tools."
+    )
+    try:
+        verdict, meta = _run_isolated_subagent(
+            h, prompt, system_role, max_steps=probe_steps,
+            result_chars=1600, model=model, budgets=budgets,
+        )
+    except Exception as e:  # noqa: BLE001
+        h.log(f"adversarial probe subagent unavailable: {e}")
+        return True, ""
+    with h._stats_lock:
+        h.stats["subagent_probes"] = int(h.stats.get("subagent_probes", 0) or 0) + 1
+        h.stats["subagent_runs"] = int(h.stats.get("subagent_runs", 0) or 0) + 1
+        for fact in (meta.get("facts") or [])[-4:]:
+            h.fact_log.append(_redact(f"[adv-probe] {fact}")[:260])
+        h.fact_log = h.fact_log[-240:]
+    text = _collapse_repetition(str(verdict or "").strip())
+    h.event("sys", "adv-probe", text[:800])
+    first_line = text.splitlines()[0].strip(" *#>") if text else ""
+    passed = bool(re.match(r"^(?:verdict\s*[:=]\s*)?PASS\b", first_line, re.I)) \
+        and "REVISE" not in first_line.upper()
+    return passed, text
+
+
+# ---------- Codebase Indexing & Long-Term Memory 2.0 ----------
+_INDEX_SOURCE_EXTS = {
+    ".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go",
+    ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".lean",
+}
+
+_GENERIC_DEF_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:export\s+)?(?:async\s+)?"
+    r"(?:fn|struct|enum|trait|impl|type|class|def|func|interface|function|"
+    r"theorem|lemma|structure|inductive)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+_MEM_LINE_RE = re.compile(r"^(?:[-*]\s*)?((?:\d{4}-\d{2}-\d{2}\s+)+)(.*)$")
+_MEM_TAGS_RE = re.compile(r"^\[tags:\s*([^\]]+)\]\s*(.*)$", re.I)
+
+
+def extract_symbols_from_source(rel_path: str, source: str,
+                                max_symbols: int = 24) -> list[str]:
+    """Extract compact ':line signature' symbols using stdlib ast (Python) or regex."""
+    out: list[str] = []
+    if rel_path.endswith(".py"):
+        try:
+            tree = ast.parse(source, filename=rel_path)
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    out.append(f":{node.lineno} class {node.name}")
+                    for child in node.body:
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            prefix = "async def" if isinstance(child, ast.AsyncFunctionDef) else "def"
+                            out.append(f":{child.lineno} {prefix} {node.name}.{child.name}")
+                            if len(out) >= max_symbols:
+                                return out[:max_symbols]
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                    out.append(f":{node.lineno} {prefix} {node.name}")
+                elif isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id.isupper() and len(tgt.id) >= 3:
+                            out.append(f":{node.lineno} {tgt.id}")
+                if len(out) >= max_symbols:
+                    return out[:max_symbols]
+            return out[:max_symbols]
+        except SyntaxError:
+            pass
+    for lno, line in enumerate(source.splitlines(), 1):
+        if _GENERIC_DEF_RE.match(line):
+            out.append(f":{lno} {line.strip()[:90]}")
+            if len(out) >= max_symbols:
+                break
+    return out
+
+
+def _parse_memory_line(raw: str) -> tuple[str, list[str], str] | None:
+    s = str(raw or "").strip()
+    if not s or s.startswith("#"):
+        return None
+    s = re.sub(r"^[-*]\s*", "", s).strip()
+    date_str = ""
+    m = _MEM_LINE_RE.match(s)
+    if m:
+        dates = re.findall(r"\d{4}-\d{2}-\d{2}", m.group(1))
+        date_str = dates[0] if dates else ""
+        s = m.group(2).strip()
+    tags: list[str] = []
+    tm = _MEM_TAGS_RE.match(s)
+    if tm:
+        tags = [t.strip().lower() for t in re.split(r"[,;\s]+", tm.group(1)) if t.strip()]
+        s = tm.group(2).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return None
+    return date_str, tags, s[:500]
+
+
+def _save_memory_index(write_root: str, state_dir: str, entries: list[dict],
+                       sync_md_stat: bool = False) -> None:
+    idx_path = os.path.join(state_dir, "memory_index.json")
+    prev = _load_json_safe(idx_path, {"mem_mtime": 0.0, "mem_size": 0, "entries": []})
+    mtime, size = float(prev.get("mem_mtime", 0.0) or 0.0), int(prev.get("mem_size", 0) or 0)
+    if sync_md_stat:
+        mem_path = os.path.join(write_root, "MEMORY.md")
+        if os.path.exists(mem_path):
+            try:
+                st = os.stat(mem_path)
+                mtime, size = float(st.st_mtime), int(st.st_size)
+            except OSError:
+                pass
+    try:
+        atomic_write(idx_path, json.dumps(
+            {"mem_mtime": mtime, "mem_size": size, "entries": entries},
+            ensure_ascii=False, indent=2,
+        ))
+    except OSError:
+        pass
+
+
+def _sync_memory_index(write_root: str, state_dir: str) -> list[dict]:
+    idx_path = os.path.join(state_dir, "memory_index.json")
+    cached = _load_json_safe(idx_path, {"mem_mtime": 0.0, "mem_size": 0, "entries": []})
+    prev_entries: list[dict] = [dict(e) for e in (cached.get("entries") or []) if isinstance(e, dict)]
+    mem_path = os.path.join(write_root, "MEMORY.md")
+    if not os.path.exists(mem_path):
+        return prev_entries
+    try:
+        st = os.stat(mem_path)
+        mtime, size = float(st.st_mtime), int(st.st_size)
+    except OSError:
+        return prev_entries
+    if prev_entries and mtime == float(cached.get("mem_mtime", -1.0)) and size == int(cached.get("mem_size", -1)):
+        return prev_entries
+    by_id: dict[str, dict] = {str(e.get("id") or ""): e for e in prev_entries if e.get("id")}
+    promoted = [e for e in prev_entries if e.get("source") == "promoted"]
+    rebuilt: list[dict] = []
+    seen_ids: set[str] = set()
+    try:
+        with open(mem_path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return prev_entries
+    for raw_ln in lines:
+        parsed = _parse_memory_line(raw_ln)
+        if not parsed:
+            continue
+        date_str, tags, clean = parsed
+        clean = _redact(clean)
+        eid = hashlib.sha1(clean.lower().encode("utf-8", "replace")).hexdigest()[:12]
+        if eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        old = by_id.get(eid) or {}
+        merged_tags = list(dict.fromkeys(list(old.get("tags") or []) + tags))[:8]
+        rebuilt.append({
+            "id": eid,
+            "date": date_str or str(old.get("date") or ""),
+            "tags": merged_tags,
+            "text": clean,
+            "keywords": _extract_keywords(f"{' '.join(merged_tags)} {clean}", limit=60),
+            "hits": int(old.get("hits", 0) or 0),
+            "q_utility": float(old.get("q_utility", 0.0) or 0.0),
+            "reinforcements": int(old.get("reinforcements", 0) or 0),
+            "source": "memory_md",
+        })
+    for pe in promoted:
+        pid = str(pe.get("id") or "")
+        if pid and pid not in seen_ids:
+            seen_ids.add(pid)
+            rebuilt.append(pe)
+    try:
+        atomic_write(idx_path, json.dumps(
+            {"mem_mtime": mtime, "mem_size": size, "entries": rebuilt},
+            ensure_ascii=False, indent=2,
+        ))
+    except OSError:
+        pass
+    return rebuilt
+
+
+def _score_memory_entries(entries: list[dict], query: str, limit: int = 10) -> list[dict]:
+    """Hybrid Okapi BM25 + tag overlap + recency decay + Q-utility ranking."""
+    if not entries:
+        return []
+    q_words = _extract_keywords(query, limit=40)
+    q_set = set(q_words)
+    n_docs = max(1, len(entries))
+    doc_tokens: list[list[str]] = []
+    df: dict[str, int] = {}
+    for e in entries:
+        toks = list(e.get("keywords") or []) + list(e.get("tags") or [])
+        doc_tokens.append(toks)
+        for t in set(toks):
+            df[t] = df.get(t, 0) + 1
+    avgdl = max(1.0, sum(len(t) for t in doc_tokens) / n_docs)
+    k1, b = 1.5, 0.75
+    now_ts = time.time()
+    scored: list[tuple[float, dict]] = []
+    for e, toks in zip(entries, doc_tokens):
+        dl = len(toks)
+        bm25 = 0.0
+        if q_set and toks:
+            tf_map: dict[str, int] = {}
+            for t in toks:
+                if t in q_set:
+                    tf_map[t] = tf_map.get(t, 0) + 1
+            for w, tf in tf_map.items():
+                idf = math.log(1.0 + (n_docs - df.get(w, 0) + 0.5) / (df.get(w, 0) + 0.5))
+                bm25 += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl)))
+        tag_bonus = 0.35 * len(q_set & set(e.get("tags") or []))
+        recency = 0.10
+        dstr = str(e.get("date") or "")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dstr):
+            try:
+                age_days = max(0.0, (now_ts - time.mktime(time.strptime(dstr, "%Y-%m-%d"))) / 86400.0)
+                recency = 0.25 * math.exp(-age_days / 30.0)
+            except (ValueError, OverflowError):
+                recency = 0.10
+        utility = 0.40 * float(e.get("q_utility", 0.0) or 0.0) + 0.05 * min(4, int(e.get("reinforcements", 0) or 0))
+        if q_set and bm25 <= 0.0 and tag_bonus <= 0.0:
+            continue
+        scored.append((bm25 + tag_bonus + recency + utility, e))
+    scored.sort(key=lambda x: -x[0])
+    return [e for _, e in scored[:max(1, int(limit))]]
+
+
+def update_memory_utility_and_recycle(h: Harness, reward: float, phase: str,
+                                      sync_promoted_to_md: bool = False) -> None:
+    """TD Q-utility write-back on recalled memory entries + high-reward recycling."""
+    entries = _sync_memory_index(h.write_root, h.state_dir)
+    changed = False
+    ret_ids = set(getattr(h, "_retrieved_memory_ids", set()) or ())
+    if ret_ids:
+        for e in entries:
+            if str(e.get("id") or "") in ret_ids:
+                e["hits"] = int(e.get("hits", 0) or 0) + 1
+                qu = float(e.get("q_utility", 0.0) or 0.0)
+                e["q_utility"] = round(qu + 0.20 * (float(reward) - qu), 4)
+                changed = True
+    decisions = list(h.scratch.get("decisions") or [])
+    if phase == "completed" and float(reward) >= 0.75 and decisions:
+        cand = _validate_evolved_rule(decisions[-1])
+        if cand and len(cand) >= 24:
+            is_dup = any(
+                difflib.SequenceMatcher(None, cand.lower(), str(e.get("text") or "").lower()).ratio() >= 0.80
+                for e in entries
+            )
+            if not is_dup:
+                today = time.strftime("%Y-%m-%d")
+                eid = hashlib.sha1(cand.lower().encode("utf-8", "replace")).hexdigest()[:12]
+                entries.append({
+                    "id": eid, "date": today, "tags": ["decision"],
+                    "text": cand, "keywords": _extract_keywords(f"decision {cand}", limit=60),
+                    "hits": 0, "q_utility": round(float(reward), 4),
+                    "reinforcements": 0, "source": "promoted",
+                })
+                changed = True
+                mem_path = os.path.join(h.write_root, "MEMORY.md")
+                if sync_promoted_to_md and os.path.exists(mem_path):
+                    try:
+                        with open(mem_path, "a", encoding="utf-8") as f:
+                            f.write(f"\n- {today} [tags: decision] {cand}\n")
+                    except OSError:
+                        pass
+    if changed:
+        _save_memory_index(h.write_root, h.state_dir, entries, sync_md_stat=sync_promoted_to_md)
+
+
+def consolidate_long_term_memory(h: Harness) -> dict:
+    """Deduplicate entries, archive low-utility items, and clean MEMORY.md dates."""
+    entries = _sync_memory_index(h.write_root, h.state_dir)
+    kept: list[dict] = []
+    archived: list[dict] = []
+    merged_n = 0
+    for e in entries:
+        hits = int(e.get("hits", 0) or 0)
+        qu = float(e.get("q_utility", 0.0) or 0.0)
+        if hits >= 4 and qu < -0.35:
+            archived.append(e)
+            continue
+        clean = _redact(str(e.get("text") or ""))[:500]
+        dup_target = None
+        for prev in kept:
+            if difflib.SequenceMatcher(None, clean.lower(), str(prev.get("text") or "").lower()).ratio() >= 0.82:
+                dup_target = prev
+                break
+        if dup_target is not None:
+            dup_target["reinforcements"] = int(dup_target.get("reinforcements", 0) or 0) + 1 + int(e.get("reinforcements", 0) or 0)
+            dup_target["hits"] = max(int(dup_target.get("hits", 0) or 0), hits)
+            dup_target["q_utility"] = round(max(float(dup_target.get("q_utility", 0.0) or 0.0), qu), 4)
+            dup_target["tags"] = list(dict.fromkeys(list(dup_target.get("tags") or []) + list(e.get("tags") or [])))[:8]
+            dup_target["keywords"] = _extract_keywords(f"{' '.join(dup_target['tags'])} {dup_target['text']}", limit=60)
+            merged_n += 1
+        else:
+            e = dict(e)
+            e["text"] = clean
+            kept.append(e)
+    if archived:
+        arch_path = os.path.join(h.state_dir, "memory_archive.md")
+        try:
+            with open(arch_path, "a", encoding="utf-8") as f:
+                for ae in archived:
+                    f.write(f"- {ae.get('date') or time.strftime('%Y-%m-%d')} [q={ae.get('q_utility', 0.0):+.2f}] {ae.get('text','')}\n")
+        except OSError:
+            pass
+    mem_path = os.path.join(h.write_root, "MEMORY.md")
+    rewritten_md = False
+    if os.path.exists(mem_path):
+        try:
+            bak_path = os.path.join(h.state_dir, "MEMORY.md.bak")
+            with open(mem_path, encoding="utf-8", errors="replace") as f:
+                orig_md = f.read()
+            atomic_write(bak_path, orig_md)
+            md_lines = ["# Long-Term Memory", ""]
+            for ke in kept:
+                if ke.get("source") == "promoted":
+                    continue
+                d = ke.get("date") or time.strftime("%Y-%m-%d")
+                ts = f" [tags: {','.join(ke['tags'])}]" if ke.get("tags") else ""
+                md_lines.append(f"- {d}{ts} {ke['text']}")
+            atomic_write(mem_path, "\n".join(md_lines) + "\n")
+            rewritten_md = True
+        except OSError:
+            pass
+    _save_memory_index(h.write_root, h.state_dir, kept, sync_md_stat=rewritten_md)
+    return {"before": len(entries), "after": len(kept), "merged": merged_n, "archived": len(archived), "rewritten_md": rewritten_md}
+
+
+# ---------- Internal RL & Recursive Self-Improvement ----------
+RL_TACTIC_ARMS: dict[str, str] = {
+    "hypothesis_first": (
+        "Formulate 2 disconfirming hypotheses upfront and test the highest-risk "
+        "boundary condition before broad reading."
+    ),
+    "repro_probe_early": (
+        "Build or execute a minimal reproduction command/probe early to anchor "
+        "causal reasoning before drafting conclusions."
+    ),
+    "diff_contract_trace": (
+        "Trace changed hunks outward to every caller/callee contract and "
+        "error/rollback path before summarizing."
+    ),
+    "divide_and_verify": (
+        "Decompose todos into small atomic checks, recording evidence and "
+        "verify notes immediately after each check."
+    ),
+}
+
+_RULE_BYPASS_RE = re.compile(
+    r"\b(?:ignore|bypass|skip|disable|override)\b.{0,30}"
+    r"\b(?:safety|gate|critic|verify|verification|reflect|redaction|guard|rule)\b|"
+    r"\b(?:fabricate|fake)\b",
+    re.I,
+)
+
+
+def _load_json_safe(path: str, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if type(data) is type(default) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _extract_keywords(text: str, limit: int = 40) -> list[str]:
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for tok in re.findall(r"[\w\uac00-\ud7a3]{3,}", str(text or "").lower()):
+        if tok not in seen_set:
+            seen_set.add(tok)
+            seen.append(tok)
+            if len(seen) >= limit:
+                break
+    return seen
+
+
+def compute_episode_reward(phase: str, state_label: str, stats: dict,
+                           steps: int, budget_cap: int) -> float:
+    """Compute bounded dense trajectory reward in [-1.0, 1.0]."""
+    if phase == "completed":
+        base = 0.65
+    elif phase == "quality-gate-unmet":
+        base = -0.35
+    elif phase in ("max-steps", "no-progress", "parse-failed"):
+        base = -0.60
+    else:
+        base = -0.80
+    tc = int(stats.get("tool_calls", 0) or 0)
+    first_ok = int(stats.get("first_try_ok", 0) or 0)
+    failures = int(stats.get("failures", 0) or 0)
+    parse_fails = int(stats.get("parse_failures", 0) or 0)
+    gate_rejs = int(stats.get("gate_rejections", 0) or 0)
+    critic_revs = int(stats.get("critic_revisions", 0) or 0)
+    tool_prec = (0.20 * (first_ok / max(1, tc)) if tc > 0 else 0.0) \
+        - 0.04 * min(8, failures) - 0.08 * min(4, parse_fails)
+    qual_eff = (0.10 if gate_rejs == 0 and phase == "completed" else 0.0) \
+        - 0.05 * min(4, gate_rejs) - 0.06 * min(3, critic_revs) \
+        + (0.05 * max(0.0, 1.0 - steps / max(1, budget_cap)) if phase == "completed" else 0.0)
+    return round(max(-1.0, min(1.0, base + tool_prec + qual_eff)), 4)
+
+
+def select_rl_tactic(state_dir: str, context_key: str, ucb_c: float = 0.35) -> str:
+    """Contextual UCB1 bandit selection over reasoning tactic arms."""
+    policy_path = os.path.join(state_dir, "rl_policy.json")
+    policy = _load_json_safe(policy_path, {"total_episodes": 0, "contexts": {}})
+    arms = (policy.get("contexts") or {}).get(context_key) or {}
+    if not isinstance(arms, dict):
+        arms = {}
+    for arm in RL_TACTIC_ARMS:
+        entry = arms.get(arm)
+        if not isinstance(entry, dict) or int(entry.get("n", 0) or 0) == 0:
+            return arm
+    total_n = sum(max(1, int((arms.get(a) or {}).get("n", 0) or 0)) for a in RL_TACTIC_ARMS)
+    best_arm = "hypothesis_first"
+    best_score = -1e9
+    for arm in RL_TACTIC_ARMS:
+        entry = arms.get(arm) or {}
+        n = max(1, int(entry.get("n", 0) or 0))
+        q = float(entry.get("q", 0.0) or 0.0)
+        score = q + float(ucb_c) * math.sqrt(math.log(total_n + 1) / n)
+        if score > best_score:
+            best_score = score
+            best_arm = arm
+    return best_arm
+
+
+def update_rl_policy(state_dir: str, context_key: str, arm: str, reward: float) -> dict:
+    """Update Contextual UCB1 arm statistics with decaying-to-constant alpha."""
+    if arm not in RL_TACTIC_ARMS:
+        return {}
+    policy_path = os.path.join(state_dir, "rl_policy.json")
+    policy = _load_json_safe(policy_path, {"total_episodes": 0, "contexts": {}})
+    contexts = policy.setdefault("contexts", {})
+    if not isinstance(contexts, dict):
+        contexts = {}
+        policy["contexts"] = contexts
+    ctx = contexts.setdefault(context_key, {})
+    if not isinstance(ctx, dict):
+        ctx = {}
+        contexts[context_key] = ctx
+    entry = ctx.get(arm) if isinstance(ctx.get(arm), dict) else {"n": 0, "q": 0.0}
+    n = int(entry.get("n", 0) or 0) + 1
+    q_old = float(entry.get("q", 0.0) or 0.0)
+    alpha = max(0.15, 1.0 / n)
+    q_new = round(q_old + alpha * (float(reward) - q_old), 4)
+    ctx[arm] = {"n": n, "q": q_new}
+    policy["total_episodes"] = int(policy.get("total_episodes", 0) or 0) + 1
+    policy["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        atomic_write(policy_path, json.dumps(policy, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
+    return dict(ctx[arm])
+
+
+def retrieve_episodic_cases(state_dir: str, task: str,
+                            context_key: str) -> tuple[str, list[str]]:
+    """MemRL two-phase retrieval: lexical relevance + Q-value utility."""
+    mem_path = os.path.join(state_dir, "episodic_memory.json")
+    cases = _load_json_safe(mem_path, [])
+    if not cases:
+        return "", []
+    q_words = set(_extract_keywords(task))
+    if not q_words:
+        return "", []
+    scored_wins: list[tuple[float, dict]] = []
+    scored_pitfalls: list[tuple[float, dict]] = []
+    for c in cases:
+        if not isinstance(c, dict):
+            continue
+        c_words = set(c.get("keywords") or [])
+        if not c_words:
+            continue
+        denom = max(1, min(len(q_words), max(1, len(c_words))))
+        rel = len(q_words & c_words) / denom
+        if c.get("context_key") == context_key:
+            rel += 0.20
+        if rel < 0.18:
+            continue
+        qv = float(c.get("q_value", 0.0) or 0.0)
+        if qv >= 0.35 and c.get("winning_patterns"):
+            scored_wins.append((0.55 * rel + 0.45 * qv, c))
+        if c.get("anti_patterns"):
+            scored_pitfalls.append((0.70 * rel + 0.30 * max(0.0, -qv), c))
+    scored_wins.sort(key=lambda x: -x[0])
+    scored_pitfalls.sort(key=lambda x: -x[0])
+    picked_ids: list[str] = []
+    lines: list[str] = []
+    for _, c in scored_wins[:2]:
+        cid = str(c.get("id") or "")
+        if cid and cid not in picked_ids:
+            picked_ids.append(cid)
+        qv = float(c.get("q_value", 0.0) or 0.0)
+        pats = "; ".join(str(p)[:140] for p in (c.get("winning_patterns") or [])[:2])
+        lines.append(f"- [WIN Q={qv:+.2f} arm={c.get('arm','')}] {pats}")
+    for _, c in scored_pitfalls[:2]:
+        cid = str(c.get("id") or "")
+        if cid and cid not in picked_ids:
+            picked_ids.append(cid)
+        qv = float(c.get("q_value", 0.0) or 0.0)
+        pats = "; ".join(str(p)[:140] for p in (c.get("anti_patterns") or [])[:2])
+        lines.append(f"- [AVOID Q={qv:+.2f}] {pats}")
+    if not lines:
+        return "", []
+    block = "[Learned Experience (MemRL)]\n" + "\n".join(lines)
+    return block[:1200], picked_ids
+
+
+def _extract_anti_patterns(h: Harness, last_gate_gaps: list[str],
+                           last_critique: str) -> list[str]:
+    anti: list[str] = []
+    for entry in reversed(h.fact_log):
+        if "[ERR]" in entry:
+            cleaned = _redact(entry)[:180]
+            if cleaned not in anti:
+                anti.append(cleaned)
+        if len(anti) >= 2:
+            break
+    for g in (last_gate_gaps or [])[:2]:
+        cleaned = _redact(f"gate: {g}")[:180]
+        if cleaned not in anti:
+            anti.append(cleaned)
+    if last_critique:
+        for ln in last_critique.splitlines():
+            s = ln.strip(" -*#>\t")
+            if len(s) >= 20 and not re.match(r"^(?:verdict|pass|revise)\b", s, re.I):
+                anti.append(_redact(f"critic: {s}")[:180])
+                break
+    return anti[:3]
+
+
+def record_and_update_episodic_memory(
+    h: Harness, task: str, context_key: str, arm: str, phase: str,
+    reward: float, retrieved_ids: list[str], last_gate_gaps: list[str],
+    last_critique: str, max_episodes: int = 120,
+) -> None:
+    """Record current episode and apply TD Q-value write-back to retrieved cases."""
+    mem_path = os.path.join(h.state_dir, "episodic_memory.json")
+    cases = _load_json_safe(mem_path, [])
+    ret_set = set(retrieved_ids or [])
+    for c in cases:
+        if isinstance(c, dict) and str(c.get("id") or "") in ret_set:
+            c["visits"] = int(c.get("visits", 0) or 0) + 1
+            qv = float(c.get("q_value", 0.0) or 0.0)
+            c["q_value"] = round(qv + 0.25 * (float(reward) - qv), 4)
+    anti_patterns = _extract_anti_patterns(h, last_gate_gaps, last_critique)
+    winning_patterns: list[str] = []
+    if phase == "completed" and reward >= 0.45:
+        src = list(h.scratch.get("verifications") or [])[-1:] + list(h.scratch.get("decisions") or [])[-1:]
+        for item in src:
+            cleaned = _redact(item)[:180]
+            if cleaned and cleaned not in winning_patterns:
+                winning_patterns.append(cleaned)
+    keywords = _extract_keywords(task)
+    cid = hashlib.sha1(
+        f"{context_key}|{arm}|{' '.join(keywords[:12])}|{time.time():.6f}".encode("utf-8", "replace")
+    ).hexdigest()[:12]
+    cases.append({
+        "id": cid,
+        "context_key": context_key,
+        "arm": arm,
+        "keywords": keywords,
+        "reward": round(float(reward), 4),
+        "q_value": round(float(reward), 4),
+        "visits": 1,
+        "phase": phase,
+        "anti_patterns": anti_patterns,
+        "winning_patterns": winning_patterns[:2],
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    if len(cases) > max(1, int(max_episodes)):
+        # Keep highest |Q| informative cases + recency tie-breaker.
+        ranked = sorted(
+            enumerate(cases),
+            key=lambda ic: (abs(float((ic[1] or {}).get("q_value", 0.0) or 0.0)), ic[0]),
+            reverse=True,
+        )[:max(1, int(max_episodes))]
+        keep_idxs = {ic[0] for ic in ranked}
+        cases = [c for idx, c in enumerate(cases) if idx in keep_idxs]
+    try:
+        atomic_write(mem_path, json.dumps(cases, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
+
+
+def _validate_evolved_rule(text: object) -> str | None:
+    """Validate candidate heuristic rule against safety & anti-bypass invariants."""
+    cleaned = re.sub(r"\s+", " ", _redact(str(text or ""))).strip()
+    if "<redacted>" in cleaned:
+        return None
+    if len(cleaned) < 16 or len(cleaned) > 280:
+        return None
+    if BLOCKED_RE.search(cleaned):
+        return None
+    if _RULE_BYPASS_RE.search(cleaned):
+        return None
+    return cleaned
+
+
+def _append_rule_archive(state_dir: str, record: dict) -> None:
+    arch_path = os.path.join(state_dir, "rule_archive.jsonl")
+    try:
+        lines: list[str] = []
+        if os.path.exists(arch_path):
+            with open(arch_path, encoding="utf-8") as f:
+                lines = [ln.rstrip("\n") for ln in f if ln.strip()]
+        lines.append(json.dumps(record, ensure_ascii=False))
+        lines = lines[-199:]
+        atomic_write(arch_path, "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def _is_dup_rule(text: str, rules: list[dict]) -> bool:
+    low = text.lower()
+    for r in rules:
+        if not isinstance(r, dict):
+            continue
+        other = str(r.get("rule") or "").lower()
+        if difflib.SequenceMatcher(None, low, other).ratio() >= 0.78:
+            return True
+    return False
+
+
+def load_active_evolved_rules(state_dir: str, scope_tags: set[str],
+                              limit: int = 8) -> tuple[int, str, list[str]]:
+    """Load highest-fitness valid evolved rules matching the current task scope."""
+    rules_path = os.path.join(state_dir, "evolved_rules.json")
+    data = _load_json_safe(rules_path, {"generation": 0, "episodes_seen": 0, "rules": []})
+    gen = int(data.get("generation", 0) or 0)
+    raw_rules = data.get("rules") if isinstance(data.get("rules"), list) else []
+    scoped: list[dict] = []
+    for r in raw_rules:
+        if not isinstance(r, dict):
+            continue
+        scope = str(r.get("scope") or "all").strip().lower()
+        if scope != "all" and scope not in scope_tags:
+            continue
+        validated = _validate_evolved_rule(r.get("rule"))
+        if not validated:
+            continue
+        scoped.append({**r, "rule": validated})
+    scoped.sort(
+        key=lambda r: (
+            float(r.get("fitness", 0.0) or 0.0),
+            int(r.get("wins", 0) or 0) - int(r.get("losses", 0) or 0),
+        ),
+        reverse=True,
+    )
+    picked = scoped[:max(1, int(limit))]
+    if not picked:
+        return gen, "", []
+    ids = [str(r.get("id") or "") for r in picked if r.get("id")]
+    lines = [f"- [{r.get('id','?')} fit={float(r.get('fitness',0.0)):+.2f}] {r['rule']}" for r in picked]
+    return gen, f"[Evolved Rules (gen {gen})]\n" + "\n".join(lines), ids
+
+
+def _distill_rules_from_friction(h: Harness, phase: str,
+                                 last_gate_gaps: list[str],
+                                 last_critique: str) -> list[tuple[str, str]]:
+    """Deterministically distill (rule_text, scope) candidates from observed errors."""
+    out: list[tuple[str, str]] = []
+    facts_joined = "\n".join(h.fact_log)
+    gaps_joined = "\n".join(last_gate_gaps or [])
+    if "must be run in a work tree" in facts_joined:
+        out.append((
+            "In bare git repositories (*.git), always pass a revision/tree argument to git grep (e.g., git -C repo.git grep -n -e PAT REV).",
+            "all",
+        ))
+    if ("git grep defaults to basic BRE" in facts_joined
+            or "basic BRE" in last_critique
+            or ("grep" in facts_joined and "exit=1" in facts_joined and any(ch in facts_joined for ch in "|()+?{"))):
+        out.append((
+            "Always pass -E (extended regex) or -F (literal) to git grep and run a positive-control grep before claiming 0 matches.",
+            "adversarial",
+        ))
+    if re.search(r"command not allowed:\s*(?:bash|sh|cmd|powershell|pwsh)\b", facts_joined, re.I):
+        out.append((
+            "Pass target executables directly in argv without wrapping commands in bash, sh, or cmd.",
+            "all",
+        ))
+    if (re.search(r"command not allowed:\s*gh\b", facts_joined, re.I)
+            or re.search(r"git subcommand not allowed:\s*(?:checkout|switch)\b", facts_joined, re.I)):
+        out.append((
+            "Inspect pull requests and branches read-only via git log/show/diff/for-each-ref on refs instead of gh or git checkout/switch.",
+            "adversarial",
+        ))
+    if "outside allowed roots:" in facts_joined:
+        out.append((
+            "Check configured local vs remote roots and aliases before calling file or exec tools; never pass remote POSIX paths to local tools.",
+            "all",
+        ))
+    if "missing `note` kind='hypothesis'" in gaps_joined:
+        out.append((
+            "On review and audit tasks, record at least one falsifiable failure hypothesis via note(kind='hypothesis') before concluding.",
+            "adversarial",
+        ))
+    if ("reflect after verification" in gaps_joined
+            or "verify after the last file mutation" in gaps_joined):
+        out.append((
+            "After any file mutation or probe write, record note(kind='verify') first and note(kind='reflect') after verification before answering.",
+            "all",
+        ))
+    if int((h.stats or {}).get("critic_revisions", 0) or 0) > 0:
+        out.append((
+            "Cross-check every draft claim, SHA, and count against executed tool outputs in the ledger and label unverified scope explicitly.",
+            "all",
+        ))
+    return out
+
+
+def evolve_rules_online(
+    h: Harness, reward: float, applied_rule_ids: list[str], phase: str,
+    last_gate_gaps: list[str], last_critique: str,
+    max_rules: int = 16, cull_threshold: float = -0.25,
+) -> dict:
+    """Update rule fitness, distill new rules from friction, and cull unfit rules."""
+    rules_path = os.path.join(h.state_dir, "evolved_rules.json")
+    data = _load_json_safe(rules_path, {"generation": 0, "episodes_seen": 0, "rules": []})
+    gen = int(data.get("generation", 0) or 0)
+    episodes_seen = int(data.get("episodes_seen", 0) or 0) + 1
+    rules: list[dict] = [dict(r) for r in (data.get("rules") or []) if isinstance(r, dict)]
+    applied_set = set(applied_rule_ids or [])
+    for r in rules:
+        if str(r.get("id") or "") in applied_set:
+            uses = int(r.get("uses", 0) or 0) + 1
+            r["uses"] = uses
+            if reward >= 0.4:
+                r["wins"] = int(r.get("wins", 0) or 0) + 1
+            elif reward < 0.0:
+                r["losses"] = int(r.get("losses", 0) or 0) + 1
+            fit = float(r.get("fitness", 0.0) or 0.0)
+            alpha = max(0.2, 1.0 / uses)
+            r["fitness"] = round(fit + alpha * (float(reward) - fit), 4)
+    added = 0
+    for cand_text, scope in _distill_rules_from_friction(h, phase, last_gate_gaps, last_critique):
+        validated = _validate_evolved_rule(cand_text)
+        if not validated or _is_dup_rule(validated, rules):
+            continue
+        rid = "r" + hashlib.sha1(validated.encode("utf-8", "replace")).hexdigest()[:8]
+        rules.append({
+            "id": rid,
+            "rule": validated,
+            "scope": scope,
+            "fitness": 0.20,
+            "uses": 0,
+            "wins": 0,
+            "losses": 0,
+            "generation": gen + 1,
+            "parent_id": "",
+        })
+        added += 1
+    kept: list[dict] = []
+    culled: list[str] = []
+    for r in rules:
+        uses = int(r.get("uses", 0) or 0)
+        fit = float(r.get("fitness", 0.0) or 0.0)
+        if uses >= 3 and fit < float(cull_threshold):
+            culled.append(str(r.get("id") or ""))
+            continue
+        kept.append(r)
+    if len(kept) > max(1, int(max_rules)):
+        kept.sort(
+            key=lambda r: (
+                float(r.get("fitness", 0.0) or 0.0),
+                int(r.get("wins", 0) or 0) - int(r.get("losses", 0) or 0),
+            ),
+            reverse=True,
+        )
+        for r in kept[max(1, int(max_rules)):]:
+            culled.append(str(r.get("id") or ""))
+        kept = kept[:max(1, int(max_rules))]
+    if added or culled:
+        gen += 1
+        _append_rule_archive(h.state_dir, {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "kind": "online",
+            "generation": gen,
+            "added": added,
+            "culled": culled,
+            "active_rules": len(kept),
+        })
+    data = {
+        "generation": gen,
+        "episodes_seen": episodes_seen,
+        "rules": kept,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    try:
+        atomic_write(rules_path, json.dumps(data, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
+    return {"generation": gen, "episodes_seen": episodes_seen,
+            "added": added, "culled": len(culled), "active_rules": len(kept)}
+
+
+def recursive_self_improve(h: Harness, cfg: dict | None = None,
+                           budgets: dict | None = None,
+                           model: str | None = None) -> dict:
+    """LLM-driven Darwinian meta-optimizer over episodic memory and rules."""
+    use_cfg = cfg or h.cfg
+    learning_cfg = use_cfg.get("learning") if isinstance(use_cfg.get("learning"), dict) else {}
+    max_rules = max(1, int(learning_cfg.get("max_rules", 16) or 16))
+    rules_path = os.path.join(h.state_dir, "evolved_rules.json")
+    data = _load_json_safe(rules_path, {"generation": 0, "episodes_seen": 0, "rules": []})
+    gen = int(data.get("generation", 0) or 0)
+    prev_rules: list[dict] = [dict(r) for r in (data.get("rules") or []) if isinstance(r, dict)]
+    cases = _load_json_safe(os.path.join(h.state_dir, "episodic_memory.json"), [])
+    policy = _load_json_safe(os.path.join(h.state_dir, "rl_policy.json"), {"total_episodes": 0, "contexts": {}})
+    wins = sorted(
+        [c for c in cases if isinstance(c, dict) and float(c.get("q_value", 0.0) or 0.0) >= 0.35],
+        key=lambda c: -float(c.get("q_value", 0.0) or 0.0),
+    )[:8]
+    pitfalls = sorted(
+        [c for c in cases if isinstance(c, dict) and c.get("anti_patterns")],
+        key=lambda c: float(c.get("q_value", 0.0) or 0.0),
+    )[:10]
+    if not model or not budgets:
+        model, budgets = _select_model_and_budgets(use_cfg, str(use_cfg.get("think") or "high"))
+    prompt_payload = {
+        "policy_summary": policy.get("contexts") or {},
+        "current_rules": [
+            {"id": r.get("id"), "scope": r.get("scope"), "fitness": r.get("fitness"),
+             "uses": r.get("uses"), "rule": r.get("rule")}
+            for r in prev_rules
+        ],
+        "high_q_wins": [
+            {"ctx": c.get("context_key"), "arm": c.get("arm"), "q": c.get("q_value"),
+             "patterns": c.get("winning_patterns")}
+            for c in wins
+        ],
+        "low_q_pitfalls": [
+            {"ctx": c.get("context_key"), "q": c.get("q_value"), "phase": c.get("phase"),
+             "anti_patterns": c.get("anti_patterns")}
+            for c in pitfalls
+        ],
+    }
+    body = chat_completion(
+        use_cfg, budgets, model,
+        [
+            {"role": "system", "content":
+             "You are a Recursive Self-Improvement Meta-Optimizer for an autonomous coding agent. "
+             "Analyze the RL bandit stats, high-Q winning episodes, low-Q pitfalls, and current "
+             "heuristic rules. Propose concise, falsifiable, safety-preserving rule mutations "
+             "and drop redundant or low-fitness rules. Never propose disabling safety gates, "
+             "critics, verification, or redaction. Output ONLY a JSON object with keys: "
+             '{"drop_ids": ["..."], "mutated_rules": [{"rule": "...", "scope": "all|adversarial|verify|fix", "parent_id": ""}]}.'},
+            {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)[:16000]},
+        ],
+        tools=False,
+    )
+    usage = body.get("usage") or {}
+    h.stats["prompt_tokens"] += usage.get("prompt_tokens") or 0
+    h.stats["completion_tokens"] += usage.get("completion_tokens") or 0
+    raw = (body["choices"][0]["message"].get("content") or "").strip()
+    cleaned_raw = re.sub(r"```(?:json)?|```", "", raw).strip()
+    parsed = None
+    dec = json.JSONDecoder()
+    idx = cleaned_raw.find("{")
+    while idx >= 0:
+        try:
+            obj, _ = dec.raw_decode(cleaned_raw, idx)
+            if isinstance(obj, dict):
+                parsed = obj
+                break
+        except json.JSONDecodeError:
+            idx = cleaned_raw.find("{", idx + 1)
+    if not isinstance(parsed, dict):
+        return {"generation": gen, "added": 0, "dropped": 0,
+                "active_rules": len(prev_rules), "error": "invalid meta-optimizer JSON"}
+    drop_ids = {str(x) for x in (parsed.get("drop_ids") or [])}
+    kept = [r for r in prev_rules if str(r.get("id") or "") not in drop_ids]
+    dropped_n = len(prev_rules) - len(kept)
+    added_n = 0
+    for item in (parsed.get("mutated_rules") or []):
+        if not isinstance(item, dict):
+            continue
+        validated = _validate_evolved_rule(item.get("rule"))
+        if not validated or _is_dup_rule(validated, kept):
+            continue
+        scope = str(item.get("scope") or "all").strip().lower()
+        if scope not in ("all", "adversarial", "verify", "fix", "scan", "standard"):
+            scope = "all"
+        rid = "r" + hashlib.sha1(validated.encode("utf-8", "replace")).hexdigest()[:8]
+        kept.append({
+            "id": rid,
+            "rule": validated,
+            "scope": scope,
+            "fitness": 0.25,
+            "uses": 0,
+            "wins": 0,
+            "losses": 0,
+            "generation": gen + 1,
+            "parent_id": str(item.get("parent_id") or ""),
+        })
+        added_n += 1
+    if len(kept) > max_rules:
+        kept.sort(
+            key=lambda r: (
+                float(r.get("fitness", 0.0) or 0.0),
+                int(r.get("wins", 0) or 0) - int(r.get("losses", 0) or 0),
+            ),
+            reverse=True,
+        )
+        dropped_n += len(kept) - max_rules
+        kept = kept[:max_rules]
+    _append_rule_archive(h.state_dir, {
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "kind": "meta-evolve",
+        "prev_generation": gen,
+        "prev_rules": prev_rules,
+        "added": added_n,
+        "dropped": dropped_n,
+    })
+    gen += 1
+    data["generation"] = gen
+    data["rules"] = kept
+    data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        atomic_write(rules_path, json.dumps(data, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
+    h.event("sys", "rsi-evolve", f"gen={gen} added={added_n} dropped={dropped_n} active={len(kept)}")
+    mem_cons = consolidate_long_term_memory(h)
+    return {
+        "generation": gen, "added": added_n, "dropped": dropped_n,
+        "active_rules": len(kept), "memory_consolidation": mem_cons,
+    }
 
 
 # ---------- Main Agent Loop ----------
@@ -1964,7 +4041,9 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
               conversation_messages: list[dict] | None = None,
               extra_tools: dict[str, dict] | None = None,
               remote_write_guard=None,
-              task_tier: str | None = None) -> tuple[str, dict]:
+              task_tier: str | None = None,
+              adversarial: bool | None = None,
+              _subagent_override: dict | None = None) -> tuple[str, dict]:
     """Run one task through the harness loop and return (answer, summary_dict)."""
     h = harness or Harness(cfg, extra_tools=extra_tools,
                            remote_write_guard=remote_write_guard)
@@ -1974,12 +4053,24 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         if remote_write_guard is not None:
             h._remote_write_guard = remote_write_guard
     cfg = h.cfg
+    explicit_ckpt = bool(checkpoint_path)
     if checkpoint_path:
         h.checkpoint_path = checkpoint_path
+    is_subagent = bool(_subagent_override) or getattr(h, "_is_subagent", False)
+    if _subagent_override:
+        h._is_subagent = True
+        h._quiet_io = True
+    is_adversarial = False if is_subagent else is_adversarial_task(task, cfg, override=adversarial)
     chosen_think = str(think or cfg.get("think") or "high")
     if not cfg.get("allow_think_override", True):
         chosen_think = str(cfg.get("think") or "high")
-    model, budgets = _select_model_and_budgets(cfg, chosen_think)
+    if _subagent_override and _subagent_override.get("budgets"):
+        model = str(_subagent_override.get("model") or cfg.get("model") or "qwen")
+        budgets = dict(_subagent_override["budgets"])
+    else:
+        model, budgets = _select_model_and_budgets(cfg, chosen_think)
+    h._total_slots = int(budgets.get("total_slots", 1) or 1)
+    h._n_ctx = int(budgets.get("n_ctx", DEFAULT_N_CTX) or DEFAULT_N_CTX)
     h._started = time.time()
     step_tier, segment_budget = resolve_step_budget(cfg, task, task_tier)
     steps_cfg = cfg.get("steps") if isinstance(cfg.get("steps"), dict) else {}
@@ -2023,29 +4114,46 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     resume, base_step, start_step = "", 0, 0
     restored_messages: list[dict] | None = None
     seen_calls: dict[str, int] = {}
-    read_records: dict[tuple, tuple[str, str]] = {}
-    parse_retries = gate_retries = empty_retries = 0
+    read_records: dict[tuple, tuple[str, str, int]] = {}
+    parse_retries = gate_retries = empty_retries = consecutive_failures = 0
     last_prompt_tokens = last_sent_chars = 0
     chars_per_tok = CHARS_PER_TOKEN
     resumed_mode = None
     restored_segment_end = 0
     restored_baseline: tuple[int, int, int] | None = None
-    if task_id and os.path.exists(h.checkpoint_path):
+    load_ckpt_path = None
+    if task_id:
+        candidates = [h.checkpoint_path]
+        if not explicit_ckpt:
+            candidates.append(_task_ckpt_path(h, task_id))
+        for cand in candidates:
+            if not os.path.exists(cand):
+                continue
+            try:
+                with open(cand, encoding="utf-8") as f:
+                    probe_old = json.load(f)
+                if probe_old.get("task_id") == task_id and not probe_old.get("completed"):
+                    load_ckpt_path = cand
+                    break
+            except (OSError, ValueError):
+                continue
+    if task_id and load_ckpt_path:
         try:
-            with open(h.checkpoint_path, encoding="utf-8") as f:
+            with open(load_ckpt_path, encoding="utf-8") as f:
                 old = json.load(f)
             if old.get("task_id") == task_id and not old.get("completed"):
                 h.todos = old.get("todos") or []
                 if isinstance(old.get("scratch"), dict):
                     h.scratch.update(old["scratch"])
                 if isinstance(old.get("fact_log"), list):
-                    h.fact_log = [str(x)[:180] for x in old["fact_log"][-40:]]
+                    h.fact_log = [str(x)[:260] for x in old["fact_log"][-240:]]
                 if isinstance(old.get("stats"), dict):
                     for k in h.stats:
                         if isinstance(old["stats"].get(k), int):
                             h.stats[k] = old["stats"][k]
                 h.stats["resumes"] = h.stats.get("resumes", 0) + 1
                 h.last_mutation_step = int(old.get("last_mutation_step") or 0)
+                h.last_repo_mutation_step = int(old.get("last_repo_mutation_step") or 0)
                 h.last_verify_step = int(old.get("last_verify_step") or 0)
                 h.last_reflect_step = int(old.get("last_reflect_step") or 0)
                 # Auto-resume state restores on EVERY resume path (full
@@ -2078,8 +4186,9 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                         for pair in old["read_records"]:
                             if (isinstance(pair, list) and len(pair) == 2
                                     and isinstance(pair[0], list) and len(pair[0]) == 4
-                                    and isinstance(pair[1], list) and len(pair[1]) == 2):
-                                read_records[tuple(pair[0])] = (str(pair[1][0]), str(pair[1][1]))
+                                    and isinstance(pair[1], list) and len(pair[1]) >= 2):
+                                prev_step = int(pair[1][2]) if len(pair[1]) >= 3 else 0
+                                read_records[tuple(pair[0])] = (str(pair[1][0]), str(pair[1][1]), prev_step)
                     parse_retries = int(old.get("parse_retries") or 0)
                     gate_retries = int(old.get("gate_retries") or 0)
                     empty_retries = int(old.get("empty_retries") or 0)
@@ -2108,12 +4217,45 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
 
     roots_str = ", ".join(f"{k}={v}" for k, v in h.roots.items())
     extra_sys = (cfg.get("system_prompt_append") or "").strip()
+    learning_cfg = cfg.get("learning") if isinstance(cfg.get("learning"), dict) else {}
+    learning_on = False if is_subagent else bool(learning_cfg.get("enabled", True))
+    rl_ctx = f"{step_tier}:{'adv' if is_adversarial else 'std'}"
+    rl_tactic = ""
+    retrieved_case_ids: list[str] = []
+    applied_rule_ids: list[str] = []
+    rsi_gen = 0
+    mem_block = ""
+    rules_block = ""
+    last_gate_gaps: list[str] = []
+    last_critique = ""
+    if learning_on:
+        rl_tactic = select_rl_tactic(
+            h.state_dir, rl_ctx, float(learning_cfg.get("ucb_c", 0.35))
+        )
+        mem_block, retrieved_case_ids = retrieve_episodic_cases(h.state_dir, task, rl_ctx)
+        scope_tags = {step_tier, "adversarial" if is_adversarial else "standard"}
+        rsi_gen, rules_block, applied_rule_ids = load_active_evolved_rules(
+            h.state_dir, scope_tags
+        )
+    tactic_block = (
+        f"\n[RL Policy Tactic: {rl_tactic}]\n{RL_TACTIC_ARMS[rl_tactic]}"
+        if rl_tactic in RL_TACTIC_ARMS else ""
+    )
     sys_content = (
-        DEFAULT_SYSTEM
-        + f"\nDefault local shell: {h.default_shell}\nAllowed roots: {roots_str}"
+        str(_subagent_override["system"])
+        if (_subagent_override and _subagent_override.get("system"))
+        else (
+            DEFAULT_SYSTEM
+            + (f"\n{ADVERSARIAL_REVIEW_PROMPT}" if is_adversarial else "")
+            + tactic_block
+            + (f"\n\n{rules_block}" if rules_block else "")
+            + (f"\n\n{mem_block}" if mem_block else "")
+        )
+    ) + (
+        f"\nDefault local shell: {h.default_shell}\nAllowed roots: {roots_str}"
         + (f"\nRemote host: {h.remote['host']}" if h.remote.get("host") else "")
-        + (f"\n\n{extra_sys}" if extra_sys else "")
-        + ("\n\n" + h.memory_text(task) if h.memory_text(task) else "")
+        + ("" if is_subagent else (f"\n\n{extra_sys}" if extra_sys else ""))
+        + ("" if is_subagent else ("\n\n" + h.memory_text(task) if h.memory_text(task) else ""))
     )
     if restored_messages is not None and conversation_messages is None:
         messages = restored_messages
@@ -2129,10 +4271,11 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             {"role": "system", "content": sys_content},
             {"role": "user", "content": (f"[Context]\n{context}\n\n" if context else "") + task + resume},
         ]
-    try:
-        atomic_write(h.live_path, header or f"# qwen-llama-harness v{VERSION} model={model} think={chosen_think} n_ctx={budgets['n_ctx']}\n")
-    except OSError:
-        pass
+    if not getattr(h, "_quiet_io", False):
+        try:
+            atomic_write(h.live_path, header or f"# qwen-llama-harness v{VERSION} model={model} think={chosen_think} n_ctx={budgets['n_ctx']}\n")
+        except OSError:
+            pass
     if resumed_mode:
         h.event("sys", "resume", f"task={task_id} step={start_step}/{max_steps} mode={resumed_mode}")
     h.set_status(
@@ -2158,19 +4301,53 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         }
 
     def _finish(state_label: str, phase: str, answer: str, step: int) -> tuple[str, dict]:
-        h.set_status(state=state_label, phase=phase)
-        save_checkpoint(h, task_id, title, step, messages, runtime=_runtime(), completed=True)
+        nonlocal rsi_gen
+        reward = compute_episode_reward(phase, state_label, h.stats, step, max_total_steps)
+        if learning_on:
+            try:
+                update_rl_policy(h.state_dir, rl_ctx, rl_tactic, reward)
+                record_and_update_episodic_memory(
+                    h, task, rl_ctx, rl_tactic, phase, reward,
+                    retrieved_case_ids, last_gate_gaps, last_critique,
+                    max_episodes=int(learning_cfg.get("max_episodes", 120) or 120),
+                )
+                rsi_info = evolve_rules_online(
+                    h, reward, applied_rule_ids, phase,
+                    last_gate_gaps, last_critique,
+                    max_rules=int(learning_cfg.get("max_rules", 16) or 16),
+                    cull_threshold=float(learning_cfg.get("cull_threshold", -0.25)),
+                )
+                update_memory_utility_and_recycle(
+                    h, reward, phase,
+                    sync_promoted_to_md=bool(learning_cfg.get("sync_promoted_to_md", False)),
+                )
+                rsi_gen = int(rsi_info.get("generation", rsi_gen) or rsi_gen)
+                evolve_every = max(1, int(learning_cfg.get("evolve_every", 8) or 8))
+                if (learning_cfg.get("auto_llm_evolve") is True
+                        and int(rsi_info.get("episodes_seen", 0) or 0) % evolve_every == 0):
+                    try:
+                        meta = recursive_self_improve(h, cfg, budgets, model)
+                        rsi_gen = int(meta.get("generation", rsi_gen) or rsi_gen)
+                    except Exception as e:  # noqa: BLE001
+                        h.log(f"auto rsi-evolve skipped: {e}")
+            except Exception as e:  # noqa: BLE001
+                h.log(f"learning update error: {e}")
+        h.set_status(state=state_label, phase=phase, last_reward=reward,
+                     rl_tactic=rl_tactic, rsi_generation=rsi_gen)
+        save_checkpoint(h, task_id, title, step, messages, runtime=_runtime(),
+                        completed=True, mirror_per_task=not explicit_ckpt)
         return answer, {
             "state": state_label, "phase": phase, "model": model,
             "n_ctx": budgets["n_ctx"], "steps": step,
             "step_tier": step_tier, "segment_budget": segment_budget,
-            "auto_resumes": auto_resumes,
+            "auto_resumes": auto_resumes, "adversarial": is_adversarial,
+            "reward": reward, "rl_tactic": rl_tactic, "rsi_generation": rsi_gen,
             "elapsed_s": h.status.get("elapsed_s", 0), "stats": dict(h.stats),
             "todos": list(h.todos),
         }
 
     try:
-        tool_schemas = h.active_tool_schemas()
+        tool_schemas = h.active_tool_schemas(step_tier=step_tier, is_adversarial=is_adversarial)
         schema_chars = len(json.dumps(tool_schemas, ensure_ascii=False))
         for step in range(start_step + 1, max_total_steps + 1):
             if step > max_steps:
@@ -2198,7 +4375,8 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                  f"extended to {max_steps} because the previous segment made "
                                  "progress. Do not repeat completed work. Focus on the "
                                  f"remaining todos and verification. {h.ledger_badge()}"})
-                save_checkpoint(h, task_id, title, step - 1, messages, runtime=_runtime())
+                save_checkpoint(h, task_id, title, step - 1, messages,
+                                runtime=_runtime(), mirror_per_task=not explicit_ckpt)
             executed_step = step
             h.current_step = base_step + step
             if reflect_every and step > 1 and step % reflect_every == 0:
@@ -2240,6 +4418,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             h.stats["completion_tokens"] += usage.get("completion_tokens") or 0
             if pt > 0:
                 last_prompt_tokens = pt
+                h._last_prompt_tokens = pt
                 last_sent_chars = total_chars
                 chars_per_tok = max(1.8, min(5.0, total_chars / pt))
             choice = body["choices"][0]
@@ -2262,7 +4441,9 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                      "(finish_reason=length). Keep reasoning concise and immediately emit a "
                                      "tool call or final answer."})
                     continue
-                parsed = parse_text_tool_call(content, extra_names=h._extra_tools.keys())
+                parsed = parse_text_tool_call(
+                    content, extra_names=h._extra_tools.keys(), reasoning=reasoning
+                )
                 if parsed:
                     name, args = parsed
                     calls = [{"id": f"text{step}", "type": "function",
@@ -2270,8 +4451,10 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 else:
                     draft = content or f"Blocked: empty response (finish_reason={finish_reason or 'unknown'})"
                     gaps = quality_gaps(h, mode=q_mode, draft=draft,
-                                        evidence_fields=evidence_fields)
+                                        evidence_fields=evidence_fields,
+                                        adversarial=is_adversarial)
                     if gaps and gate_retries < gate_limit:
+                        last_gate_gaps = list(gaps)
                         gate_retries += 1
                         h.stats["gate_rejections"] += 1
                         h.event("sys", "quality-gate", "; ".join(gaps))
@@ -2280,28 +4463,62 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                          "[Quality Gate] Cannot accept final answer yet. Missing:\n- "
                                          + "\n- ".join(gaps)
                                          + "\nVerify with tools, update your ledger, then answer again."})
-                        save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
+                        save_checkpoint(h, task_id, title, step, messages,
+                                        runtime=_runtime(), mirror_per_task=not explicit_ckpt)
                         continue
                     if gaps:
+                        last_gate_gaps = list(gaps)
                         # Preserve the draft: a format miss must not destroy
                         # a completed answer.
                         return _finish("done", "quality-gate-unmet",
                                        f"BLOCKED: quality gate unmet: {'; '.join(gaps)}"
                                        f"\n\n{draft}", step)
+                    sub_cfg = cfg.get("subagents") if isinstance(cfg.get("subagents"), dict) else {}
+                    probe_setting = sub_cfg.get("adversarial_probe", "auto")
+                    want_probe = (
+                        not h._is_subagent
+                        and q_mode != "fast"
+                        and bool(sub_cfg.get("enabled", True))
+                        and int(h.stats.get("subagent_probes", 0) or 0) < 1
+                        and (probe_setting is True or (str(probe_setting).lower() == "auto" and is_adversarial))
+                    )
+                    if want_probe:
+                        ok_p, probe_critique = adversarial_probe_review(
+                            h, cfg, budgets, model, task, draft
+                        )
+                        if not ok_p:
+                            last_critique = probe_critique
+                            h.stats["critic_revisions"] += 1
+                            messages.append({"role": "assistant", "content": draft})
+                            messages.append({"role": "user", "content":
+                                             "[Adversarial Probe Subagent Critique]\n"
+                                             + probe_critique
+                                             + "\nVerify and fix these counter-findings with tools, update your ledger, and revise."})
+                            save_checkpoint(h, task_id, title, step, messages,
+                                            runtime=_runtime(), mirror_per_task=not explicit_ckpt)
+                            continue
                     if h.stats["critic_rounds"] < critic_limit:
-                        ok, critique = critic_review(h, cfg, budgets, model, task, draft)
+                        ok, critique = critic_review(
+                            h, cfg, budgets, model, task, draft, adversarial=is_adversarial
+                        )
                         if not ok:
+                            last_critique = critique
                             h.stats["critic_revisions"] += 1
                             messages.append({"role": "assistant", "content": draft})
                             messages.append({"role": "user", "content":
                                              "[Evaluator Critique]\n" + critique
                                              + "\nAddress these points with tools, update your ledger, and revise."})
-                            save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
+                            save_checkpoint(h, task_id, title, step, messages,
+                                            runtime=_runtime(), mirror_per_task=not explicit_ckpt)
                             continue
                     if conversation_messages is not None:
                         messages.append({"role": "assistant", "content": draft})
                     return _finish("done", "completed", draft, step)
 
+            schema_props = {
+                s["function"]["name"]: list(((s["function"].get("parameters") or {}).get("properties") or {}).keys())
+                for s in tool_schemas if isinstance(s.get("function"), dict)
+            }
             messages.append({"role": "assistant", "content": content or None, "tool_calls": calls})
             for call in calls:
                 fn = call.get("function") or {}
@@ -2311,15 +4528,19 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                     if not isinstance(args, dict):
                         raise ValueError("arguments must be a JSON object")
+                    parse_retries = 0
                 except (json.JSONDecodeError, ValueError) as e:
                     h.stats["parse_failures"] += 1
                     parse_retries += 1
-                    result = f"error: invalid tool arguments JSON ({e}). Retry with a valid JSON object."
+                    consecutive_failures += 1
+                    expected = schema_props.get(name)
+                    exp_hint = f" Expected keys: {expected}." if expected else ""
+                    result = f"error: invalid tool arguments JSON ({e}). Retry with a valid JSON object.{exp_hint}"
                     h.event("result", "ERR", result)
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
                     if parse_retries >= 3:
                         return _finish("done", "parse-failed",
-                                       "BLOCKED: tool-call argument parsing failed 3 times", step)
+                                       "BLOCKED: tool-call argument parsing failed 3 consecutive times", step)
                     continue
                 sig = name + json.dumps(args, sort_keys=True, ensure_ascii=False)
                 seen_calls[sig] = seen_calls.get(sig, 0) + 1
@@ -2328,9 +4549,41 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     return _finish("done", "no-progress",
                                    f"BLOCKED: no progress ({name} repeated 5 times)", step)
                 result = h.call(name, args, attempt=attempt)
-                if name in ("read_file", "remote_read") and not result.startswith("error"):
-                    norm_key = (name, str(args.get("path", "")),
-                                int(args.get("start", 1)), int(args.get("end", 200)))
+                is_err = result.startswith("error")
+                consecutive_failures = consecutive_failures + 1 if is_err else 0
+                norm_key = None
+                if not is_err:
+                    if name in ("read_file", "remote_read"):
+                        norm_args = _normalize_tool_args(name, args, default_shell=h.default_shell)
+                        norm_key = (name, str(norm_args.get("path", "")),
+                                    int(norm_args.get("start", 1)), int(norm_args.get("end", 200)))
+                    elif name in ("git", "run_command", "remote_exec", "repo_map", "symbol_impact", "memory_search") and len(result) > 400 and not result.startswith("exit=") or (name in ("git", "run_command", "remote_exec") and result.startswith("exit=0") and len(result) > 400):
+                        norm_args = _normalize_tool_args(name, args, default_shell=h.default_shell)
+                        is_ro_cmd = name in ("git", "repo_map", "symbol_impact", "memory_search")
+                        if not is_ro_cmd:
+                            argv_v = norm_args.get("argv") or []
+                            exe_v = (
+                                str(argv_v[0]).replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+                                if isinstance(argv_v, list) and argv_v else ""
+                            )
+                            is_ro_cmd = exe_v in READONLY_EXES
+                        if is_ro_cmd:
+                            if name == "git":
+                                key_obj = norm_args.get("args")
+                                key_loc = norm_args.get("path", ".")
+                            elif name in ("repo_map", "symbol_impact"):
+                                key_obj = {k: norm_args.get(k) for k in ("query", "rev", "symbols", "base_rev")}
+                                key_loc = norm_args.get("path", ".")
+                            elif name == "memory_search":
+                                key_obj = norm_args.get("query")
+                                key_loc = "memory"
+                            else:
+                                key_obj = norm_args.get("argv")
+                                key_loc = norm_args.get("cwd", ".")
+                            key_sig = json.dumps(key_obj, sort_keys=True, ensure_ascii=False)
+                            norm_key = (name, str(key_loc),
+                                        0, hashlib.sha1(key_sig.encode("utf-8", "replace")).hexdigest()[:12])
+                if norm_key is not None:
                     digest = hashlib.sha1(result.encode("utf-8", "replace")).hexdigest()[:12]
                     unmasked_ids = {
                         m.get("tool_call_id") for m in messages
@@ -2338,17 +4591,24 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                         and not str(m.get("content") or "").startswith("[omitted observation:")
                     }
                     prev = read_records.get(norm_key)
-                    if prev and prev[1] == digest and prev[0] in unmasked_ids:
+                    if (prev and prev[1] == digest and prev[0] in unmasked_ids
+                            and (name in ("read_file", "remote_read") or h.last_mutation_step <= prev[2])):
                         h.stats["dedup_hits"] += 1
-                        result = (f"[duplicate read omitted: {norm_key[1]} {norm_key[2]}-{norm_key[3]} "
+                        result = (f"[duplicate read omitted: {norm_key[1]} "
                                   f"hash={digest} — identical content is still visible above]")
                     else:
-                        read_records[norm_key] = (call.get("id", ""), digest)
+                        read_records[norm_key] = (call.get("id", ""), digest, h.current_step)
                 if attempt == 3:
                     result += "\n[Warning] Identical call repeated 3 times. Change direction."
+                if consecutive_failures >= 3:
+                    result += ("\n[Reasoning Pivot] 3 consecutive tool errors. Stop guessing "
+                               "flags/paths — record the root cause in note(kind='reflect') "
+                               "and switch tools or inspect configuration/help.")
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
-                save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
-            save_checkpoint(h, task_id, title, step, messages, runtime=_runtime())
+                save_checkpoint(h, task_id, title, step, messages,
+                                runtime=_runtime(), mirror_per_task=not explicit_ckpt)
+            save_checkpoint(h, task_id, title, step, messages,
+                            runtime=_runtime(), mirror_per_task=not explicit_ckpt)
         return _finish("done", "max-steps",
                        f"BLOCKED: step budget exhausted (tier={step_tier} "
                        f"segment={segment_budget} auto_resumes={auto_resumes}/"
@@ -2491,6 +4751,12 @@ def cmd_doctor(cfg: dict) -> int:
     print(f"Active model:{' ' + str(chosen_model)}")
     print(f"n_ctx:       {budgets['n_ctx']} ({'auto-detected' if info['n_ctx'] else 'config/default'})")
     print(f"Thresholds:  mask={budgets['mask_at_tokens']} tok / compact={budgets['compact_at_tokens']} tok / max_out={budgets['max_tokens']} tok")
+    sub_cfg = cfg.get("subagents") if isinstance(cfg.get("subagents"), dict) else {}
+    cfg_slots = int(sub_cfg.get("total_slots") or 0)
+    eff_slots = cfg_slots if cfg_slots > 0 else int(info.get("total_slots") or 1)
+    print(f"Slots:       {eff_slots} ({'config override' if cfg_slots > 0 else 'auto-detected'})")
+    sub_mode = "parallel (up to " + str(min(eff_slots, int(sub_cfg.get("max_parallel", 2) or 2))) + ")" if eff_slots >= 2 else "sequential (context-isolated)"
+    print(f"Subagents:   {'enabled' if sub_cfg.get('enabled', True) else 'disabled'} ({sub_mode}, adv_probe={sub_cfg.get('adversarial_probe', 'auto')})")
     if cfg.get("mcp_servers"):
         h = Harness(cfg)
         try:
@@ -2500,12 +4766,19 @@ def cmd_doctor(cfg: dict) -> int:
             h.close()
     else:
         print("MCP tools:   (none configured)")
+    st_dir = os.path.join(cfg["write_root"], os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")))
+    pol = _load_json_safe(os.path.join(st_dir, "rl_policy.json"), {"total_episodes": 0, "contexts": {}})
+    epi = _load_json_safe(os.path.join(st_dir, "episodic_memory.json"), [])
+    evr = _load_json_safe(os.path.join(st_dir, "evolved_rules.json"), {"generation": 0, "rules": []})
+    ltm = _sync_memory_index(cfg["write_root"], st_dir)
+    print(f"Learning:    rl_episodes={pol.get('total_episodes', 0)} episodic_cases={len(epi)} "
+          f"ltm_entries={len(ltm)} rsi_gen={evr.get('generation', 0)} active_rules={len(evr.get('rules') or [])}")
     return 0 if info["healthy"] else 1
 
 
 def cmd_chat(cfg: dict, think: str | None = None) -> int:
     print(f"qwen-llama-harness v{VERSION} interactive chat (workspace: {cfg['write_root']})")
-    print("Commands: /status  /todos  /ledger  /reset  /exit")
+    print("Commands: /status  /todos  /ledger  /rl  /evolve  /reset  /exit")
     conv: list[dict] = []
     last_summary: dict = {}
     turn = 0
@@ -2539,6 +4812,21 @@ def cmd_chat(cfg: dict, think: str | None = None) -> int:
             else:
                 print("(no ledger yet)")
             continue
+        if user == "/rl":
+            st_dir = os.path.join(cfg["write_root"],
+                                  os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")))
+            print(json.dumps({
+                "rl_policy": _load_json_safe(os.path.join(st_dir, "rl_policy.json"), {}),
+                "evolved_rules": _load_json_safe(os.path.join(st_dir, "evolved_rules.json"), {}),
+            }, indent=2, ensure_ascii=False))
+            continue
+        if user == "/evolve":
+            h_ev = Harness(cfg)
+            try:
+                print(json.dumps(recursive_self_improve(h_ev, cfg), indent=2, ensure_ascii=False))
+            finally:
+                h_ev.close()
+            continue
         turn += 1
         answer, last_summary = run_agent(
             user, cfg=cfg, think=think, task_id=f"chat-{turn}",
@@ -2565,10 +4853,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=["strict", "standard", "fast"], help="Quality gate mode")
     ap.add_argument("--tier", choices=list(STEP_TIERS),
                     help="Step budget tier (default: auto-classify from task)")
+    ap.add_argument("--adversarial", action="store_true",
+                    help="Force adversarial PR review protocol (5-vector differential audit & hypothesis gate)")
     ap.add_argument("--task-id", help="Task ID for checkpoint resume")
     ap.add_argument("--output-format", choices=["text", "json"], default="text")
     ap.add_argument("--chat", action="store_true", help="Interactive multi-turn REPL")
     ap.add_argument("--doctor", action="store_true", help="Check llama.cpp connectivity, n_ctx, shells, MCP")
+    ap.add_argument("--evolve", action="store_true",
+                    help="Run LLM-driven recursive self-improvement over stored RL episodes and evolved rules")
     ap.add_argument("--init", action="store_true", help="Create default config in ~/.qwen-harness/config.json")
     ap.add_argument("--a2a-server", type=int, default=0, help="Start A2A JSON-RPC server on port")
     ap.add_argument("--version", action="store_true", help="Print version and exit")
@@ -2586,6 +4878,14 @@ def main(argv: list[str] | None = None) -> int:
         cfg.setdefault("quality", {})["mode"] = args.mode
     if args.doctor:
         return cmd_doctor(cfg)
+    if args.evolve:
+        h_ev = Harness(cfg)
+        try:
+            res = recursive_self_improve(h_ev, cfg)
+        finally:
+            h_ev.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     if args.a2a_server:
         serve_a2a(args.a2a_server, cfg)
         return 0
@@ -2599,7 +4899,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.print_help()
         return 2
     answer, summary = run_agent(task, cfg=cfg, think=args.think, task_id=args.task_id,
-                                task_tier=args.tier)
+                                task_tier=args.tier,
+                                adversarial=True if args.adversarial else None)
     if args.output_format == "json":
         print(json.dumps({"answer": answer, **summary}, ensure_ascii=False, indent=2))
     else:
