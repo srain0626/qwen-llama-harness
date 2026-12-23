@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""harness_ui: Ultra-lightweight stdlib-only standalone GUI & TUI for qwen-llama-harness.
+"""harness_ui: Unified ultra-lightweight stdlib-only Dashboard, GUI & TUI for qwen-llama-harness.
 
 Zero external dependencies (Python 3.10+ standard library only).
-Provides:
-  - Shared thread-safe HarnessController (live status/event tailing, stats &
-    RL/RSI/LTM telemetry, safe redacted settings manager, standalone task
-    runner with cooperative cancel_event).
-  - Standalone local web GUI (--gui): 127.0.0.1 ThreadingHTTPServer with
-    per-session token auth, SSE live updates, modern dark-mode vanilla SPA
-    (Workspace / Statistics / Settings), launched in an Edge/Chrome --app window
-    when available.
-  - Cross-platform ANSI TUI (--tui): zero-curses alternate-screen terminal UI
-    using msvcrt/ctypes on Windows and termios/tty/select on Linux/macOS.
+Unifies llama.cpp live telemetry (formerly llama-dash) and the standalone
+qwen-llama-harness Agent Studio into a single module:
+  - LlamaTelemetry: zero-subprocess Windows PDH / Linux /proc hardware monitor,
+    persistent keep-alive socket client for /slots, /props, /v1/models,
+    incremental server.err.log tail (timing, MTP draft acceptance, graph reuse,
+    recent task history), optional sensors.json, and 240-sample ring buffers.
+  - HarnessController: shared thread-safe state hub (live event stream,
+    per-tool breakdown, efficiency metrics, RL/RSI/LTM telemetry, redacted
+    hot-reload settings manager, standalone task runner with cancel_event).
+  - Cross-platform 4-tab ANSI TUI (--tui / --dash / --once): Live Dash,
+    Workspace, Statistics & Graphs, and Settings — zero curses, CJK-exact
+    box drawing, 2x half-block area graphs, sparklines, color/mono themes.
+  - Standalone dark-mode SVG-chart Web GUI (--gui): loopback-only
+    ThreadingHTTPServer with per-session token auth, SSE live updates,
+    zero-CDN vanilla SPA with inline SVG area/dual/bar charts.
 """
 from __future__ import annotations
 
 import argparse
 from collections import deque
 import contextlib
+import glob
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -26,6 +32,9 @@ import os
 import re
 import secrets
 import shutil
+import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -37,6 +46,8 @@ import webbrowser
 import harness
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+IS_WIN = os.name == "nt"
+HIST_CAP = 240
 
 # Editable settings descriptor: (dotted_path, label, kind, options_or_bounds, group)
 SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
@@ -78,11 +89,32 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("remote.root", "Remote Root", "str", None, "Remote SSH"),
     ("remote.multiplex", "Remote SSH Mux", "bool", None, "Remote SSH"),
     ("remote.native_helper", "Remote qh-fast", "bool", None, "Remote SSH"),
+    ("dashboard.interval_s", "Dash Poll Interval (s)", "float", (0.2, 10.0), "Dashboard"),
+    ("dashboard.vram_gb", "GPU Total VRAM (GiB)", "float", (1.0, 512.0), "Dashboard"),
+    ("dashboard.theme", "TUI Theme", "enum", ("color", "mono"), "Dashboard"),
+    ("dashboard.log_file", "llama-server Log Path", "str", None, "Dashboard"),
+    ("dashboard.sensors_file", "Sensors JSON Path", "str", None, "Dashboard"),
 ]
 
 _EVENT_HDR_RE = re.compile(r"^@@(think|cmd|result|say|peer|sys)(?:\s+(.*))?$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+# llama-server log regexes
+_RE_TG = re.compile(r"task\s+(\d+)\s*\|\s+n_gen =\s+(\d+),\s+tg =\s+([\d.]+) t/s,\s+tg_3s =\s+([\d.]+) t/s")
+_RE_PP = re.compile(r"task\s+(\d+)\s*\|\s+prompt eval time =\s+([\d.]+) ms /\s+(\d+) tokens \(.*?([\d.]+) tokens per second\)")
+_RE_EV = re.compile(r"task\s+(\d+)\s*\|\s+eval time =\s+([\d.]+) ms /\s+(\d+) tokens \(.*?([\d.]+) tokens per second\)")
+_RE_TOT = re.compile(r"task\s+(\d+)\s*\|\s+total time =\s+([\d.]+) ms /\s+(\d+) tokens")
+_RE_DRAFT = re.compile(r"task\s+(\d+)\s*\|\s+draft acceptance =\s+([\d.]+) \(\s*(\d+) accepted /\s+(\d+) generated\), mean len =\s+([\d.]+)")
+_RE_LAUNCH = re.compile(r"task\s+(\d+)\s*\|\s+processing task")
+_RE_RELEASE = re.compile(r"task\s+(\d+)\s*\|\s+stop processing: n_tokens =\s+(\d+), truncated =\s+(\d+)")
+_RE_GRAPH = re.compile(r"graphs reused =\s+(\d+)")
+_RE_REALLOC = re.compile(r"graph reallocs =\s+(\d+)\s+/\s+(\d+)")
+
+_VRAM_BUCKETS_GIB = (16, 24, 32, 48, 64, 80, 96, 128, 192, 256, 512)
+_BLOCKS = " ▁▂▃▄▅▆▇█"
 
 
+# ---------- Helpers ----------
 def _get_nested(cfg: dict, path: str, default=None):
     cur = cfg
     for part in path.split("."):
@@ -153,8 +185,1337 @@ def _parse_live_events(text: str) -> list[dict]:
     return events
 
 
+def _char_width(ch: str) -> int:
+    o = ord(ch)
+    if o < 0x300:
+        return 1
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _disp_width(text: str) -> int:
+    return sum(_char_width(ch) for ch in text)
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _clip(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    out: list[str] = []
+    w = 0
+    for ch in text:
+        cw = _char_width(ch)
+        if w + cw > width:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out)
+
+
+def _fit_width(text: str, width: int) -> str:
+    clean = str(text).replace("\r", " ").replace("\n", " ")
+    clipped = _clip(clean, width)
+    return clipped + (" " * max(0, width - _disp_width(clipped)))
+
+
+def _wrap_text(text: str, width: int) -> list[str]:
+    w = max(1, width)
+    lines: list[str] = []
+    for para in text.split("\n"):
+        if not para:
+            lines.append("")
+            continue
+        cur: list[str] = []
+        curw = 0
+        for ch in para:
+            cw = _char_width(ch)
+            if curw + cw > w and cur:
+                lines.append("".join(cur))
+                cur, curw = [], 0
+            cur.append(ch)
+            curw += cw
+        lines.append("".join(cur))
+    return lines
+
+
+def _fmt_int(n) -> str:
+    return f"{int(n):,}" if n is not None else "-"
+
+
+def _fmt_gb(b) -> str:
+    return f"{float(b) / 1073741824:.2f}G" if b is not None else "-"
+
+
+def _fmt_rate(bps) -> str:
+    if bps is None:
+        return "-"
+    val = float(bps)
+    for unit, div in (("G/s", 1073741824), ("M/s", 1048576), ("K/s", 1024)):
+        if val >= div:
+            return f"{val / div:.1f}{unit}"
+    return f"{val:.0f}B/s"
+
+
+def _fmt_dur(sec) -> str:
+    if sec is None:
+        return "-"
+    sec_i = max(0, int(sec))
+    h, rem = divmod(sec_i, 3600)
+    m, s_ = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s_:02d}" if h else f"{m:02d}:{s_:02d}"
+
+
+def _series_stats(vals, positive_only: bool = False) -> dict:
+    raw = [float(v) for v in vals if v is not None and (v > 0 if positive_only else True)]
+    if not raw:
+        return {"now": None, "avg": None, "p50": None, "p95": None, "max": None}
+    s_vals = sorted(raw)
+    n = len(s_vals)
+    p50 = s_vals[int(0.50 * (n - 1))]
+    p95 = s_vals[int(0.95 * (n - 1))]
+    last_val = None
+    for v in reversed(list(vals)):
+        if v is not None:
+            last_val = float(v)
+            break
+    return {
+        "now": round(last_val, 2) if last_val is not None else None,
+        "avg": round(sum(raw) / n, 2),
+        "p50": round(p50, 2),
+        "p95": round(p95, 2),
+        "max": round(s_vals[-1], 2),
+    }
+
+
+def _spark(values, width: int, vmax: float | None = None) -> str:
+    if width <= 0:
+        return ""
+    vals = list(values)[-width:]
+    vals = [None] * (width - len(vals)) + vals
+    hi = vmax if (vmax is not None and vmax > 0) else max([float(v) for v in vals if v is not None] or [1.0])
+    hi = hi if hi > 0 else 1.0
+    out: list[str] = []
+    for v in vals:
+        if v is None:
+            out.append(" ")
+        else:
+            idx = int(round(max(0.0, min(1.0, float(v) / hi)) * 8))
+            out.append(_BLOCKS[idx])
+    return "".join(out)
+
+
+def _area_graph(values, width: int, rows: int, vmax: float | None = None) -> tuple[list[str], float]:
+    """2x vertical resolution half-block area graph."""
+    w = max(1, width)
+    r = max(1, rows)
+    vals = list(values)[-w:]
+    vals = [None] * (w - len(vals)) + vals
+    hi = vmax if (vmax is not None and vmax > 0) else max([float(v) for v in vals if v is not None] or [1.0])
+    hi = hi if hi > 0 else 1.0
+    levels = r * 2
+    heights: list[int] = []
+    for v in vals:
+        if v is None:
+            heights.append(-1)
+        else:
+            heights.append(int(round(max(0.0, min(1.0, float(v) / hi)) * levels)))
+    lines: list[str] = []
+    for row in range(r):
+        top_lv = levels - row * 2
+        bot_lv = top_lv - 1
+        chars: list[str] = []
+        for hv in heights:
+            if hv >= top_lv:
+                chars.append("█")
+            elif hv >= bot_lv and hv > 0:
+                chars.append("▄")
+            elif hv == 0 and row == r - 1:
+                chars.append("▁")
+            else:
+                chars.append(" ")
+        lines.append("".join(chars))
+    return lines, hi
+
+
+def _write_pidfile(path: str | None) -> str | None:
+    if not path:
+        return None
+    full = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        return full
+    except OSError:
+        return None
+
+
+def _remove_pidfile(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read().strip() == str(os.getpid()):
+                os.remove(path)
+    except OSError:
+        pass
+
+
+# ---------- Persistent Socket Client for llama.cpp ----------
+class LlamaSocketClient:
+    """Lightweight keep-alive HTTP/HTTPS socket client (avoids http.client overhead)."""
+
+    def __init__(self, base_url: str, api_key: str = ""):
+        _, root = harness._normalize_api(base_url)
+        parsed = urllib.parse.urlsplit(root)
+        self.scheme = (parsed.scheme or "http").lower()
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.base_path = (parsed.path or "").rstrip("/")
+        self.key = api_key or ""
+        self.sock: socket.socket | None = None
+        self.buf = b""
+
+    def _connect(self, timeout: float) -> None:
+        self.close()
+        raw = socket.create_connection((self.host, self.port), timeout=timeout)
+        if self.scheme == "https":
+            ctx = ssl.create_default_context()
+            raw = ctx.wrap_socket(raw, server_hostname=self.host)
+        raw.settimeout(timeout)
+        self.sock = raw
+        self.buf = b""
+
+    def _read_until(self, marker: bytes) -> bytes:
+        assert self.sock is not None
+        while marker not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise OSError("connection closed")
+            self.buf += chunk
+            if len(self.buf) > 4_194_304:
+                raise OSError("response too large")
+        head, self.buf = self.buf.split(marker, 1)
+        return head
+
+    def _read_exact(self, n: int) -> bytes:
+        assert self.sock is not None
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise OSError("connection closed")
+            self.buf += chunk
+        body, self.buf = self.buf[:n], self.buf[n:]
+        return body
+
+    def _read_chunked(self) -> bytes:
+        parts: list[bytes] = []
+        while True:
+            size_line = self._read_until(b"\r\n").split(b";", 1)[0].strip()
+            size = int(size_line or b"0", 16)
+            if size == 0:
+                self._read_until(b"\r\n")
+                return b"".join(parts)
+            parts.append(self._read_exact(size))
+            self._read_exact(2)
+
+    def get_json(self, path: str, timeout: float = 0.9):
+        full_path = self.base_path + path
+        last_err: Exception | None = None
+        for _ in (1, 2):
+            try:
+                if self.sock is None:
+                    self._connect(timeout)
+                assert self.sock is not None
+                self.sock.settimeout(timeout)
+                req = [
+                    f"GET {full_path} HTTP/1.1",
+                    f"Host: {self.host}:{self.port}",
+                    "Accept: application/json",
+                ]
+                if self.key:
+                    req.append("Authorization: Bearer " + self.key)
+                req.append("Connection: keep-alive")
+                self.sock.sendall(("\r\n".join(req) + "\r\n\r\n").encode("ascii"))
+                head = self._read_until(b"\r\n\r\n").decode("iso-8859-1", "replace")
+                status_parts = head.split("\r\n", 1)[0].split(" ", 2)
+                status = int(status_parts[1]) if len(status_parts) > 1 else 0
+                headers: dict[str, str] = {}
+                for ln in head.split("\r\n")[1:]:
+                    k, _, v = ln.partition(":")
+                    headers[k.strip().lower()] = v.strip()
+                if "chunked" in headers.get("transfer-encoding", "").lower():
+                    body = self._read_chunked()
+                elif "content-length" in headers:
+                    body = self._read_exact(int(headers["content-length"]))
+                else:
+                    body = b""
+                if headers.get("connection", "").lower() == "close":
+                    self.close()
+                if status != 200:
+                    raise OSError(f"HTTP {status}")
+                return json.loads(body.decode("utf-8", "replace"))
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                self.close()
+        raise last_err or OSError("request failed")
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self.buf = b""
+
+
+# ---------- Incremental llama-server Log Tail ----------
+def _discover_log_path(cfg: dict) -> str:
+    dash_cfg = cfg.get("dashboard") if isinstance(cfg.get("dashboard"), dict) else {}
+    explicit = str(dash_cfg.get("log_file") or "").strip()
+    if explicit:
+        return os.path.normpath(os.path.expanduser(explicit))
+    env_p = os.environ.get("LLAMA_LOG", "").strip()
+    if env_p:
+        return os.path.normpath(os.path.expanduser(env_p))
+    bases: list[str] = []
+    for cand_base in (cfg.get("write_root"), cfg.get("_config_dir"), HERE):
+        if cand_base:
+            ab = os.path.abspath(str(cand_base))
+            if ab not in bases:
+                bases.append(ab)
+    names = ("server.err.log", "llama-server.log", "llama.log")
+    for b in bases:
+        for fn in names:
+            p = os.path.join(b, fn)
+            if os.path.isfile(p):
+                return p
+    for b in bases:
+        parent = os.path.dirname(b)
+        if not parent or parent == b:
+            continue
+        for fn in names:
+            for match in sorted(glob.glob(os.path.join(parent, "*llama*", fn))):
+                if os.path.isfile(match):
+                    return match
+    return ""
+
+
+class LlamaLogTail:
+    """Incremental tail parser for llama-server timing, MTP draft, and graph reuse logs."""
+
+    def __init__(self, path: str = ""):
+        self.path = path
+        self.offset = 0
+        self.partial = ""
+        self.seeded = False
+        self.last: dict = {}
+        self._active: dict[int, dict] = {}
+        self.recent_tasks: deque[dict] = deque(maxlen=15)
+        self.live_tg: float | None = None
+        self.live_tg3: float | None = None
+        self.live_ngen: int | None = None
+        self.live_task: int | None = None
+        self.tasks_done = 0
+        self.tokens_done = 0
+        self.accept_sum = 0.0
+        self.accept_n = 0
+        self.draft_history: deque[float] = deque(maxlen=HIST_CAP)
+        self.error: str | None = None
+
+    def set_path(self, path: str) -> None:
+        if path != self.path:
+            self.path = path
+            self.offset = 0
+            self.partial = ""
+            self.seeded = False
+            self.error = None
+
+    def reset_session(self) -> None:
+        self.tasks_done = 0
+        self.tokens_done = 0
+        self.accept_sum = 0.0
+        self.accept_n = 0
+        self.draft_history.clear()
+
+    def _feed(self, line: str, count_session: bool) -> None:
+        m = _RE_TG.search(line)
+        if m:
+            tid = int(m.group(1))
+            self.live_task = tid
+            self.live_ngen = int(m.group(2))
+            self.live_tg = float(m.group(3))
+            self.live_tg3 = float(m.group(4))
+            return
+        m = _RE_PP.search(line)
+        if m:
+            tid = int(m.group(1))
+            upd = {"task": tid, "pp_ms": float(m.group(2)), "pp_tokens": int(m.group(3)), "pp_tps": float(m.group(4))}
+            self.last.update(upd)
+            self._active.setdefault(tid, {"task": tid}).update(upd)
+            return
+        m = _RE_EV.search(line)
+        if m:
+            tid = int(m.group(1))
+            upd = {"ev_ms": float(m.group(2)), "ev_tokens": int(m.group(3)), "ev_tps": float(m.group(4))}
+            self.last.update(upd)
+            self._active.setdefault(tid, {"task": tid}).update(upd)
+            return
+        m = _RE_TOT.search(line)
+        if m:
+            tid = int(m.group(1))
+            upd = {"total_ms": float(m.group(2)), "total_tokens": int(m.group(3))}
+            self.last.update(upd)
+            self._active.setdefault(tid, {"task": tid}).update(upd)
+            return
+        m = _RE_DRAFT.search(line)
+        if m:
+            tid = int(m.group(1))
+            acc = float(m.group(2))
+            upd = {
+                "draft_acc": acc, "draft_ok": int(m.group(3)),
+                "draft_gen": int(m.group(4)), "draft_mean": float(m.group(5)),
+            }
+            self.last.update(upd)
+            self._active.setdefault(tid, {"task": tid}).update(upd)
+            self.draft_history.append(round(acc * 100.0, 1))
+            if count_session:
+                self.accept_sum += acc
+                self.accept_n += 1
+            return
+        m = _RE_GRAPH.search(line)
+        if m:
+            self.last["graphs_reused"] = int(m.group(1))
+            return
+        m = _RE_REALLOC.search(line)
+        if m:
+            self.last["reallocs"] = int(m.group(1))
+            self.last["reallocs_total"] = int(m.group(2))
+            return
+        m = _RE_RELEASE.search(line)
+        if m:
+            tid = int(m.group(1))
+            rel_tok = int(m.group(2))
+            trunc = int(m.group(3))
+            self.last.update(release_task=tid, release_tokens=rel_tok, truncated=trunc)
+            rec = self._active.pop(tid, None)
+            if rec is None:
+                rec = dict(self.last)
+                rec["task"] = tid
+            rec["release_tokens"] = rel_tok
+            rec["truncated"] = trunc
+            if rec.get("ev_tokens") is not None or rec.get("pp_tokens") is not None:
+                self.recent_tasks.append({
+                    "task": tid,
+                    "pp_tokens": rec.get("pp_tokens"),
+                    "pp_tps": round(rec["pp_tps"], 1) if rec.get("pp_tps") is not None else None,
+                    "pp_ms": round(rec["pp_ms"], 1) if rec.get("pp_ms") is not None else None,
+                    "ev_tokens": rec.get("ev_tokens"),
+                    "ev_tps": round(rec["ev_tps"], 1) if rec.get("ev_tps") is not None else None,
+                    "total_s": round(rec["total_ms"] / 1000.0, 2) if rec.get("total_ms") is not None else None,
+                    "draft_pct": round(rec["draft_acc"] * 100.0, 1) if rec.get("draft_acc") is not None else None,
+                    "draft_mean": round(rec["draft_mean"], 2) if rec.get("draft_mean") is not None else None,
+                    "truncated": trunc,
+                })
+            if count_session:
+                self.tasks_done += 1
+                self.tokens_done += int(rec.get("ev_tokens") or 0)
+            self.live_tg = self.live_tg3 = self.live_ngen = None
+            if len(self._active) > 32:
+                oldest = sorted(self._active)[:16]
+                for k in oldest:
+                    self._active.pop(k, None)
+            return
+        m = _RE_LAUNCH.search(line)
+        if m:
+            self.live_task = int(m.group(1))
+
+    def poll(self) -> None:
+        if not self.path:
+            self.error = None
+            return
+        try:
+            size = os.path.getsize(self.path)
+        except OSError as e:
+            self.error = f"log: {e.strerror or e}"
+            return
+        self.error = None
+        if not self.seeded:
+            self.offset = max(0, size - 524288)
+            self.seeded = True
+            count = False
+        else:
+            count = True
+        if size < self.offset:
+            self.offset = 0
+            self.partial = ""
+        if size == self.offset:
+            return
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                data = f.read(min(size - self.offset, 1048576))
+                self.offset = f.tell()
+        except OSError as e:
+            self.error = f"log read: {e.strerror or e}"
+            return
+        text = self.partial + data.decode("utf-8", "replace")
+        lines = text.split("\n")
+        self.partial = lines.pop()
+        for line in lines:
+            if line:
+                self._feed(line, count)
+
+
+# ---------- Zero-Subprocess Hardware Collectors ----------
+class SysInfo:
+    def __init__(self):
+        self.cpu_total: float | None = None
+        self.cores: list[float] = []
+        self.ram_total: float | None = None
+        self.ram_avail: float | None = None
+        self.ram_load: float | None = None
+        self.committed_pct: float | None = None
+        self.llama_pid: int | None = None
+        self.llama_ws: float | None = None
+        self.llama_private: float | None = None
+        self.llama_cpu: float | None = None
+        self.llama_elapsed: float | None = None
+        self.gpu_util: float | None = None
+        self.vram_ded: float | None = None
+        self.vram_shared: float | None = None
+        self.vram_total: float | None = None
+        self.disk_r: float | None = None
+        self.disk_w: float | None = None
+        self.net_bps: float | None = None
+        self.cpu_temp: float | None = None
+        self.gpu_temp: float | None = None
+        self.gpu_power: float | None = None
+        self.gpu_fan: float | None = None
+        self.temp_note: str | None = None
+        self.self_rss_mb: float | None = None
+        self.error: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "cpu_total": round(self.cpu_total, 1) if self.cpu_total is not None else None,
+            "cores": [round(c, 1) for c in self.cores],
+            "ram_total": self.ram_total,
+            "ram_avail": self.ram_avail,
+            "ram_load": round(self.ram_load, 1) if self.ram_load is not None else None,
+            "committed_pct": round(self.committed_pct, 1) if self.committed_pct is not None else None,
+            "llama_pid": self.llama_pid,
+            "llama_ws": self.llama_ws,
+            "llama_private": self.llama_private,
+            "llama_cpu": round(self.llama_cpu, 1) if self.llama_cpu is not None else None,
+            "llama_elapsed": self.llama_elapsed,
+            "gpu_util": round(self.gpu_util, 1) if self.gpu_util is not None else None,
+            "vram_ded": self.vram_ded,
+            "vram_shared": self.vram_shared,
+            "vram_total": self.vram_total,
+            "disk_r": self.disk_r,
+            "disk_w": self.disk_w,
+            "net_bps": self.net_bps,
+            "cpu_temp": self.cpu_temp,
+            "gpu_temp": self.gpu_temp,
+            "gpu_power": self.gpu_power,
+            "gpu_fan": self.gpu_fan,
+            "temp_note": self.temp_note,
+            "self_rss_mb": round(self.self_rss_mb, 1) if self.self_rss_mb is not None else None,
+            "error": self.error,
+        }
+
+
+def _self_rss_mb() -> float | None:
+    try:
+        if IS_WIN:
+            import ctypes
+
+            class PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("page_faults", ctypes.c_ulong),
+                    ("peak_ws", ctypes.c_size_t),
+                    ("ws", ctypes.c_size_t),
+                    ("peak_pool", ctypes.c_size_t),
+                    ("pool", ctypes.c_size_t),
+                    ("peak_nonpool", ctypes.c_size_t),
+                    ("nonpool", ctypes.c_size_t),
+                    ("pagefile", ctypes.c_size_t),
+                    ("peak_pagefile", ctypes.c_size_t),
+                ]
+
+            pmc = PMC()
+            pmc.cb = ctypes.sizeof(PMC)
+            k32 = ctypes.WinDLL("kernel32.dll")
+            psapi = ctypes.WinDLL("psapi.dll")
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                return pmc.ws / 1048576.0
+        else:
+            with open("/proc/self/status", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) / 1024.0
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+class WindowsPdhSys:
+    """Direct ctypes PDH performance counters on Windows (zero subprocesses)."""
+
+    PDH_FMT_DOUBLE = 0x00000200
+
+    def __init__(self):
+        import ctypes
+        self.ctypes = ctypes
+        self.pdh = ctypes.WinDLL("pdh.dll")
+        self.kernel32 = ctypes.WinDLL("kernel32.dll")
+        self.query = None
+        self.counters: dict = {}
+        self.arrays: dict = {}
+        self.gpu_pid: int | None = None
+        self.primed = False
+        self.info = SysInfo()
+        self.info.temp_note = "no sensor"
+
+    def _open(self, gpu_pid: int | None) -> None:
+        ctypes = self.ctypes
+        self._close()
+        query = ctypes.c_void_p()
+        if self.pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+            raise OSError("PdhOpenQuery failed")
+        self.query = query
+        self.gpu_pid = gpu_pid
+        singles = {
+            "cpu_total": r"\Processor(_Total)\% Processor Time",
+            "ram_avail_mb": r"\Memory\Available MBytes",
+            "committed_pct": r"\Memory\% Committed Bytes In Use",
+            "llama_ws": r"\Process(llama)\Working Set",
+            "llama_private": r"\Process(llama)\Private Bytes",
+            "llama_cpu": r"\Process(llama)\% Processor Time",
+            "llama_pid": r"\Process(llama)\ID Process",
+            "llama_elapsed": r"\Process(llama)\Elapsed Time",
+            "ls_ws": r"\Process(llama-server)\Working Set",
+            "ls_private": r"\Process(llama-server)\Private Bytes",
+            "ls_cpu": r"\Process(llama-server)\% Processor Time",
+            "ls_pid": r"\Process(llama-server)\ID Process",
+            "ls_elapsed": r"\Process(llama-server)\Elapsed Time",
+            "disk_r": r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+            "disk_w": r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
+        }
+        arrays = {
+            "cores": r"\Processor(*)\% Processor Time",
+            "vram_ded": r"\GPU Adapter Memory(*)\Dedicated Usage",
+            "vram_shared": r"\GPU Adapter Memory(*)\Shared Usage",
+            "net": r"\Network Interface(*)\Bytes Total/sec",
+            "gpu": (
+                rf"\GPU Engine(pid_{gpu_pid}_*)\Utilization Percentage"
+                if gpu_pid else r"\GPU Engine(*)\Utilization Percentage"
+            ),
+        }
+        self.counters, self.arrays = {}, {}
+        for name, path in singles.items():
+            h = ctypes.c_void_p()
+            if self.pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(h)) == 0:
+                self.counters[name] = h
+        for name, path in arrays.items():
+            h = ctypes.c_void_p()
+            if self.pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(h)) == 0:
+                self.arrays[name] = h
+        self.pdh.PdhCollectQueryData(query)
+        self.primed = False
+
+    def _close(self) -> None:
+        if self.query:
+            try:
+                self.pdh.PdhCloseQuery(self.query)
+            except Exception:  # noqa: BLE001
+                pass
+            self.query = None
+
+    def _value(self, handle) -> float | None:
+        ctypes = self.ctypes
+
+        class FmtValue(ctypes.Structure):
+            _fields_ = [("status", ctypes.c_ulong), ("value", ctypes.c_double)]
+
+        fv = FmtValue()
+        rc = self.pdh.PdhGetFormattedCounterValue(handle, self.PDH_FMT_DOUBLE, None, ctypes.byref(fv))
+        if rc != 0 or fv.status != 0:
+            return None
+        return fv.value
+
+    def _array(self, handle) -> list[tuple[str, float]]:
+        ctypes = self.ctypes
+        buf_size = ctypes.c_ulong(0)
+        count = ctypes.c_ulong(0)
+        self.pdh.PdhGetFormattedCounterArrayW(handle, self.PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(count), None)
+        if buf_size.value == 0:
+            return []
+        buf = ctypes.create_string_buffer(buf_size.value)
+        rc = self.pdh.PdhGetFormattedCounterArrayW(handle, self.PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(count), buf)
+        if rc != 0:
+            return []
+
+        class Item(ctypes.Structure):
+            _fields_ = [("name", ctypes.c_wchar_p), ("status", ctypes.c_ulong), ("value", ctypes.c_double)]
+
+        items = (Item * count.value).from_buffer(buf)
+        return [(it.name or "", it.value) for it in items if it.status == 0]
+
+    def _ram(self, info: SysInfo) -> None:
+        ctypes = self.ctypes
+
+        class MemStatus(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_ulong),
+                ("memory_load", ctypes.c_ulong),
+                ("total_phys", ctypes.c_ulonglong),
+                ("avail_phys", ctypes.c_ulonglong),
+                ("total_page", ctypes.c_ulonglong),
+                ("avail_page", ctypes.c_ulonglong),
+                ("total_virt", ctypes.c_ulonglong),
+                ("avail_virt", ctypes.c_ulonglong),
+                ("avail_ext", ctypes.c_ulonglong),
+            ]
+
+        ms = MemStatus()
+        ms.length = ctypes.sizeof(MemStatus)
+        if self.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            info.ram_total = float(ms.total_phys)
+            info.ram_avail = float(ms.avail_phys)
+            info.ram_load = float(ms.memory_load)
+
+    def poll(self) -> SysInfo:
+        info = self.info
+        try:
+            if self.query is None:
+                self._open(self.gpu_pid)
+            self.pdh.PdhCollectQueryData(self.query)
+            v = {k: self._value(h) for k, h in self.counters.items()}
+            prefix = "llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "llama")
+            pid = int(v[f"{prefix}_pid"]) if v.get(f"{prefix}_pid") else None
+            if pid != self.gpu_pid:
+                self._open(pid)
+                self.pdh.PdhCollectQueryData(self.query)
+                v = {k: self._value(h) for k, h in self.counters.items()}
+                prefix = "llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "llama")
+            info.cpu_total = v.get("cpu_total")
+            info.committed_pct = v.get("committed_pct")
+            info.llama_pid = pid
+            info.llama_ws = v.get(f"{prefix}_ws")
+            info.llama_private = v.get(f"{prefix}_private")
+            ncpu = os.cpu_count() or 1
+            raw_lcpu = v.get(f"{prefix}_cpu")
+            info.llama_cpu = (raw_lcpu / ncpu) if raw_lcpu is not None else None
+            info.llama_elapsed = v.get(f"{prefix}_elapsed")
+            info.disk_r = v.get("disk_r")
+            info.disk_w = v.get("disk_w")
+            self._ram(info)
+            if v.get("ram_avail_mb") is not None and info.ram_avail is None:
+                info.ram_avail = v["ram_avail_mb"] * 1048576.0
+            if "cores" in self.arrays:
+                cores = [(n, val) for n, val in self._array(self.arrays["cores"]) if n.isdigit()]
+                cores.sort(key=lambda x: int(x[0]))
+                info.cores = [val for _, val in cores]
+            if "vram_ded" in self.arrays:
+                vals = [val for _, val in self._array(self.arrays["vram_ded"])]
+                info.vram_ded = max(vals) if vals else None
+            if "vram_shared" in self.arrays:
+                vals = [val for _, val in self._array(self.arrays["vram_shared"])]
+                info.vram_shared = max(vals) if vals else None
+            if "gpu" in self.arrays:
+                vals = [val for _, val in self._array(self.arrays["gpu"])]
+                info.gpu_util = min(100.0, sum(vals)) if vals else 0.0
+            else:
+                info.gpu_util = None
+            if "net" in self.arrays:
+                info.net_bps = sum(
+                    val for n, val in self._array(self.arrays["net"])
+                    if "loopback" not in n.lower() and "isatap" not in n.lower()
+                )
+            info.self_rss_mb = _self_rss_mb()
+            info.error = None
+            self.primed = True
+        except Exception as e:  # noqa: BLE001
+            info.error = f"PDH: {e}"
+            self._close()
+        return info
+
+    def close(self) -> None:
+        self._close()
+
+
+class PosixProcSys:
+    """Zero-subprocess Linux/POSIX hardware collector using /proc and /sys."""
+
+    def __init__(self):
+        self.info = SysInfo()
+        self.info.temp_note = "no sensor"
+        self.prev_cpu: dict[str, list[int]] | None = None
+        self.prev_net: int | None = None
+        self.prev_disk: tuple[int, int] | None = None
+        self.prev_t: float | None = None
+        self._proc_scan_t = 0.0
+        self._llama_pid: int | None = None
+        self._prev_pid_ticks: tuple[int, float] | None = None
+        self._clk_tck = float(os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
+
+    def _read_cpu(self) -> dict[str, list[int]]:
+        rows: dict[str, list[int]] = {}
+        with open("/proc/stat", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("cpu"):
+                    parts = line.split()
+                    rows[parts[0]] = [int(x) for x in parts[1:]]
+        return rows
+
+    @staticmethod
+    def _cpu_pct(prev: list[int] | None, cur: list[int] | None) -> float | None:
+        if not prev or not cur or len(prev) < 4 or len(cur) < 4:
+            return None
+        idle = (cur[3] + (cur[4] if len(cur) > 4 else 0)) - (prev[3] + (prev[4] if len(prev) > 4 else 0))
+        total = sum(cur) - sum(prev)
+        return 100.0 * (1.0 - idle / total) if total > 0 else None
+
+    def _find_llama_pid(self, now: float) -> int | None:
+        if self._llama_pid and os.path.isdir(f"/proc/{self._llama_pid}") and (now - self._proc_scan_t) < 10.0:
+            return self._llama_pid
+        if (now - self._proc_scan_t) < 10.0 and self._llama_pid is None and self._proc_scan_t > 0:
+            return None
+        self._proc_scan_t = now
+        self._llama_pid = None
+        try:
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{name}/comm", encoding="utf-8", errors="ignore") as f:
+                        comm = f.read().strip().lower()
+                    if comm in ("llama-server", "llama", "llama-cli"):
+                        self._llama_pid = int(name)
+                        return self._llama_pid
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return None
+
+    def _poll_llama_proc(self, info: SysInfo, now: float) -> None:
+        pid = self._find_llama_pid(now)
+        info.llama_pid = pid
+        if not pid:
+            info.llama_ws = info.llama_private = info.llama_cpu = info.llama_elapsed = None
+            self._prev_pid_ticks = None
+            return
+        try:
+            with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        info.llama_ws = float(int(line.split()[1]) * 1024)
+                    elif line.startswith("VmSize:"):
+                        info.llama_private = float(int(line.split()[1]) * 1024)
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                raw = f.read()
+            rp = raw.rfind(")")
+            fields = raw[rp + 2:].split()
+            utime, stime = int(fields[11]), int(fields[12])
+            starttime = int(fields[19])
+            total_ticks = utime + stime
+            if self._prev_pid_ticks is not None:
+                prev_ticks, prev_t = self._prev_pid_ticks
+                dt = now - prev_t
+                if dt > 0.1:
+                    ncpu = os.cpu_count() or 1
+                    info.llama_cpu = max(0.0, ((total_ticks - prev_ticks) / self._clk_tck) / dt * 100.0 / ncpu)
+            self._prev_pid_ticks = (total_ticks, now)
+            with open("/proc/uptime", encoding="utf-8") as f:
+                uptime = float(f.read().split()[0])
+            info.llama_elapsed = max(0.0, uptime - starttime / self._clk_tck)
+        except (OSError, ValueError, IndexError):
+            pass
+
+    def _poll_drm_and_hwmon(self, info: SysInfo) -> None:
+        for base in sorted(glob.glob("/sys/class/drm/card*/device")):
+            busy_p = os.path.join(base, "gpu_busy_percent")
+            if os.path.isfile(busy_p):
+                try:
+                    with open(busy_p, encoding="utf-8") as f:
+                        info.gpu_util = float(f.read().strip())
+                except (OSError, ValueError):
+                    pass
+            used_p = os.path.join(base, "mem_info_vram_used")
+            tot_p = os.path.join(base, "mem_info_vram_total")
+            if os.path.isfile(used_p):
+                try:
+                    with open(used_p, encoding="utf-8") as f:
+                        info.vram_ded = float(f.read().strip())
+                except (OSError, ValueError):
+                    pass
+            if os.path.isfile(tot_p):
+                try:
+                    with open(tot_p, encoding="utf-8") as f:
+                        info.vram_total = float(f.read().strip())
+                except (OSError, ValueError):
+                    pass
+            break
+        for hm in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            try:
+                with open(os.path.join(hm, "name"), encoding="utf-8") as f:
+                    nm = f.read().strip().lower()
+                tp = os.path.join(hm, "temp1_input")
+                if os.path.isfile(tp):
+                    with open(tp, encoding="utf-8") as f:
+                        temp_c = float(f.read().strip()) / 1000.0
+                    if any(k in nm for k in ("k10temp", "coretemp", "zenpower", "cpu")) and info.cpu_temp is None:
+                        info.cpu_temp = temp_c
+                        info.temp_note = "hwmon"
+                    elif any(k in nm for k in ("amdgpu", "radeon", "nouveau", "gpu")) and info.gpu_temp is None:
+                        info.gpu_temp = temp_c
+                        info.temp_note = "hwmon"
+            except (OSError, ValueError):
+                continue
+
+    def poll(self) -> SysInfo:
+        info = self.info
+        try:
+            now = time.monotonic()
+            dt = (now - self.prev_t) if (self.prev_t is not None and (now - self.prev_t) > 0.05) else None
+            rows = self._read_cpu()
+            if self.prev_cpu:
+                info.cpu_total = self._cpu_pct(self.prev_cpu.get("cpu"), rows.get("cpu"))
+                core_vals = [
+                    self._cpu_pct(self.prev_cpu.get(k), rows[k])
+                    for k in sorted(rows, key=lambda x: (len(x), x))
+                    if k != "cpu"
+                ]
+                info.cores = [c for c in core_vals if c is not None]
+            self.prev_cpu = rows
+            mem: dict[str, int] = {}
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    k, _, rest = line.partition(":")
+                    parts = rest.split()
+                    if parts and parts[0].isdigit():
+                        mem[k] = int(parts[0]) * 1024
+            info.ram_total = float(mem["MemTotal"]) if "MemTotal" in mem else None
+            info.ram_avail = float(mem["MemAvailable"]) if "MemAvailable" in mem else None
+            if info.ram_total and info.ram_avail is not None:
+                info.ram_load = 100.0 * (1.0 - info.ram_avail / info.ram_total)
+            if mem.get("CommitLimit") and mem.get("Committed_AS") is not None:
+                info.committed_pct = 100.0 * mem["Committed_AS"] / max(1, mem["CommitLimit"])
+            net = 0
+            with open("/proc/net/dev", encoding="utf-8") as f:
+                for line in f.readlines()[2:]:
+                    name, _, rest = line.partition(":")
+                    if name.strip() != "lo":
+                        p = rest.split()
+                        if len(p) >= 9:
+                            net += int(p[0]) + int(p[8])
+            if self.prev_net is not None and dt:
+                info.net_bps = max(0.0, (net - self.prev_net) / dt)
+            self.prev_net = net
+            if os.path.isfile("/proc/diskstats"):
+                r_sec = w_sec = 0
+                with open("/proc/diskstats", encoding="utf-8") as f:
+                    for line in f:
+                        p = line.split()
+                        if len(p) < 10:
+                            continue
+                        dev = p[2]
+                        if re.match(r"^(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+|hd[a-z]+)$", dev):
+                            r_sec += int(p[5])
+                            w_sec += int(p[9])
+                if self.prev_disk is not None and dt:
+                    info.disk_r = max(0.0, (r_sec - self.prev_disk[0]) * 512.0 / dt)
+                    info.disk_w = max(0.0, (w_sec - self.prev_disk[1]) * 512.0 / dt)
+                self.prev_disk = (r_sec, w_sec)
+            self.prev_t = now
+            self._poll_llama_proc(info, now)
+            self._poll_drm_and_hwmon(info)
+            info.self_rss_mb = _self_rss_mb()
+            info.error = None
+        except Exception as e:  # noqa: BLE001
+            info.error = f"/proc: {e}"
+        return info
+
+    def close(self) -> None:
+        pass
+
+
+def _read_sensors(info: SysInfo, paths: list[str]) -> None:
+    for path in paths:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            if time.time() - os.path.getmtime(path) > 30:
+                continue
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                continue
+            info.cpu_temp = d.get("cpu_temp", info.cpu_temp)
+            info.gpu_temp = d.get("gpu_temp", info.gpu_temp)
+            info.gpu_power = d.get("gpu_power_w", info.gpu_power)
+            info.gpu_fan = d.get("gpu_fan_rpm", info.gpu_fan)
+            if info.cpu_temp is not None or info.gpu_temp is not None:
+                info.temp_note = "sensors.json"
+            return
+        except (OSError, ValueError):
+            continue
+
+
+# ---------- Unified Telemetry Aggregator ----------
+class LlamaTelemetry:
+    """Combines llama.cpp HTTP /slots·/props·/v1/models, server log tail, and OS hardware counters."""
+
+    def __init__(self, cfg: dict, probe_network: bool = True, live_path: str = ""):
+        self.probe_network = probe_network
+        self.lock = threading.Lock()
+        self.client: LlamaSocketClient | None = None
+        self.log = LlamaLogTail("")
+        self.sys = WindowsPdhSys() if IS_WIN else PosixProcSys()
+        self.sysinfo = SysInfo()
+        self.interval_s = 1.0
+        self.vram_total = 16.0 * 1073741824.0
+        self.sensor_paths: list[str] = []
+        self.paused = False
+        self.started = time.time()
+        self.last_poll_t = 0.0
+        self.props_at = 0.0
+        self.prev_t: float | None = None
+        self.prev_slot: dict | None = None
+        self.task_since: float | None = None
+        # server state
+        self.online = False
+        self.error: str | None = None
+        self.api_base = harness.DEFAULT_API
+        self.model: str | None = None
+        self.models: list[str] = []
+        self.ftype: str | None = None
+        self.n_ctx: int | None = None
+        self.total_slots = 1
+        self.busy_slots = 0
+        self.n_params: int | None = None
+        self.model_size: int | None = None
+        self.slot: dict = {}
+        self.cur: dict | None = None
+        # derived instantaneous metrics
+        self.tg_inst: float | None = None
+        self.pp_inst: float | None = None
+        self.tg_show: float | None = None
+        self.tg_max = 0.0
+        self.kv_hit_pct: float | None = None
+        self.ctx_used = 0
+        self.ctx_pct = 0.0
+        # 240-sample multi-series ring buffers
+        self.hist_tg: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_pp: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_ctx_pct: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_kv_hit: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_draft_acc: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_gpu: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_vram: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_cpu: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_ram: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_io: deque[float] = deque(maxlen=HIST_CAP)
+        self.hist_agent_ctx: deque[int] = deque(maxlen=HIST_CAP)
+        self.reconfigure(cfg, live_path=live_path)
+
+    def reconfigure(self, cfg: dict, live_path: str = "") -> None:
+        with self.lock:
+            dash = cfg.get("dashboard") if isinstance(cfg.get("dashboard"), dict) else {}
+            try:
+                self.interval_s = max(0.2, min(10.0, float(dash.get("interval_s", 1.0) or 1.0)))
+            except (TypeError, ValueError):
+                self.interval_s = 1.0
+            try:
+                vram_gb = float(os.environ.get("LLAMA_DASH_VRAM_GB") or dash.get("vram_gb") or 16.0)
+                self.vram_total = max(1.0, vram_gb) * 1073741824.0
+            except (TypeError, ValueError):
+                self.vram_total = 16.0 * 1073741824.0
+            api_base = str(cfg.get("api_base") or harness.DEFAULT_API)
+            api_key = harness._resolve_api_key(cfg)
+            self.api_base = api_base
+            if self.client is not None:
+                self.client.close()
+            self.client = LlamaSocketClient(api_base, api_key)
+            self.props_at = 0.0
+            self.log.set_path(_discover_log_path(cfg))
+            sensors: list[str] = []
+            for p in (
+                str(dash.get("sensors_file") or "").strip(),
+                os.environ.get("LLAMA_SENSORS_FILE", "").strip(),
+                os.path.join(os.path.dirname(live_path), "sensors.json") if live_path else "",
+                os.path.join(str(cfg.get("_config_dir") or ""), "sensors.json") if cfg.get("_config_dir") else "",
+                os.path.join(HERE, "sensors.json"),
+            ):
+                if p:
+                    norm = os.path.normpath(os.path.expanduser(p))
+                    if norm not in sensors:
+                        sensors.append(norm)
+            self.sensor_paths = sensors
+
+    def reset_history(self) -> None:
+        with self.lock:
+            for buf in (
+                self.hist_tg, self.hist_pp, self.hist_ctx_pct, self.hist_kv_hit,
+                self.hist_draft_acc, self.hist_gpu, self.hist_vram, self.hist_cpu,
+                self.hist_ram, self.hist_io, self.hist_agent_ctx,
+            ):
+                buf.clear()
+            self.tg_max = 0.0
+            self.log.reset_session()
+            self.started = time.time()
+
+    def _poll_props(self, now: float) -> None:
+        if self.client is None or (now - self.props_at < 30.0 and self.model):
+            return
+        try:
+            props = self.client.get_json("/props", timeout=0.9)
+            if isinstance(props, dict):
+                self.model = props.get("model_alias") or self.model
+                self.ftype = props.get("model_ftype") or self.ftype
+                ts = props.get("total_slots")
+                if isinstance(ts, int) and ts > 0:
+                    self.total_slots = ts
+                gen = props.get("default_generation_settings") or {}
+                if isinstance(gen.get("n_ctx"), int) and gen["n_ctx"] > 0:
+                    self.n_ctx = gen["n_ctx"]
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            models = self.client.get_json("/v1/models", timeout=0.9)
+            data_list = (models.get("data") or []) if isinstance(models, dict) else []
+            ids = [str(m.get("id")) for m in data_list if isinstance(m, dict) and m.get("id")]
+            if ids:
+                self.models = ids
+                self.model = self.model or ids[0]
+            if data_list and isinstance(data_list[0], dict):
+                meta = data_list[0].get("meta") or {}
+                if isinstance(meta, dict):
+                    self.n_params = meta.get("n_params") or self.n_params
+                    self.model_size = meta.get("size") or self.model_size
+                    if isinstance(meta.get("n_ctx"), int) and meta["n_ctx"] > 0:
+                        self.n_ctx = meta["n_ctx"]
+            self.props_at = now
+        except Exception:  # noqa: BLE001
+            pass
+
+    def poll(self, force: bool = False, agent_ctx_tokens: int = 0) -> dict:
+        if not self.probe_network and not force:
+            return self.snapshot()
+        now = time.monotonic()
+        with self.lock:
+            if self.paused and not force:
+                return self._snapshot_locked()
+            min_gap = max(0.2, self.interval_s * 0.45)
+            if not force and self.last_poll_t > 0 and (now - self.last_poll_t) < min_gap:
+                return self._snapshot_locked()
+            self.last_poll_t = now
+            dt = (now - self.prev_t) if self.prev_t is not None else None
+
+            self.log.poll()
+            self.sysinfo = self.sys.poll()
+            _read_sensors(self.sysinfo, self.sensor_paths)
+            if self.sysinfo.vram_total and self.sysinfo.vram_total > self.vram_total:
+                self.vram_total = float(self.sysinfo.vram_total)
+            if self.sysinfo.vram_ded and self.sysinfo.vram_ded > self.vram_total:
+                ded_gib = self.sysinfo.vram_ded / 1073741824.0
+                for b in _VRAM_BUCKETS_GIB:
+                    if b >= ded_gib:
+                        self.vram_total = float(b) * 1073741824.0
+                        break
+            self.sysinfo.vram_total = self.vram_total
+
+            # Query /slots
+            if self.client is not None:
+                try:
+                    slots = self.client.get_json("/slots", timeout=0.9)
+                    self.online = True
+                    self.error = None
+                    if isinstance(slots, list) and slots:
+                        self.total_slots = max(self.total_slots, len(slots))
+                        self.busy_slots = sum(1 for sl in slots if isinstance(sl, dict) and sl.get("is_processing"))
+                        picked = next((sl for sl in slots if isinstance(sl, dict) and sl.get("is_processing")), slots[0])
+                        self.slot = picked if isinstance(picked, dict) else {}
+                    else:
+                        self.slot = {}
+                        self.busy_slots = 0
+                    self._poll_props(now)
+                except Exception as e:  # noqa: BLE001
+                    self.online = False
+                    self.error = harness._redact(str(e))
+                    self.slot = {}
+                    self.busy_slots = 0
+
+            # Compute per-slot token deltas
+            cur: dict | None = None
+            if self.slot:
+                nt_list = self.slot.get("next_token") or [{}]
+                nt = nt_list[0] if (isinstance(nt_list, list) and nt_list and isinstance(nt_list[0], dict)) else {}
+                cur = {
+                    "id": self.slot.get("id", 0),
+                    "task": self.slot.get("id_task"),
+                    "processing": bool(self.slot.get("is_processing")),
+                    "decoded": int(nt.get("n_decoded") or 0),
+                    "remain": nt.get("n_remain"),
+                    "prompt": int(self.slot.get("n_prompt_tokens") or 0),
+                    "processed": int(self.slot.get("n_prompt_tokens_processed") or 0),
+                    "cache": int(self.slot.get("n_prompt_tokens_cache") or 0),
+                    "params": self.slot.get("params") if isinstance(self.slot.get("params"), dict) else {},
+                }
+                if self.slot.get("n_ctx"):
+                    self.n_ctx = int(self.slot["n_ctx"])
+
+            if cur and cur["processing"]:
+                if self.task_since is None or (self.prev_slot and self.prev_slot.get("task") != cur["task"]):
+                    self.task_since = now
+            else:
+                self.task_since = None
+
+            if cur and self.prev_slot and dt and dt > 0.1 and cur["task"] == self.prev_slot["task"] and cur["processing"]:
+                d_dec = cur["decoded"] - self.prev_slot["decoded"]
+                d_pp = cur["processed"] - self.prev_slot["processed"]
+                raw_tg = d_dec / dt if d_dec > 0 else None
+                raw_pp = d_pp / dt if d_pp > 0 and d_dec == 0 else None
+                if raw_tg is not None:
+                    self.tg_inst = raw_tg if self.tg_inst is None else (0.55 * raw_tg + 0.45 * self.tg_inst)
+                elif cur["decoded"] == 0:
+                    self.tg_inst = None
+                if raw_pp is not None:
+                    self.pp_inst = raw_pp if self.pp_inst is None else (0.55 * raw_pp + 0.45 * self.pp_inst)
+            if not cur or not cur["processing"]:
+                self.tg_inst = None
+                self.pp_inst = None
+
+            self.cur = cur
+            self.prev_slot = cur
+            self.prev_t = now
+
+            tg_show = self.tg_inst
+            if tg_show is None and cur and cur["processing"]:
+                tg_show = self.log.live_tg3 or self.log.live_tg
+            self.tg_show = tg_show
+            if tg_show:
+                self.tg_max = max(self.tg_max, tg_show)
+
+            if cur and cur["prompt"] > 0:
+                self.kv_hit_pct = round(min(100.0, cur["cache"] * 100.0 / cur["prompt"]), 1)
+            else:
+                self.kv_hit_pct = None
+            self.ctx_used = ((cur["prompt"] + cur["decoded"]) if cur else 0)
+            self.ctx_pct = round(min(100.0, self.ctx_used * 100.0 / self.n_ctx), 1) if (self.n_ctx and self.n_ctx > 0) else 0.0
+
+            # Push ring buffers
+            self.hist_tg.append(round(tg_show, 2) if tg_show is not None else 0.0)
+            pp_val = self.pp_inst if self.pp_inst is not None else (self.log.last.get("pp_tps") if cur and cur["processing"] else 0.0)
+            self.hist_pp.append(round(float(pp_val or 0.0), 1))
+            self.hist_ctx_pct.append(self.ctx_pct)
+            self.hist_kv_hit.append(self.kv_hit_pct if self.kv_hit_pct is not None else (self.hist_kv_hit[-1] if self.hist_kv_hit else 0.0))
+            draft_pct = (self.log.last["draft_acc"] * 100.0) if self.log.last.get("draft_acc") is not None else None
+            self.hist_draft_acc.append(round(draft_pct, 1) if draft_pct is not None else 0.0)
+
+            si = self.sysinfo
+            self.hist_gpu.append(round(si.gpu_util, 1) if si.gpu_util is not None else 0.0)
+            vram_pct = (si.vram_ded * 100.0 / self.vram_total) if (si.vram_ded is not None and self.vram_total > 0) else 0.0
+            self.hist_vram.append(round(min(100.0, vram_pct), 1))
+            self.hist_cpu.append(round(si.cpu_total, 1) if si.cpu_total is not None else 0.0)
+            self.hist_ram.append(round(si.ram_load, 1) if si.ram_load is not None else 0.0)
+            io_mb = ((si.disk_r or 0.0) + (si.disk_w or 0.0) + (si.net_bps or 0.0)) / 1048576.0
+            self.hist_io.append(round(io_mb, 2))
+            self.hist_agent_ctx.append(int(agent_ctx_tokens or self.ctx_used or 0))
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict:
+        accept_avg = (self.log.accept_sum / self.log.accept_n * 100.0) if self.log.accept_n else (
+            self.log.last["draft_acc"] * 100.0 if self.log.last.get("draft_acc") is not None else None
+        )
+        elapsed_s = (time.monotonic() - self.task_since) if self.task_since is not None else None
+        return {
+            "online": self.online,
+            "error": self.error,
+            "api_base": self.api_base,
+            "model": self.model,
+            "models": list(self.models),
+            "ftype": self.ftype,
+            "n_ctx": self.n_ctx,
+            "total_slots": self.total_slots,
+            "busy_slots": self.busy_slots,
+            "n_params": self.n_params,
+            "model_size": self.model_size,
+            "slot": dict(self.cur) if self.cur else {},
+            "elapsed_s": round(elapsed_s, 1) if elapsed_s is not None else None,
+            "tg_show": round(self.tg_show, 2) if self.tg_show is not None else None,
+            "tg_inst": round(self.tg_inst, 2) if self.tg_inst is not None else None,
+            "pp_inst": round(self.pp_inst, 1) if self.pp_inst is not None else None,
+            "tg_max": round(self.tg_max, 2),
+            "kv_hit_pct": self.kv_hit_pct,
+            "ctx_used": self.ctx_used,
+            "ctx_pct": self.ctx_pct,
+            "log_error": self.log.error,
+            "live_tg": self.log.live_tg,
+            "live_ngen": self.log.live_ngen,
+            "last_task": dict(self.log.last),
+            "session": {
+                "tasks_done": self.log.tasks_done,
+                "tokens_done": self.log.tokens_done,
+                "accept_avg_pct": round(accept_avg, 1) if accept_avg is not None else None,
+                "uptime_s": round(time.time() - self.started, 1),
+            },
+            "recent_tasks": list(self.log.recent_tasks)[::-1],
+            "sys": self.sysinfo.to_dict(),
+            "series": {
+                "tg": list(self.hist_tg),
+                "pp": list(self.hist_pp),
+                "ctx_pct": list(self.hist_ctx_pct),
+                "kv_hit": list(self.hist_kv_hit),
+                "draft_acc": list(self.hist_draft_acc),
+                "gpu": list(self.hist_gpu),
+                "vram": list(self.hist_vram),
+                "cpu": list(self.hist_cpu),
+                "ram": list(self.hist_ram),
+                "io_mb": list(self.hist_io),
+                "agent_ctx": list(self.hist_agent_ctx),
+            },
+            "stats": {
+                "tg": _series_stats(self.hist_tg, positive_only=True),
+                "pp": _series_stats(self.hist_pp, positive_only=True),
+                "kv_hit": _series_stats(self.hist_kv_hit, positive_only=True),
+                "draft_acc": _series_stats(self.hist_draft_acc, positive_only=True),
+                "gpu": _series_stats(self.hist_gpu),
+                "cpu": _series_stats(self.hist_cpu),
+                "ram": _series_stats(self.hist_ram),
+            },
+            "paused": self.paused,
+            "interval_s": self.interval_s,
+        }
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return self._snapshot_locked()
+
+    def close(self) -> None:
+        with self.lock:
+            if self.client is not None:
+                self.client.close()
+            try:
+                self.sys.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# ---------- Shared Controller ----------
 class HarnessController:
-    """Thread-safe controller shared by the standalone GUI and ANSI TUI."""
+    """Thread-safe controller shared by the standalone GUI and unified ANSI TUI."""
 
     def __init__(self, cfg: dict | None = None, config_path: str | None = None,
                  auto_probe: bool = True):
@@ -167,6 +1528,8 @@ class HarnessController:
         self._events: deque[dict] = deque(maxlen=160)
         self._live_offset = 0
         self._live_initialized = False
+        self._live_raw = ""
+        self._live_age: float | None = None
         self._last_probe_ts = 0.0
         self._probe_cache: dict = {
             "healthy": False, "model": None, "models": [],
@@ -182,8 +1545,10 @@ class HarnessController:
         self.last_summary: dict = {}
         self.last_error = ""
         self.doctor_text = ""
+        self.memory_result = ""
         self.evolve_result: dict | None = None
         self._paths_from_cfg()
+        self.telemetry = LlamaTelemetry(self.cfg, probe_network=auto_probe, live_path=self.live_path)
 
     def _paths_from_cfg(self) -> None:
         wr = self.cfg.get("write_root") or os.getcwd()
@@ -204,25 +1569,74 @@ class HarnessController:
 
     def _tail_live(self) -> None:
         if not os.path.isfile(self.live_path):
+            self._live_age = None
             return
         try:
-            sz = os.path.getsize(self.live_path)
+            st = os.stat(self.live_path)
+            sz = st.st_size
+            self._live_age = max(0.0, time.time() - st.st_mtime)
             if not self._live_initialized:
                 self._live_offset = max(0, sz - 32768)
                 self._live_initialized = True
-            elif sz < self._live_offset:
+                # Seed raw tail for folded stream view
+                with open(self.live_path, "rb") as f:
+                    f.seek(max(0, sz - 32768))
+                    self._live_raw = f.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "")
+                for ev in _parse_live_events(self._live_raw):
+                    self._events.append(ev)
+                self._live_offset = sz
+                return
+            if sz < self._live_offset:
                 self._live_offset = 0
+                self._live_raw = ""
             if sz == self._live_offset:
                 return
             with open(self.live_path, "rb") as f:
                 f.seek(self._live_offset)
                 chunk = f.read(min(65536, sz - self._live_offset))
                 self._live_offset = f.tell()
-            text = chunk.decode("utf-8", errors="replace")
+            text = chunk.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "")
+            self._live_raw = (self._live_raw + text)[-32768:]
             for ev in _parse_live_events(text):
                 self._events.append(ev)
         except OSError:
             pass
+
+    def poll_telemetry(self, force: bool = False) -> dict:
+        active_h = self._active_harness
+        agent_ctx = int((active_h.status.get("context_tokens") or 0)) if (active_h and self.is_running) else 0
+        if not agent_ctx and os.path.isfile(self.status_path):
+            disk_st = harness._load_json_safe(self.status_path, {})
+            if isinstance(disk_st, dict):
+                agent_ctx = int(disk_st.get("context_tokens") or 0)
+        snap = self.telemetry.poll(force=force, agent_ctx_tokens=agent_ctx)
+        if snap.get("online"):
+            self._probe_cache = {
+                "api_base": self.cfg.get("api_base") or harness.DEFAULT_API,
+                "healthy": True,
+                "model": snap.get("model"),
+                "models": snap.get("models") or ([snap["model"]] if snap.get("model") else []),
+                "n_ctx": snap.get("n_ctx") or 0,
+                "total_slots": snap.get("total_slots") or 1,
+            }
+        return snap
+
+    def reset_telemetry(self) -> dict:
+        self.telemetry.reset_history()
+        self._events.append({"kind": "sys", "label": "telemetry", "body": "graphs and session counters reset"})
+        return {"reset": True}
+
+    def set_paused(self, paused: bool | None = None) -> dict:
+        with self.telemetry.lock:
+            self.telemetry.paused = (not self.telemetry.paused) if paused is None else bool(paused)
+            val = self.telemetry.paused
+        return {"paused": val}
+
+    def set_interval(self, interval_s: float) -> dict:
+        with self.telemetry.lock:
+            self.telemetry.interval_s = max(0.2, min(10.0, float(interval_s)))
+            val = self.telemetry.interval_s
+        return {"interval_s": round(val, 2)}
 
     def refresh_probe(self, force: bool = False) -> dict:
         if not self.auto_probe and not force:
@@ -231,6 +1645,10 @@ class HarnessController:
         if not force and (now - self._last_probe_ts) < 5.0:
             return dict(self._probe_cache)
         self._last_probe_ts = now
+        if force:
+            snap = self.poll_telemetry(force=True)
+            if snap.get("online"):
+                return dict(self._probe_cache)
         api_key = harness._resolve_api_key(self.cfg)
         info = harness.probe_llama_server(
             self.cfg.get("api_base") or harness.DEFAULT_API, api_key, timeout=1.5
@@ -270,24 +1688,40 @@ class HarnessController:
             for tactic, rec in sorted(bucket.items()):
                 if not isinstance(rec, dict):
                     continue
-                n = int(rec.get("n") or 0)
-                q = float(rec.get("q") or 0.0)
-                arms.append({"context": ctx, "tactic": tactic, "n": n, "q": round(q, 3)})
+                arms.append({
+                    "context": ctx, "tactic": tactic,
+                    "n": int(rec.get("n") or 0),
+                    "q": round(float(rec.get("q") or 0.0), 3),
+                })
         arms.sort(key=lambda a: (-a["n"], -a["q"]))
-        episodes = []
+        episodes: list[dict] = []
+        reward_series: list[float] = []
+        pass_n = 0
+        q_sum = 0.0
+        q_cnt = 0
         if isinstance(epi, list):
+            for e in epi[-48:]:
+                if not isinstance(e, dict):
+                    continue
+                rv = float(e.get("reward", e.get("q_value", 0.0)) or 0.0)
+                qv = float(e.get("q_value", e.get("reward", 0.0)) or 0.0)
+                reward_series.append(round(rv, 3))
+                if str(e.get("outcome") or e.get("phase") or "") == "completed" or rv > 0:
+                    pass_n += 1
+                q_sum += qv
+                q_cnt += 1
             for e in epi[-10:]:
                 if isinstance(e, dict):
                     episodes.append({
                         "task": str(e.get("task") or "")[:90],
-                        "ctx": str(e.get("context") or ""),
-                        "tactic": str(e.get("tactic") or ""),
+                        "ctx": str(e.get("context") or e.get("context_key") or ""),
+                        "tactic": str(e.get("tactic") or e.get("arm") or ""),
                         "q": round(float(e.get("q_value", e.get("reward", 0.0)) or 0.0), 3),
                         "reward": round(float(e.get("reward") or 0.0), 3),
-                        "outcome": str(e.get("outcome") or ""),
+                        "outcome": str(e.get("outcome") or e.get("phase") or ""),
                     })
         episodes.reverse()
-        rules = []
+        rules: list[dict] = []
         for r in (evr.get("rules") or [])[:16]:
             if isinstance(r, dict):
                 rules.append({
@@ -307,6 +1741,9 @@ class HarnessController:
             "arms": arms[:16],
             "episodic_count": len(epi) if isinstance(epi, list) else 0,
             "episodes": episodes,
+            "reward_series": reward_series,
+            "pass_rate": round(pass_n * 100.0 / q_cnt, 1) if q_cnt > 0 else 0.0,
+            "avg_q": round(q_sum / q_cnt, 3) if q_cnt > 0 else 0.0,
             "rsi_generation": int(evr.get("generation") or 0),
             "episodes_seen": int(evr.get("episodes_seen") or 0),
             "rules": rules,
@@ -317,6 +1754,50 @@ class HarnessController:
                  "text": str(x.get("text") or "")[:140]}
                 for x in top_ltm
             ],
+        }
+
+    @staticmethod
+    def _compute_tool_breakdown(stats: dict, recent_tools: list) -> list[dict]:
+        tc_map = stats.get("tool_counts")
+        counts: dict[str, list[int]] = {}
+        if isinstance(tc_map, dict) and tc_map:
+            for k, v in tc_map.items():
+                if isinstance(v, dict):
+                    counts[str(k)] = [int(v.get("calls") or 0), int(v.get("err") or 0)]
+        else:
+            for item in (recent_tools or []):
+                if isinstance(item, dict) and item.get("tool"):
+                    nm = str(item["tool"])
+                    rec = counts.setdefault(nm, [0, 0])
+                    rec[0] += 1
+                    if not item.get("ok", True):
+                        rec[1] += 1
+        rows = []
+        for tool, (c, e) in counts.items():
+            if c <= 0:
+                continue
+            rows.append({
+                "tool": tool, "calls": c, "err": e,
+                "ok_pct": round((c - e) * 100.0 / c, 1),
+            })
+        rows.sort(key=lambda r: (-r["calls"], -r["err"], r["tool"]))
+        return rows[:14]
+
+    @staticmethod
+    def _compute_efficiency(stats: dict, tel_snap: dict) -> dict:
+        tc = int(stats.get("tool_calls") or 0)
+        ok1 = int(stats.get("first_try_ok") or 0)
+        mux = int(stats.get("ssh_mux_calls") or 0)
+        one = int(stats.get("ssh_oneshot_calls") or 0)
+        web_req = int(stats.get("web_requests") or 0)
+        cdp = int(stats.get("web_cdp_launches") or 0)
+        return {
+            "first_try_rate": round(ok1 * 100.0 / tc, 1) if tc > 0 else 0.0,
+            "ssh_mux_hit_pct": round(mux * 100.0 / (mux + one), 1) if (mux + one) > 0 else 0.0,
+            "web_light_pct": round(max(0, web_req - cdp) * 100.0 / web_req, 1) if web_req > 0 else 0.0,
+            "kv_cache_hit_pct": tel_snap.get("kv_hit_pct"),
+            "mtp_accept_pct": (tel_snap.get("session") or {}).get("accept_avg_pct"),
+            "mask_saved_kb": round(int(stats.get("mask_saved_chars") or 0) / 1024.0, 1),
         }
 
     def secret_status(self) -> dict:
@@ -391,6 +1872,7 @@ class HarnessController:
             self.cfg = merged
             self.cfg_path = target_path
             self._paths_from_cfg()
+            self.telemetry.reconfigure(self.cfg, live_path=self.live_path)
             self._last_probe_ts = 0.0
             self._events.append({"kind": "sys", "label": "settings", "body": f"saved {len(validated)} field(s) to {os.path.basename(target_path)}"})
             return {"saved": True, "path": target_path, "updated": list(validated.keys())}
@@ -399,6 +1881,7 @@ class HarnessController:
         with self._lock:
             self.cfg = harness.load_config(config_path=self.cfg_path)
             self._paths_from_cfg()
+            self.telemetry.reconfigure(self.cfg, live_path=self.live_path)
             self._last_probe_ts = 0.0
             return {"reloaded": True, "path": self.cfg.get("_config_path") or "(defaults)"}
 
@@ -505,14 +1988,19 @@ class HarnessController:
     def search_memory(self, query: str, limit: int = 10) -> str:
         h = harness.Harness(self.cfg)
         try:
-            return harness._redact(h.memory_search(query, limit=limit))
+            out = harness._redact(h.memory_search(query, limit=limit))
+            self.memory_result = out
+            return out
         finally:
             h.close()
 
     def get_state(self, probe: bool = True) -> dict:
         with self._lock:
             self._tail_live()
-            server = self.refresh_probe(force=False) if probe else dict(self._probe_cache)
+            tel_snap = self.poll_telemetry(force=False) if probe else self.telemetry.snapshot()
+            server = dict(self._probe_cache)
+            if not tel_snap.get("online") and probe and self.auto_probe:
+                server = self.refresh_probe(force=False)
             disk_st, ext_running = self._read_disk_status()
             active_h = self._active_harness
             if active_h is not None and self.is_running:
@@ -530,9 +2018,10 @@ class HarnessController:
                 todos = []
                 scratch = {}
                 stats = dict(self.last_summary.get("stats") or {})
-            tc = int(stats.get("tool_calls") or 0)
-            ok1 = int(stats.get("first_try_ok") or 0)
-            stats["first_try_rate"] = round((ok1 * 100.0 / tc), 1) if tc > 0 else 0.0
+            recent_tools = list(st.get("recent_tools") or [])
+            eff = self._compute_efficiency(stats, tel_snap)
+            stats["first_try_rate"] = eff["first_try_rate"]
+            tool_breakdown = self._compute_tool_breakdown(stats, recent_tools)
             return {
                 "version": harness.VERSION,
                 "workspace": self.cfg.get("write_root") or "",
@@ -542,86 +2031,143 @@ class HarnessController:
                 "external_task": disk_st.get("task_id") if ext_running else None,
                 "conv_turns": sum(1 for m in self._conv_messages if m.get("role") == "user"),
                 "server": server,
+                "telemetry": tel_snap,
+                "paused": tel_snap.get("paused", False),
+                "interval_s": tel_snap.get("interval_s", 1.0),
+                "rss_mb": (tel_snap.get("sys") or {}).get("self_rss_mb") or _self_rss_mb(),
                 "status": st,
                 "todos": todos,
                 "scratch": scratch,
                 "stats": stats,
+                "efficiency": eff,
+                "tool_breakdown": tool_breakdown,
                 "events": list(self._events)[-80:],
+                "live_age": self._live_age,
                 "learning": self._load_learning(),
                 "last_answer": self.last_answer,
                 "last_error": self.last_error,
                 "doctor_text": self.doctor_text,
+                "memory_result": self.memory_result,
                 "evolve_result": self.evolve_result,
                 "settings": self.settings_view(),
                 "secret_status": self.secret_status(),
             }
 
+    def close(self) -> None:
+        self.cancel_task()
+        self.telemetry.close()
 
-# ---------- Embedded Dark-Mode SPA (Zero External Assets) ----------
+
+# ---------- Embedded Dark-Mode SVG-Chart SPA (Zero External Assets) ----------
 _GUI_HTML = r'''<!doctype html>
 <html lang="ko">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>qwen-llama-harness</title>
+<title>qwen-llama-harness · llama-dash</title>
 <style>
-:root{--bg:#0d1117;--panel:#161b22;--panel2:#1f2630;--line:#30363d;--fg:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149;--pur:#bc8cff}
+:root{--bg:#0d1117;--panel:#161b22;--panel2:#1f2630;--line:#30363d;--fg:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149;--pur:#bc8cff;--cyan:#39c5cf}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--fg);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
-header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-shrink:0}
-.brand{font-weight:700;font-size:15px;letter-spacing:-.2px}.brand span{color:var(--acc)}
-.pill{padding:2px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--mut);background:var(--panel2)}
+body{background:var(--bg);color:var(--fg);font:12.5px/1.42 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);flex-shrink:0;flex-wrap:wrap}
+.brand{font-weight:700;font-size:14.5px;letter-spacing:-.2px}.brand span{color:var(--acc)}
+.pill{padding:2px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--mut);background:var(--panel2);white-space:nowrap}
 .pill.ok{color:var(--ok);border-color:#238636}.pill.warn{color:var(--warn);border-color:#9e6a03}.pill.err{color:var(--err);border-color:#da3633}
-nav{display:flex;gap:4px;margin-left:auto}
-nav button{background:transparent;border:1px solid transparent;color:var(--mut);padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:600}
+nav{display:flex;gap:3px;margin-left:auto}
+nav button{background:transparent;border:1px solid transparent;color:var(--mut);padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px}
 nav button.active{background:var(--panel2);color:var(--fg);border-color:var(--line)}
 nav button:hover{color:var(--fg)}
+.hdr-ctl{display:flex;gap:4px;align-items:center}
+.hdr-ctl button,.hdr-ctl select{background:var(--panel2);border:1px solid var(--line);color:var(--fg);padding:3px 7px;border-radius:5px;font-size:11px;cursor:pointer}
 main{flex:1;overflow:hidden;position:relative}
-.tab{display:none;height:100%;overflow:auto;padding:14px 16px}.tab.active{display:flex;flex-direction:column;gap:12px}
-.grid2{display:grid;grid-template-columns:1.35fr 1fr;gap:12px;flex:1;min-height:0}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;min-height:0}
-.card h3{font-size:12px;text-transform:uppercase;letter-spacing:.6px;color:var(--mut);display:flex;justify-content:space-between;align-items:center}
-textarea,input[type=text],input[type=number],select{background:var(--bg);border:1px solid var(--line);color:var(--fg);border-radius:6px;padding:6px 8px;font:inherit;outline:none}
+.tab{display:none;height:100%;overflow:auto;padding:12px 14px}.tab.active{display:flex;flex-direction:column;gap:10px}
+.grid2{display:grid;grid-template-columns:1.25fr 1fr;gap:10px;min-height:0}
+.grid2.eq{grid-template-columns:1fr 1fr}
+.grid2.grow{flex:1}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-height:0}
+.card h3{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--mut);display:flex;justify-content:space-between;align-items:center;gap:8px}
+textarea,input[type=text],input[type=number],select{background:var(--bg);border:1px solid var(--line);color:var(--fg);border-radius:6px;padding:5px 8px;font:inherit;outline:none}
 textarea:focus,input:focus,select:focus{border-color:var(--acc)}
-textarea{resize:vertical;min-height:66px;width:100%}
+textarea{resize:vertical;min-height:60px;width:100%}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.btn{background:var(--panel2);border:1px solid var(--line);color:var(--fg);padding:6px 12px;border-radius:6px;cursor:pointer;font-weight:600;font-size:12px}
+.btn{background:var(--panel2);border:1px solid var(--line);color:var(--fg);padding:5px 11px;border-radius:6px;cursor:pointer;font-weight:600;font-size:11.5px}
 .btn:hover{border-color:var(--mut)}.btn.pri{background:#1f6feb;border-color:#388bfd}.btn.pri:hover{background:#388bfd}.btn.dng{background:#da363322;border-color:#da3633;color:var(--err)}
 .btn:disabled{opacity:.45;cursor:not-allowed}
-.stream{flex:1;overflow:auto;display:flex;flex-direction:column;gap:6px;padding-right:4px}
-.ev{background:var(--bg);border:1px solid var(--line);border-left:3px solid var(--mut);border-radius:4px;padding:6px 8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;white-space:pre-wrap;word-break:break-word}
-.ev.think{border-left-color:var(--pur)}.ev.cmd{border-left-color:var(--acc)}.ev.result{border-left-color:var(--ok)}.ev.err{border-left-color:var(--err)}.ev.say{border-left-color:#e3b341}.ev.sys{border-left-color:var(--warn)}
-.ev-h{color:var(--mut);font-size:10.5px;margin-bottom:2px}
-.todo{display:flex;gap:6px;align-items:flex-start;font-size:12px}.todo.done{color:var(--mut);text-decoration:line-through}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
-.kpi{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
-.kpi .k{font-size:11px;color:var(--mut)}.kpi .v{font-size:20px;font-weight:700;margin-top:2px}.kpi .s{font-size:11px;color:var(--mut)}
-.bar{height:8px;background:var(--bg);border:1px solid var(--line);border-radius:4px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--acc)}
-table{width:100%;border-collapse:collapse;font-size:12px}
-th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mut);font-weight:600}
-.sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
-.fld{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0}
-.fld label{font-size:12px;color:var(--fg)}.fld input,.fld select{width:160px}
-.banner{background:#9e6a0322;border:1px solid #9e6a03;color:#e3b341;padding:6px 10px;border-radius:6px;font-size:12px}
-.toast{position:fixed;bottom:14px;right:14px;background:var(--panel2);border:1px solid var(--acc);padding:8px 12px;border-radius:6px;font-size:12px;display:none}
-.pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px;white-space:pre-wrap;overflow:auto;max-height:240px}
-@media(max-width:860px){.grid2{grid-template-columns:1fr}}
+.stream{flex:1;overflow:auto;display:flex;flex-direction:column;gap:5px;padding-right:4px;max-height:360px}
+.stream.full{max-height:none}
+.ev{background:var(--bg);border:1px solid var(--line);border-left:3px solid var(--mut);border-radius:4px;padding:5px 8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;white-space:pre-wrap;word-break:break-word}
+.ev.think{border-left-color:var(--pur)}.ev.cmd{border-left-color:var(--acc)}.ev.result{border-left-color:var(--ok)}.ev.err{border-left-color:var(--err)}.ev.say{border-left-color:#e3b341}.ev.peer{border-left-color:var(--cyan)}.ev.sys{border-left-color:var(--warn)}
+.ev-h{color:var(--mut);font-size:10px;margin-bottom:2px}
+.todo{display:flex;gap:6px;align-items:flex-start;font-size:11.5px}.todo.done{color:var(--mut);text-decoration:line-through}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:8px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.kpi .k{font-size:10.5px;color:var(--mut);text-transform:uppercase;letter-spacing:.35px}.kpi .v{font-size:18px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}.kpi .s{font-size:10.5px;color:var(--mut)}
+.bar{height:7px;background:var(--bg);border:1px solid var(--line);border-radius:4px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--acc)}
+.cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(44px,1fr));gap:4px}
+.core{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:2px 4px;font-size:9.5px;color:var(--mut);font-variant-numeric:tabular-nums}
+.core .cb{height:4px;background:var(--panel2);border-radius:2px;overflow:hidden;margin-top:2px}.core .cb i{display:block;height:100%;background:var(--ok)}
+.chart-box{width:100%;min-height:92px;position:relative}
+.chart-box svg{width:100%;height:100%;display:block}
+.kv-grid{display:grid;grid-template-columns:108px 1fr;gap:3px 8px;font-size:11.5px}
+.kv-grid .kl{color:var(--mut)}
+table{width:100%;border-collapse:collapse;font-size:11.5px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mut);font-weight:600}
+.sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:10px}
+.fld{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:3px 0}
+.fld label{font-size:11.5px;color:var(--fg)}.fld input,.fld select{width:155px}
+.banner{background:#9e6a0322;border:1px solid #9e6a03;color:#e3b341;padding:6px 10px;border-radius:6px;font-size:11.5px}
+.toast{position:fixed;bottom:14px;right:14px;background:var(--panel2);border:1px solid var(--acc);padding:7px 12px;border-radius:6px;font-size:12px;display:none;z-index:9}
+.pre{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;white-space:pre-wrap;overflow:auto;max-height:220px}
+@media(max-width:920px){.grid2,.grid2.eq{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">qwen-<span>harness</span> <small id="ver" style="color:var(--mut);font-weight:400"></small></div>
+  <div class="brand">qwen-<span>harness</span> · dash <small id="ver" style="color:var(--mut);font-weight:400"></small></div>
   <span id="srv-pill" class="pill">server…</span>
   <span id="run-pill" class="pill">idle</span>
-  <span id="step-pill" class="pill">step 0/0</span>
+  <span id="rss-pill" class="pill">RSS -</span>
+  <div class="hdr-ctl">
+    <button id="btn-pause" title="Pause telemetry">Pause</button>
+    <select id="sel-int" title="Poll interval"><option value="0.5">0.5s</option><option value="1" selected>1s</option><option value="2">2s</option></select>
+    <button id="btn-rst-tel" title="Reset graphs & counters">Reset Graphs</button>
+  </div>
   <nav>
-    <button class="active" data-tab="ws">작업 Workspace</button>
-    <button data-tab="st">통계 Statistics</button>
+    <button class="active" data-tab="ld">대시보드 Live Dash</button>
+    <button data-tab="ws">작업 Workspace</button>
+    <button data-tab="st">통계·그래프 Analytics</button>
     <button data-tab="cf">설정 Settings</button>
   </nav>
 </header>
 <main>
-  <section id="tab-ws" class="tab active">
+  <section id="tab-ld" class="tab active">
+    <div id="ld-kpis" class="kpis"></div>
+    <div class="grid2 eq">
+      <div class="card"><h3><span>Throughput (gen / prefill t/s)</span><span id="lbl-thr"></span></h3><div id="ch-thr" class="chart-box" style="height:112px"></div></div>
+      <div class="card"><h3><span>KV Cache Hit % · MTP Draft %</span><span id="lbl-kvm"></span></h3><div id="ch-kvm" class="chart-box" style="height:112px"></div></div>
+    </div>
+    <div class="grid2 eq">
+      <div class="card"><h3><span>GPU Engine % · VRAM %</span><span id="lbl-gpu"></span></h3><div id="ch-gpu" class="chart-box" style="height:102px"></div></div>
+      <div class="card"><h3><span>CPU % · RAM % & Per-Core Grid</span><span id="lbl-cpu"></span></h3><div id="ch-cpu" class="chart-box" style="height:76px"></div><div id="cores" class="cores"></div></div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h3><span>Live Stream & Quick Run</span><span id="ld-ev-cnt">0</span></h3>
+        <div id="ld-stream" class="stream" style="max-height:190px"></div>
+        <div class="row" style="margin-top:2px">
+          <input type="text" id="qprompt" placeholder="빠른 작업 실행 (Enter)…" style="flex:1"/>
+          <button id="btn-qrun" class="btn pri">실행</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3><span>Slot · Last LLM · Agent</span><span id="ld-slot-badge"></span></h3>
+        <div id="ld-kv" class="kv-grid"></div>
+        <div id="ld-agent" class="kv-grid" style="border-top:1px solid var(--line);padding-top:6px;margin-top:2px"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-ws" class="tab">
     <div id="ext-warn" class="banner" style="display:none"></div>
     <div class="card">
       <textarea id="prompt" placeholder="작업을 입력하세요 (Ctrl+Enter 실행)…"></textarea>
@@ -637,32 +2183,40 @@ th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);vertic
         <button id="btn-start" class="btn pri">실행 Run</button>
       </div>
     </div>
-    <div class="grid2">
-      <div class="card"><h3>실시간 스트림 Live Stream <span id="ev-cnt">0</span></h3><div id="stream" class="stream"></div></div>
-      <div style="display:flex;flex-direction:column;gap:12px;min-height:0">
-        <div class="card" style="flex:0 0 auto;max-height:38%;overflow:auto"><h3>할 일 & 원장 Todos / Ledger</h3><div id="todos"></div><div id="ledger" style="font-size:11.5px;color:var(--mut)"></div></div>
+    <div class="grid2 grow">
+      <div class="card"><h3>실시간 스트림 Live Stream <span id="ev-cnt">0</span></h3><div id="stream" class="stream full"></div></div>
+      <div style="display:flex;flex-direction:column;gap:10px;min-height:0">
+        <div class="card" style="flex:0 0 auto;max-height:40%;overflow:auto"><h3>할 일 & 원장 Todos / Ledger</h3><div id="todos"></div><div id="ledger" style="font-size:11px;color:var(--mut)"></div></div>
         <div class="card" style="flex:1;overflow:auto"><h3>최종 응답 Answer</h3><div id="answer" class="pre" style="flex:1;max-height:none">(대기 중)</div></div>
       </div>
     </div>
   </section>
+
   <section id="tab-st" class="tab">
     <div class="kpis" id="kpis"></div>
-    <div class="card"><h3>컨텍스트 예산 Context Usage <span id="ctx-lbl"></span></h3><div class="bar"><i id="ctx-bar" style="width:0%"></i></div></div>
-    <div class="grid2">
-      <div class="card" style="overflow:auto"><h3>내부 강화 학습 Internal RL (UCB1 & MemRL)</h3><div id="rl-arms"></div><h3 style="margin-top:8px">최근 에피소드</h3><div id="rl-epi"></div></div>
+    <div class="grid2 eq">
+      <div class="card"><h3><span>컨텍스트 토큰 궤적 (Mask/Compact 기준선)</span><span id="ctx-lbl"></span></h3><div id="ch-ctx" class="chart-box" style="height:102px"></div></div>
+      <div class="card"><h3><span>도구별 호출 · 오류 분포 Per-Tool Breakdown</span><span id="lbl-tools"></span></h3><div id="ch-tools" class="chart-box" style="min-height:102px"></div></div>
+    </div>
+    <div class="grid2 eq">
+      <div class="card"><h3><span>내부 RL Reward / Q 추세</span><span id="lbl-rl"></span></h3><div id="ch-rl" class="chart-box" style="height:98px"></div><div id="rl-arms" style="margin-top:4px;overflow:auto"></div></div>
+      <div class="card" style="overflow:auto"><h3>최근 LLM 서버 작업 Recent Tasks</h3><div id="recent-tasks"></div></div>
+    </div>
+    <div class="grid2 eq">
+      <div class="card" style="overflow:auto"><h3>최근 RL 에피소드</h3><div id="rl-epi"></div></div>
       <div class="card" style="overflow:auto"><h3>재귀적 자기 개선 RSI & 장기기억 2.0</h3>
         <div class="row"><button id="btn-evolve" class="btn pri">자기개선 실행 (/evolve)</button><button id="btn-doctor" class="btn">진단 (--doctor)</button></div>
         <div id="rsi-rules"></div>
-        <h3 style="margin-top:8px">장기기억 검색</h3>
-        <div class="row"><input type="text" id="mem-q" placeholder="키워드 검색…" style="flex:1"/><button id="btn-mem" class="btn">검색</button></div>
+        <div class="row" style="margin-top:4px"><input type="text" id="mem-q" placeholder="장기기억 검색…" style="flex:1"/><button id="btn-mem" class="btn">검색</button></div>
         <div id="mem-out" class="pre" style="display:none"></div>
         <div id="doc-out" class="pre" style="display:none"></div>
       </div>
     </div>
   </section>
+
   <section id="tab-cf" class="tab">
     <div class="card"><div class="row">
-      <span id="cfg-path" style="color:var(--mut);font-size:12px"></span>
+      <span id="cfg-path" style="color:var(--mut);font-size:11.5px"></span>
       <span id="sec-badges" class="row"></span>
       <span style="flex:1"></span>
       <button id="btn-reload" class="btn">다시 불러오기</button>
@@ -685,6 +2239,53 @@ function toast(msg, isErr=false){
   t.style.display='block'; clearTimeout(window._tt); window._tt=setTimeout(()=>t.style.display='none', 2800);
 }
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function fmtGb(b){return b==null?'-':(b/1073741824).toFixed(2)+'G';}
+function fmtRate(b){if(b==null)return '-';if(b>=1073741824)return (b/1073741824).toFixed(1)+'G/s';if(b>=1048576)return (b/1048576).toFixed(1)+'M/s';if(b>=1024)return (b/1024).toFixed(1)+'K/s';return Math.round(b)+'B/s';}
+
+function svgArea(vals, opts={}){
+  const W=460, H=opts.h||100, pad=18;
+  const arr = (vals && vals.length) ? vals.map(v=>Number(v||0)) : [0,0];
+  const minV = opts.min!=null ? opts.min : 0;
+  const maxV = opts.max!=null ? opts.max : Math.max(1, ...arr)*1.15;
+  const span = Math.max(0.001, maxV - minV);
+  const col = opts.color||'#58a6ff';
+  const gid = 'g'+Math.random().toString(36).slice(2,7);
+  const pts = arr.map((v,i)=>{
+    const x = (arr.length===1?W/2:(i/(arr.length-1))*W);
+    const y = H-4 - ((Math.max(minV,Math.min(maxV,v))-minV)/span)*(H-pad);
+    return [x.toFixed(1), y.toFixed(1)];
+  });
+  const line = pts.map(p=>p.join(',')).join(' ');
+  const area = `0,${H-4} ${line} ${W},${H-4}`;
+  let extras = '';
+  (opts.guides||[]).forEach(g=>{
+    const gy = H-4 - ((Math.max(minV,Math.min(maxV,g.v))-minV)/span)*(H-pad);
+    extras += `<line x1="0" y1="${gy.toFixed(1)}" x2="${W}" y2="${gy.toFixed(1)}" stroke="${g.c}" stroke-dasharray="4 3" stroke-width="1"/><text x="4" y="${Math.max(9,gy-2).toFixed(1)}" fill="${g.c}" font-size="9">${esc(g.l)}</text>`;
+  });
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${col}" stop-opacity=".35"/><stop offset="100%" stop-color="${col}" stop-opacity=".02"/></linearGradient></defs><line x1="0" y1="${H-4}" x2="${W}" y2="${H-4}" stroke="#30363d" stroke-width="1"/>${extras}<polygon points="${area}" fill="url(#${gid})"/><polyline points="${line}" fill="none" stroke="${col}" stroke-width="1.8"/><text x="${W-4}" y="11" text-anchor="end" fill="#8b949e" font-size="9.5">${maxV.toFixed(opts.dec||0)}${esc(opts.unit||'')}</text></svg>`;
+}
+
+function svgDualArea(v1, v2, opts={}){
+  const W=460, H=opts.h||100, pad=16;
+  const a1 = (v1&&v1.length)?v1.map(v=>Number(v||0)):[0,0];
+  const a2 = (v2&&v2.length)?v2.map(v=>Number(v||0)):[0,0];
+  const maxV = opts.max!=null ? opts.max : Math.max(1, ...a1, ...a2)*1.15;
+  const c1=opts.c1||'#58a6ff', c2=opts.c2||'#bc8cff';
+  const g1='a'+Math.random().toString(36).slice(2,7);
+  const mk = arr => arr.map((v,i)=>[(arr.length===1?W/2:(i/(arr.length-1))*W).toFixed(1),(H-4-(Math.max(0,Math.min(maxV,v))/maxV)*(H-pad)).toFixed(1)].join(',')).join(' ');
+  const p1=mk(a1), p2=mk(a2);
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><defs><linearGradient id="${g1}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${c1}" stop-opacity=".28"/><stop offset="100%" stop-color="${c1}" stop-opacity=".02"/></linearGradient></defs><line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#30363d" stroke-dasharray="3 4" stroke-width=".7"/><line x1="0" y1="${H-4}" x2="${W}" y2="${H-4}" stroke="#30363d" stroke-width="1"/><polygon points="0,${H-4} ${p1} ${W},${H-4}" fill="url(#${g1})"/><polyline points="${p1}" fill="none" stroke="${c1}" stroke-width="1.8"/><polyline points="${p2}" fill="none" stroke="${c2}" stroke-width="1.5" stroke-dasharray="4 2"/><text x="4" y="10" fill="${c1}" font-size="9.5">━ ${esc(opts.l1||'')}</text><text x="115" y="10" fill="${c2}" font-size="9.5">┅ ${esc(opts.l2||'')}</text><text x="${W-4}" y="10" text-anchor="end" fill="#8b949e" font-size="9.5">${maxV.toFixed(0)}${esc(opts.unit||'')}</text></svg>`;
+}
+
+function svgHorizBars(items){
+  if (!items || !items.length) return '<div style="color:var(--mut);font-size:11.5px">(데이터 없음)</div>';
+  const mx = Math.max(1, ...items.map(x=>x.calls||0));
+  return items.slice(0,8).map(it=>{
+    const pct = Math.max(2, Math.round((it.calls||0)*100/mx));
+    const ec = it.err>0?'var(--err)':'var(--ok)';
+    return `<div style="display:grid;grid-template-columns:110px 1fr 78px;gap:6px;align-items:center;font-size:11px;margin:2px 0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.tool)}</span><div class="bar"><i style="width:${pct}%;background:${it.err>0?'var(--warn)':'var(--acc)'}"></i></div><span style="text-align:right;color:${ec}">${it.calls} (${it.err} err)</span></div>`;
+  }).join('');
+}
 
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
@@ -723,79 +2324,157 @@ function renderSettings(rows, sec, cfgPath){
 
 function render(s){
   $('ver').textContent = 'v' + s.version;
+  const tel = s.telemetry || {};
   const sv = s.server || {};
-  const sp = $('srv-pill');
-  sp.className = 'pill ' + (sv.healthy?'ok':'err');
-  sp.textContent = sv.healthy ? `${sv.model||'model'} · ctx ${sv.n_ctx||'?'} · slots ${sv.total_slots||1}` : 'server offline';
+  const sys = tel.sys || {};
+  const slot = tel.slot || {};
+  const lt = tel.last_task || {};
+  const ses = tel.session || {};
   const st = s.status || {};
+  const ser = tel.series || {};
+  const ts = tel.stats || {};
+  const online = !!(tel.online || sv.healthy);
+
+  const sp = $('srv-pill');
+  sp.className = 'pill ' + (online?'ok':'err');
+  sp.textContent = online ? `${tel.model||sv.model||'model'} · ${tel.ftype?tel.ftype+' · ':''}ctx ${tel.n_ctx||sv.n_ctx||'?'} · ${tel.busy_slots||0}/${tel.total_slots||sv.total_slots||1}` : 'server offline';
   const rp = $('run-pill');
-  rp.className = 'pill ' + (s.running?'warn':(s.external_running?'warn':'ok'));
-  rp.textContent = s.running ? `running: ${st.phase||''}` : (s.external_running ? `ext #${s.external_task}: ${st.phase||''}` : (st.phase||'idle'));
-  $('step-pill').textContent = `step ${st.step||0}/${st.max_steps||0} · ${st.elapsed_s||0}s`;
+  rp.className = 'pill ' + (s.running?'warn':(slot.processing?'warn':(s.external_running?'warn':'ok')));
+  rp.textContent = s.running ? `agent: ${st.phase||''}` : (slot.processing ? `PROCESSING #${slot.task??''}` : (s.external_running ? `ext #${s.external_task}: ${st.phase||''}` : 'IDLE'));
+  $('rss-pill').textContent = 'RSS ' + (s.rss_mb!=null ? s.rss_mb.toFixed(0)+'MB' : '-');
+  $('btn-pause').textContent = s.paused ? 'Resume' : 'Pause';
   $('btn-start').disabled = !!s.running;
   $('btn-cancel').disabled = !s.running;
   const ew = $('ext-warn');
-  if (s.external_running){ ew.style.display='block'; ew.textContent=`외부 브리지/에이전트 작업(#${s.external_task})이 실행 중입니다. 단일 슬롯(n_slots=1) 서버에서는 충돌할 수 있습니다.`; }
+  if (s.external_running){ ew.style.display='block'; ew.textContent=`외부 에이전트 작업(#${s.external_task})이 실행 중입니다. 단일 슬롯(n_slots=1) 서버에서는 충돌할 수 있습니다.`; }
   else ew.style.display='none';
 
+  // Tab 1: Live Dash KPIs + SVG charts
+  const tgSt = ts.tg || {};
+  const vramPct = (sys.vram_ded!=null && sys.vram_total) ? (sys.vram_ded*100/sys.vram_total).toFixed(0)+'%' : '-';
+  const lKpis = [
+    ['Gen Speed', tel.tg_show!=null?tel.tg_show.toFixed(1)+' t/s':'- t/s', `avg ${tgSt.avg??'-'} · p95 ${tgSt.p95??'-'} · max ${tel.tg_max??0}`],
+    ['Prefill / TTFT', lt.pp_tps!=null?lt.pp_tps.toFixed(0)+' t/s':'- t/s', lt.pp_ms!=null?`${(lt.pp_ms/1000).toFixed(2)}s (${lt.pp_tokens||0} tok)`:'-'],
+    ['KV Cache Hit', tel.kv_hit_pct!=null?tel.kv_hit_pct.toFixed(1)+'%':'-', `cached ${slot.cache||0} / prompt ${slot.prompt||0}`],
+    ['MTP Draft Acc', ses.accept_avg_pct!=null?ses.accept_avg_pct.toFixed(1)+'%':(lt.draft_acc!=null?(lt.draft_acc*100).toFixed(1)+'%':'-'), lt.draft_mean!=null?`mean len ${lt.draft_mean.toFixed(2)} · ${lt.draft_ok||0}/${lt.draft_gen||0}`:'-'],
+    ['GPU / VRAM', sys.gpu_util!=null?sys.gpu_util.toFixed(0)+'%':'-', `VRAM ${vramPct} (${fmtGb(sys.vram_ded)}/${fmtGb(sys.vram_total)})`],
+    ['CPU / RAM', sys.cpu_total!=null?sys.cpu_total.toFixed(0)+'%':'-', `RAM ${sys.ram_load!=null?sys.ram_load.toFixed(0)+'%':'-'} · ${fmtGb(sys.ram_avail)} free`],
+    ['IO / Graphs', sys.disk_r!=null?fmtRate((sys.disk_r||0)+(sys.disk_w||0)):'-', `net ${fmtRate(sys.net_bps)} · reuse ${lt.graphs_reused??'-'}`],
+  ];
+  $('ld-kpis').innerHTML = lKpis.map(([k,v,sub])=>`<div class="kpi"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(sub)}</div></div>`).join('');
+  $('lbl-thr').textContent = `tg ${tel.tg_show!=null?tel.tg_show.toFixed(1):'-'} · pp ${tel.pp_inst!=null?tel.pp_inst.toFixed(0):'-'} t/s`;
+  $('ch-thr').innerHTML = svgDualArea(ser.tg, ser.pp, {h:112, c1:'#58a6ff', c2:'#3fb950', l1:'tg t/s', l2:'pp t/s', unit:' t/s'});
+  $('lbl-kvm').textContent = `KV ${tel.kv_hit_pct??'-'}% · MTP ${ses.accept_avg_pct??'-'}%`;
+  $('ch-kvm').innerHTML = svgDualArea(ser.kv_hit, ser.draft_acc, {h:112, max:100, c1:'#39c5cf', c2:'#bc8cff', l1:'KV hit %', l2:'MTP acc %', unit:'%'});
+  $('lbl-gpu').textContent = `engine ${sys.gpu_util??'-'}% · vram ${vramPct}`;
+  $('ch-gpu').innerHTML = svgDualArea(ser.gpu, ser.vram, {h:102, max:100, c1:'#d29922', c2:'#f85149', l1:'GPU %', l2:'VRAM %', unit:'%'});
+  $('lbl-cpu').textContent = `cpu ${sys.cpu_total??'-'}% · ram ${sys.ram_load??'-'}%`;
+  $('ch-cpu').innerHTML = svgDualArea(ser.cpu, ser.ram, {h:76, max:100, c1:'#3fb950', c2:'#58a6ff', l1:'CPU %', l2:'RAM %', unit:'%'});
+  $('cores').innerHTML = (sys.cores||[]).map((c,i)=>`<div class="core">C${i} ${c.toFixed(0)}%<div class="cb"><i style="width:${Math.min(100,c)}%"></i></div></div>`).join('');
+
+  $('ld-slot-badge').textContent = `task ${slot.task??'-'} · ${tel.ctx_pct||0}% ctx`;
+  const kvRows = [
+    ['Slot Context', `${tel.ctx_used||0} / ${tel.n_ctx||'?'} tok (${tel.ctx_pct||0}%)`],
+    ['Decoded / Rem', `${slot.decoded||0} / ${slot.remain??'-'} tok`],
+    ['Last Eval', lt.ev_tps!=null?`${lt.ev_tps.toFixed(1)} t/s (${lt.ev_tokens||0} tok · ${((lt.ev_ms||0)/1000).toFixed(2)}s)`:'-'],
+    ['Graphs', `reused ${lt.graphs_reused??'-'} · realloc ${lt.reallocs??'-'}`],
+    ['Session', `${ses.tasks_done||0} tasks · ${ses.tokens_done||0} tok`],
+    ['llama Proc', sys.llama_pid?`pid ${sys.llama_pid} · WS ${fmtGb(sys.llama_ws)} · Priv ${fmtGb(sys.llama_private)}`:'-'],
+  ];
+  $('ld-kv').innerHTML = kvRows.map(([k,v])=>`<span class="kl">${esc(k)}</span><span>${esc(v)}</span>`).join('');
+  const todos = s.todos || [];
+  const tDone = todos.filter(t=>t.done).length;
+  const x = s.stats || {};
+  const agRows = [
+    ['Agent Task', st.task_id?`#${st.task_id} ${String(st.title||'').slice(0,48)}`:'(idle)'],
+    ['Phase / Step', `${st.phase||'idle'} · ${st.step||0}/${st.max_steps||0} · ${st.elapsed_s||0}s`],
+    ['Todos / Tools', `${tDone}/${todos.length} done · ${x.tool_calls||0} calls (${x.first_try_rate||0}% 1st)`],
+    ['Tokens', `in ${x.prompt_tokens||0} + out ${x.completion_tokens||0}`],
+  ];
+  $('ld-agent').innerHTML = agRows.map(([k,v])=>`<span class="kl">${esc(k)}</span><span>${esc(v)}</span>`).join('');
+
+  // Shared live stream
   const evs = s.events || [];
-  $('ev-cnt').textContent = evs.length;
-  const stream = $('stream');
-  const nearBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
-  stream.innerHTML = evs.slice(-60).map(e => {
+  const evHtml = evs.slice(-60).map(e => {
     const cls = (e.kind==='result' && e.label==='ERR') ? 'err' : e.kind;
     return `<div class="ev ${esc(cls)}"><div class="ev-h">@@${esc(e.kind)} ${esc(e.label)}</div>${esc(e.body)}</div>`;
   }).join('');
-  if (nearBottom) stream.scrollTop = stream.scrollHeight;
+  $('ev-cnt').textContent = evs.length;
+  $('ld-ev-cnt').textContent = evs.length;
+  for (const sid of ['stream','ld-stream']){
+    const el = $(sid);
+    const nb = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    el.innerHTML = evHtml;
+    if (nb) el.scrollTop = el.scrollHeight;
+  }
 
-  const todos = s.todos || [];
-  $('todos').innerHTML = todos.length ? todos.map(t=>`<div class="todo ${t.done?'done':''}">${t.done?'☑':'☐'} ${esc(t.text)}</div>`).join('') : '<div style="color:var(--mut);font-size:12px">(todo 없음)</div>';
+  // Tab 2: Workspace
+  $('todos').innerHTML = todos.length ? todos.map(t=>`<div class="todo ${t.done?'done':''}">${t.done?'☑':'☐'} ${esc(t.text)}</div>`).join('') : '<div style="color:var(--mut);font-size:11.5px">(todo 없음)</div>';
   const sc = s.scratch || {};
   $('ledger').textContent = `plan=${sc.plan?'O':'X'} hyp=${(sc.hypotheses||[]).length} ev=${(sc.evidence||[]).length} ver=${(sc.verifications||[]).length} ref=${(sc.reflections||[]).length}`;
   $('answer').textContent = s.last_error ? ('ERROR: '+s.last_error) : (s.last_answer || '(대기 중)');
 
-  const x = s.stats || {};
+  // Tab 3: Analytics
+  const eff = s.efficiency || {};
   const lr = s.learning || {};
   const kpis = [
-    ['Tool Calls', x.tool_calls||0, `1st-try ${x.first_try_rate||0}% / err ${x.failures||0}`],
-    ['Tokens', `${(x.prompt_tokens||0)+(x.completion_tokens||0)}`, `in ${x.prompt_tokens||0} / out ${x.completion_tokens||0}`],
-    ['Mask / Compact', `${x.mask_events||0} / ${x.compactions||0}`, `saved ${x.mask_saved_chars||0}B · dedup ${x.dedup_hits||0}`],
+    ['Tool Calls', x.tool_calls||0, `1st-try ${eff.first_try_rate||0}% · err ${x.failures||0}`],
+    ['Tokens', (x.prompt_tokens||0)+(x.completion_tokens||0), `in ${x.prompt_tokens||0} / out ${x.completion_tokens||0}`],
+    ['Mask / Compact', `${x.mask_events||0} / ${x.compactions||0}`, `saved ${eff.mask_saved_kb||0}KB · dedup ${x.dedup_hits||0}`],
     ['Gate / Critic', `${x.gate_rejections||0} / ${x.critic_rounds||0}`, `rev ${x.critic_revisions||0} · resume ${x.resumes||0}`],
-    ['SSH Mux / 1-shot', `${x.ssh_mux_calls||0} / ${x.ssh_oneshot_calls||0}`, `subagent ${x.subagent_runs||0} · probe ${x.subagent_probes||0}`],
-    ['Web / CDP', `${x.web_requests||0} / ${x.web_cdp_launches||0}`, `LTM ${lr.ltm_count||0} · RSI gen ${lr.rsi_generation||0}`],
+    ['SSH Mux Hit', `${eff.ssh_mux_hit_pct||0}%`, `mux ${x.ssh_mux_calls||0} / 1shot ${x.ssh_oneshot_calls||0}`],
+    ['Web Tier-1', `${eff.web_light_pct||0}%`, `req ${x.web_requests||0} · cdp ${x.web_cdp_launches||0}`],
+    ['RL / RSI / LTM', `gen ${lr.rsi_generation||0}`, `pass ${lr.pass_rate||0}% · LTM ${lr.ltm_count||0}`],
   ];
   $('kpis').innerHTML = kpis.map(([k,v,sub])=>`<div class="kpi"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(sub)}</div></div>`).join('');
 
-  const ctxTok = st.context_tokens || 0, nCtx = sv.n_ctx || 65536;
-  const pct = Math.min(100, Math.round(ctxTok * 100 / Math.max(1, nCtx)));
-  $('ctx-lbl').textContent = `${ctxTok} / ${nCtx} tok (${pct}%)`;
-  $('ctx-bar').style.width = pct + '%';
+  const nCtx = tel.n_ctx || sv.n_ctx || 65536;
+  const ctxNow = st.context_tokens || tel.ctx_used || 0;
+  $('ctx-lbl').textContent = `${ctxNow} / ${nCtx} tok (${Math.round(ctxNow*100/Math.max(1,nCtx))}%)`;
+  $('ch-ctx').innerHTML = svgArea(ser.agent_ctx, {h:102, max:nCtx, color:'#58a6ff', unit:' tok', guides:[
+    {v:nCtx*0.72, c:'#d29922', l:'mask 72%'},
+    {v:nCtx*0.88, c:'#f85149', l:'compact 88%'}
+  ]});
+  const tb = s.tool_breakdown || [];
+  $('lbl-tools').textContent = `${tb.length} tool(s)`;
+  $('ch-tools').innerHTML = svgHorizBars(tb);
+  $('lbl-rl').textContent = `ep ${lr.total_episodes||0} · pass ${lr.pass_rate||0}% · avg Q ${lr.avg_q??0}`;
+  $('ch-rl').innerHTML = svgArea(lr.reward_series||[], {h:98, min:-1, max:1, dec:2, color:'#3fb950', guides:[{v:0,c:'#8b949e',l:'0.0'}]});
 
+  const rt = tel.recent_tasks || [];
+  $('recent-tasks').innerHTML = rt.length ? `<table><tr><th>#Task</th><th>Prefill</th><th>Gen</th><th>MTP</th><th>Sec</th></tr>` +
+    rt.slice(0,12).map(t=>`<tr><td>${t.task}</td><td>${t.pp_tokens??'-'} @ ${t.pp_tps??'-'}</td><td>${t.ev_tokens??'-'} @ ${t.ev_tps??'-'}</td><td>${t.draft_pct!=null?t.draft_pct+'%':'-'}</td><td>${t.total_s??'-'}</td></tr>`).join('') + `</table>`
+    : '<div style="color:var(--mut)">로그에서 완료된 작업 기록 없음</div>';
   $('rl-arms').innerHTML = (lr.arms||[]).length ? `<table><tr><th>Context</th><th>Tactic</th><th>N</th><th>Q</th></tr>` +
-    lr.arms.map(a=>`<tr><td>${esc(a.context)}</td><td>${esc(a.tactic)}</td><td>${a.n}</td><td>${a.q}</td></tr>`).join('') + `</table>` : '<div style="color:var(--mut)">아직 에피소드가 없습니다.</div>';
+    lr.arms.slice(0,8).map(a=>`<tr><td>${esc(a.context)}</td><td>${esc(a.tactic)}</td><td>${a.n}</td><td>${a.q}</td></tr>`).join('') + `</table>` : '<div style="color:var(--mut)">아직 에피소드가 없습니다.</div>';
   $('rl-epi').innerHTML = (lr.episodes||[]).length ? `<table><tr><th>Outcome</th><th>Q</th><th>Task</th></tr>` +
-    lr.episodes.slice(0,6).map(e=>`<tr><td>${esc(e.outcome)}</td><td>${e.q}</td><td>${esc(e.task)}</td></tr>`).join('') + `</table>` : '';
+    lr.episodes.slice(0,8).map(e=>`<tr><td>${esc(e.outcome)}</td><td>${e.q}</td><td>${esc(e.task)}</td></tr>`).join('') + `</table>` : '<div style="color:var(--mut)">에피소드 없음</div>';
   $('rsi-rules').innerHTML = (lr.rules||[]).length ? `<table><tr><th>ID</th><th>Fit</th><th>Rule</th></tr>` +
     lr.rules.map(r=>`<tr><td>${esc(r.id)}</td><td>${r.fitness}</td><td>${esc(r.rule)}</td></tr>`).join('') + `</table>` : '<div style="color:var(--mut)">활성 진화 규칙 없음</div>';
   if (s.doctor_text){ $('doc-out').style.display='block'; $('doc-out').textContent=s.doctor_text; }
   if (!settingsLoaded) renderSettings(s.settings||[], s.secret_status||{}, s.config_path||'');
 }
 
-async function startTask(force=false){
-  const prompt = $('prompt').value.trim(); if (!prompt) return;
+async function startTask(promptText, force=false){
+  const prompt = (promptText||'').trim(); if (!prompt) return;
   try {
     const r = await api('/api/task/start', {method:'POST', body:JSON.stringify({
       prompt, think:$('opt-think').value, mode:$('opt-mode').value, tier:$('opt-tier').value,
       adversarial:$('opt-adv').checked, keep_context:$('opt-keep').checked, force
     })});
-    if (r.conflict && confirm(r.error + '\n강제 실행할까요?')) return startTask(true);
+    if (r.conflict && confirm(r.error + '\n강제 실행할까요?')) return startTask(prompt, true);
     toast('작업 시작됨: ' + r.task_id);
   } catch(e){ toast(e.message, true); }
 }
-$('btn-start').onclick = ()=>startTask(false);
-$('prompt').onkeydown = e=>{ if((e.ctrlKey||e.metaKey)&&e.key==='Enter') startTask(false); };
+$('btn-start').onclick = ()=>startTask($('prompt').value, false);
+$('btn-qrun').onclick = ()=>{const v=$('qprompt').value; if(v.trim()){startTask(v,false);$('qprompt').value='';}};
+$('qprompt').onkeydown = e=>{if(e.key==='Enter'){const v=$('qprompt').value;if(v.trim()){startTask(v,false);$('qprompt').value='';}}};
+$('prompt').onkeydown = e=>{ if((e.ctrlKey||e.metaKey)&&e.key==='Enter') startTask($('prompt').value, false); };
 $('btn-cancel').onclick = async()=>{ try{ await api('/api/task/cancel',{method:'POST'}); toast('중지 요청됨'); }catch(e){ toast(e.message,true);} };
 $('btn-reset').onclick = async()=>{ try{ await api('/api/task/reset',{method:'POST'}); toast('대화 초기화 완료'); }catch(e){ toast(e.message,true);} };
+$('btn-pause').onclick = async()=>{ try{ const r=await api('/api/action/pause',{method:'POST'}); toast(r.paused?'일시정지':'재개'); }catch(e){ toast(e.message,true);} };
+$('sel-int').onchange = async()=>{ try{ await api('/api/action/interval',{method:'POST',body:JSON.stringify({interval_s:Number($('sel-int').value)})}); toast('주기 변경: '+$('sel-int').value+'s'); }catch(e){ toast(e.message,true);} };
+$('btn-rst-tel').onclick = async()=>{ try{ await api('/api/action/reset_telemetry',{method:'POST'}); toast('그래프 초기화 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-doctor').onclick = async()=>{ try{ toast('진단 중…'); await api('/api/action/doctor',{method:'POST'}); toast('진단 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-evolve').onclick = async()=>{ try{ toast('자기개선 실행 중…'); const r=await api('/api/action/evolve',{method:'POST'}); $('doc-out').style.display='block'; $('doc-out').textContent=JSON.stringify(r,null,2); toast('자기개선 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-mem').onclick = async()=>{
@@ -842,7 +2521,7 @@ def _open_gui_window(url: str) -> None:
     if exe:
         try:
             subprocess.Popen(
-                [exe, f"--app={url}", "--window-size=1180,780"],
+                [exe, f"--app={url}", "--window-size=1280,840"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 **harness._headless(),
             )
@@ -856,7 +2535,7 @@ def _open_gui_window(url: str) -> None:
 
 
 class HarnessGuiServer:
-    """Loopback-only authenticated HTTP/SSE server hosting the standalone GUI."""
+    """Loopback-only authenticated HTTP/SSE server hosting the unified GUI dashboard."""
 
     def __init__(self, ctrl: HarnessController, port: int = 0, token: str | None = None):
         self.ctrl = ctrl
@@ -921,7 +2600,7 @@ class HarnessGuiServer:
                             payload = json.dumps(parent.ctrl.get_state(), ensure_ascii=False)
                             self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                             self.wfile.flush()
-                            time.sleep(0.5)
+                            time.sleep(max(0.35, min(2.0, parent.ctrl.telemetry.interval_s * 0.5)))
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
                 self._json({"error": "not found"}, 404)
@@ -949,6 +2628,15 @@ class HarnessGuiServer:
                         return
                     if path == "/api/task/reset":
                         self._json(parent.ctrl.reset_context())
+                        return
+                    if path == "/api/action/reset_telemetry":
+                        self._json(parent.ctrl.reset_telemetry())
+                        return
+                    if path == "/api/action/pause":
+                        self._json(parent.ctrl.set_paused(data.get("paused")))
+                        return
+                    if path == "/api/action/interval":
+                        self._json(parent.ctrl.set_interval(float(data.get("interval_s", 1.0))))
                         return
                     if path == "/api/action/doctor":
                         self._json({"ok": True, "text": parent.ctrl.run_doctor()})
@@ -992,7 +2680,8 @@ class HarnessGuiServer:
             pass
 
 
-def serve_gui(cfg: dict, port: int = 0, open_browser: bool = True) -> int:
+def serve_gui(cfg: dict, port: int = 0, open_browser: bool = True, pid_file: str | None = None) -> int:
+    pf = _write_pidfile(pid_file)
     ctrl = HarnessController(cfg=cfg)
     srv = HarnessGuiServer(ctrl, port=port)
     print(f"qwen-llama-harness GUI v{harness.VERSION}: {srv.url}", flush=True)
@@ -1003,42 +2692,198 @@ def serve_gui(cfg: dict, port: int = 0, open_browser: bool = True) -> int:
     except KeyboardInterrupt:
         print("\nGUI stopped.")
     finally:
-        ctrl.cancel_task()
+        ctrl.close()
         srv.shutdown()
+        _remove_pidfile(pf)
     return 0
 
 
-# ---------- Cross-Platform Zero-Curses ANSI TUI ----------
-def _disp_width(text: str) -> int:
-    w = 0
-    for ch in text:
-        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-    return w
+# ---------- Unified 4-Tab Box-Drawn ANSI TUI ----------
+_THEMES = {
+    "color": {
+        "rst": "\x1b[0m",
+        "bg": "\x1b[48;5;233m",
+        "fg": "\x1b[38;5;252m",
+        "mid": "\x1b[38;5;245m",
+        "dim": "\x1b[38;5;241m",
+        "faint": "\x1b[38;5;238m",
+        "border": "\x1b[38;5;67m",
+        "title": "\x1b[1;38;5;117m",
+        "bold": "\x1b[1m",
+        "rev": "\x1b[7m",
+        "ok": "\x1b[38;5;78m",
+        "warn": "\x1b[38;5;214m",
+        "err": "\x1b[38;5;203m",
+        "pur": "\x1b[38;5;177m",
+        "cyan": "\x1b[38;5;81m",
+        "hdr": "\x1b[1;48;5;24;38;5;231m",
+    },
+    "mono": {
+        "rst": "\x1b[0m",
+        "bg": "\x1b[48;5;16m",
+        "fg": "\x1b[38;5;248m",
+        "mid": "\x1b[38;5;243m",
+        "dim": "\x1b[38;5;239m",
+        "faint": "\x1b[38;5;236m",
+        "border": "\x1b[38;5;236m",
+        "title": "\x1b[1;38;5;248m",
+        "bold": "\x1b[1m",
+        "rev": "\x1b[7m",
+        "ok": "\x1b[38;5;248m",
+        "warn": "\x1b[38;5;248m",
+        "err": "\x1b[1;38;5;252m",
+        "pur": "\x1b[38;5;243m",
+        "cyan": "\x1b[38;5;248m",
+        "hdr": "\x1b[1;7m",
+    },
+    "plain": {k: "" for k in (
+        "rst", "bg", "fg", "mid", "dim", "faint", "border", "title",
+        "bold", "rev", "ok", "warn", "err", "pur", "cyan", "hdr",
+    )},
+}
 
 
-def _fit_width(text: str, width: int) -> str:
-    clean = str(text).replace("\r", " ").replace("\n", " ")
-    out = []
-    w = 0
-    for ch in clean:
-        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        if w + cw > width:
-            break
-        out.append(ch)
-        w += cw
-    return "".join(out) + (" " * max(0, width - w))
+def _sty(text: str, pal: dict, *keys: str) -> str:
+    if not pal["rst"] or not keys:
+        return text
+    codes = "".join(pal[k] for k in keys if pal.get(k))
+    return f"{codes}{text}{pal['rst']}{pal['bg']}{pal['fg']}" if codes else text
+
+
+def _bar(pct: float | None, width: int, pal: dict, fill_key: str = "ok") -> str:
+    w = max(1, width)
+    p = 0.0 if pct is None else max(0.0, min(100.0, float(pct)))
+    filled = int(round(p / 100.0 * w))
+    return _sty("█" * filled, pal, fill_key) + _sty("░" * (w - filled), pal, "faint")
+
+
+def _horiz_bar(val: float, vmax: float, width: int, pal: dict, fill_key: str = "cyan") -> str:
+    w = max(1, width)
+    hi = vmax if vmax > 0 else 1.0
+    filled = int(round(max(0.0, min(1.0, val / hi)) * w))
+    return _sty("█" * filled, pal, fill_key) + _sty("░" * (w - filled), pal, "faint")
+
+
+class _Panel:
+    def __init__(self, title: str, width: int, pal: dict):
+        self.title = title
+        self.width = max(12, width)
+        self.inner = self.width - 4
+        self.pal = pal
+        self.rows: list[tuple[str, int]] = []
+
+    def add(self, styled: str, plain_width: int | None = None) -> None:
+        pw = plain_width if plain_width is not None else _disp_width(_strip_ansi(styled))
+        self.rows.append((styled, pw))
+
+    def text(self, plain: str, color_key: str = "fg") -> None:
+        self.add(_sty(_fit_width(plain, self.inner), self.pal, color_key), self.inner)
+
+    def kv(self, label: str, value: str, label_w: int = 12, val_key: str = "fg") -> None:
+        avail = max(4, self.inner - label_w)
+        parts: list[str] = []
+        cur = ""
+        for seg in str(value).split(" · "):
+            cand = seg if not cur else f"{cur} · {seg}"
+            if _disp_width(cand) <= avail or not cur:
+                cur = cand
+            else:
+                parts.append(cur)
+                cur = seg
+        parts.append(cur)
+        for i, row in enumerate(parts):
+            lab = label if i == 0 else ""
+            cl = _clip(row, avail)
+            st = _sty(_fit_width(lab, label_w), self.pal, "dim") + _sty(cl, self.pal, val_key)
+            self.add(st, label_w + _disp_width(cl))
+
+    def render(self, height: int) -> list[str]:
+        h = max(3, height)
+        pal = self.pal
+        t_str = f" {self.title} "
+        t_clipped = _clip(t_str, max(1, self.width - 4))
+        rem = max(0, self.width - 3 - _disp_width(t_clipped))
+        top = _sty("┌─", pal, "border") + _sty(t_clipped, pal, "title") + _sty("─" * rem + "┐", pal, "border")
+        out = [top]
+        body = self.rows[:h - 2]
+        for styled, pw in body:
+            out.append(_sty("│", pal, "border") + " " + styled + (" " * max(0, self.inner - pw)) + " " + _sty("│", pal, "border"))
+        for _ in range(h - 2 - len(body)):
+            out.append(_sty("│", pal, "border") + (" " * (self.width - 2)) + _sty("│", pal, "border"))
+        out.append(_sty("└" + ("─" * (self.width - 2)) + "┘", pal, "border"))
+        return out
+
+
+_STREAM_KINDS = {
+    "think":  ("생각", "┆ ", "pur", "dim"),
+    "say":    ("출력", "▎ ", "warn", "fg"),
+    "cmd":    ("명령", "» ", "cyan", "fg"),
+    "result": ("결과", "← ", "ok", "mid"),
+    "peer":   ("PEER", "@ ", "rev", "mid"),
+    "sys":    ("시스", "· ", "dim", "dim"),
+}
+
+
+def _parse_stream_sections(text: str) -> list[tuple[str, str, str]]:
+    sections: list[tuple[str, str, str]] = []
+    kind, label, buf = "say", "", []
+
+    def flush():
+        body = "\n".join(buf).strip("\n")
+        if body.strip() or label:
+            sections.append((kind, label, body))
+
+    for line in text.split("\n"):
+        m = _EVENT_HDR_RE.match(line)
+        if m:
+            flush()
+            kind, label, buf = m.group(1), (m.group(2) or "").strip(), []
+        elif line.startswith("# task") or line.startswith("# qwen-"):
+            flush()
+            kind, label, buf = "peer", line[2:].strip(), []
+        elif line.startswith("tool ") and kind != "cmd":
+            flush()
+            kind, label, buf = "cmd", "", [line[5:]]
+        else:
+            buf.append(line)
+    flush()
+    return sections
+
+
+def _stream_rows(sections: list[tuple[str, str, str]], inner: int, pal: dict) -> list[tuple[str, int]]:
+    rows: list[tuple[str, int]] = []
+    body_w = max(4, inner - 2)
+    for idx, (kind, label, body) in enumerate(sections):
+        tag, prefix, tag_k, body_k = _STREAM_KINDS.get(kind, _STREAM_KINDS["say"])
+        if kind == "result" and label.upper().startswith("ERR"):
+            tag_k = "err"
+        head = f"[{tag}]" + (f" {label}" if label else "")
+        rows.append((_sty(_fit_width(harness._redact(head), inner), pal, tag_k), inner))
+        wrapped = []
+        for ln in _wrap_text(harness._redact(body), body_w):
+            wrapped.append((_sty(prefix, pal, "faint") + _sty(_fit_width(ln, body_w), pal, body_k), inner))
+        is_last = idx == len(sections) - 1
+        if not is_last and len(wrapped) > 4:
+            folded = len(wrapped) - 3
+            rows.extend(wrapped[:2])
+            rows.append((_sty(_fit_width(f"  … {folded}줄 접음", inner), pal, "faint"), inner))
+            rows.append(wrapped[-1])
+        else:
+            rows.extend(wrapped)
+    return rows
 
 
 class TuiState:
-    def __init__(self, think: str = "high", mode: str = "strict"):
-        self.tab = 0  # 0=Workspace, 1=Statistics, 2=Settings
+    def __init__(self, think: str = "high", mode: str = "strict", tab: int = 0, theme: str = "color"):
+        self.tab = tab  # 0=Live Dash, 1=Workspace, 2=Statistics, 3=Settings
+        self.theme = theme if theme in _THEMES else "color"
         self.scroll = 0
         self.sel_setting = 0
         self.pending_edits: dict[str, object] = {}
         self.think = think
         self.mode = mode
         self.notice = ""
-        self.input_mode: str | None = None  # None | "prompt" | "setting"
+        self.input_mode: str | None = None  # None | "prompt" | "setting" | "memory"
         self.input_buf = ""
         self.input_key = ""
 
@@ -1049,121 +2894,500 @@ def _setting_value(ctrl: HarnessController, ts: TuiState, path: str):
     return _get_nested(ctrl.cfg, path, "")
 
 
-def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 100, height: int = 28) -> str:
-    w = max(60, width)
-    h = max(16, height)
+def _panel_stream(ctrl: HarnessController, ts: TuiState, width: int, height: int, pal: dict) -> list[str]:
+    age = ctrl._live_age
+    if ctrl._live_raw and age is not None and age < 15:
+        title = "STREAM · live"
+    elif ctrl._live_raw and age is not None:
+        title = f"STREAM · {_fmt_dur(age)} ago"
+    else:
+        title = "STREAM"
+    p = _Panel(title, width, pal)
+    inner_h = max(1, height - 2)
+    if inner_h >= 6 and ctrl._live_raw:
+        p.add(_sty(_fit_width("생각┆ 출력▎ 명령» 결과← PEER@  (n:Task /:Mem j/k:Scroll)", p.inner), pal, "faint"), p.inner)
+        inner_h -= 1
+    if ctrl._live_raw:
+        rows = _stream_rows(_parse_stream_sections(ctrl._live_raw.rstrip("\n")), p.inner, pal)
+    else:
+        evs = list(ctrl._events)
+        rows = []
+        for e in evs:
+            rows.append((_sty(_fit_width(f"@@{e['kind']} {e['label']}", p.inner), pal, "cyan"), p.inner))
+            for bl in str(e.get("body") or "").splitlines()[:2]:
+                rows.append((_sty(_fit_width("  " + bl, p.inner), pal, "mid"), p.inner))
+        if not rows:
+            rows = [(_sty(_fit_width("(대기 중 — 'n' 작업 실행 / live-output 자동 표시)", p.inner), pal, "mid"), p.inner)]
+    end_idx = max(0, len(rows) - ts.scroll)
+    start_idx = max(0, end_idx - inner_h)
+    for st, pw in rows[start_idx:end_idx]:
+        p.add(st, pw)
+    return p.render(height)
+
+
+def _panel_agent(s: dict, width: int, height: int, pal: dict) -> list[str]:
+    p = _Panel("AGENT · qwen harness", width, pal)
+    st = s["status"]
+    todos = s["todos"]
+    x = s["stats"]
+    if not st or (not st.get("task_id") and st.get("phase") == "idle" and not x.get("tool_calls")):
+        p.text("하네스 대기 중 (작업 시작 시 표시)", "mid")
+        return p.render(height)
+    title = str(st.get("title") or "").replace("\n", " ")[:56]
+    p.kv("작업", f"#{st.get('task_id')} {title}")
+    tier = f" · {st['step_tier']}" if st.get("step_tier") else ""
+    p.kv("단계", f"{st.get('phase')} · step {st.get('step',0)}/{st.get('max_steps',0)}{tier} · {_fmt_dur(st.get('elapsed_s'))}")
+    if todos:
+        done = sum(1 for t in todos if t.get("done"))
+        cur = next((str(t.get("text") or "") for t in todos if not t.get("done")), "완료")
+        p.kv("todo", f"{done}/{len(todos)} · {cur[:46]}")
+    sc = s.get("scratch") or {}
+    p.kv("원장/도구", f"P:{'O' if sc.get('plan') else 'X'} H:{len(sc.get('hypotheses') or [])} E:{len(sc.get('evidence') or [])} V:{len(sc.get('verifications') or [])} · call {x.get('tool_calls',0)} err {x.get('failures',0)}")
+    p.kv("토큰/압축", f"{_fmt_int(x.get('prompt_tokens'))}+{_fmt_int(x.get('completion_tokens'))} · mask {x.get('mask_events',0)} cmp {x.get('compactions',0)}")
+    for item in (st.get("recent_tools") or [])[-3:]:
+        mark = "ok" if item.get("ok") else "ERR"
+        ck = "mid" if item.get("ok") else "err"
+        p.text(f"{item.get('at','')} {item.get('tool')} [{mark}] {str(item.get('summary',''))[:50]}", ck)
+    return p.render(height)
+
+
+def _panel_slot(tel: dict, width: int, height: int, pal: dict) -> list[str]:
+    p = _Panel("SLOT / KV CACHE", width, pal)
+    if not tel.get("online"):
+        p.text(f"오프라인 ({tel.get('error') or 'no connection'})", "mid")
+        return p.render(height)
+    slot = tel.get("slot") or {}
+    params = slot.get("params") or {}
+    state = "생성 중" if slot.get("processing") else "대기"
+    p.kv("상태", f"{state} · task {slot.get('task')} · 경과 {_fmt_dur(tel.get('elapsed_s'))}")
+    kv_s = f" · KV hit {tel['kv_hit_pct']:.1f}%" if tel.get("kv_hit_pct") is not None else ""
+    p.kv("프롬프트", f"{_fmt_int(slot.get('prompt'))} tok (처리 {_fmt_int(slot.get('processed'))} · 캐시 {_fmt_int(slot.get('cache'))}){kv_s}")
+    rem = slot.get("remain")
+    p.kv("생성", f"{_fmt_int(slot.get('decoded'))} tok" + (f" · 남음 {_fmt_int(rem)}" if rem is not None and rem >= 0 else ""))
+    if tel.get("n_ctx"):
+        pct = float(tel.get("ctx_pct") or 0.0)
+        bw = max(8, p.inner - 12 - 22)
+        p.add(
+            _sty(_fit_width("컨텍스트", 12), pal, "dim")
+            + _bar(pct, bw, pal, "warn" if pct >= 72 else "ok")
+            + _sty(f" {pct:4.1f}% {_fmt_int(tel.get('ctx_used'))}/{_fmt_int(tel['n_ctx'])}", pal, "mid"),
+        )
+    samp = []
+    for lb, k, fmt in (("temp", "temperature", "{:.2f}"), ("top_p", "top_p", "{:.2f}"), ("top_k", "top_k", "{:.0f}")):
+        if params.get(k) is not None:
+            samp.append(f"{lb} {fmt.format(params[k])}")
+    if params.get("n_predict") is not None:
+        samp.append(f"max {_fmt_int(params['n_predict'])}")
+    if samp:
+        p.kv("샘플링", " · ".join(samp))
+    return p.render(height)
+
+
+def _panel_last_llm(tel: dict, width: int, height: int, pal: dict) -> list[str]:
+    p = _Panel("LAST LLM / MTP", width, pal)
+    lt = tel.get("last_task") or {}
+    ses = tel.get("session") or {}
+    if lt.get("pp_tps") is not None or lt.get("ev_tps") is not None:
+        p.kv("프롬프트", f"{(lt.get('pp_tps') or 0):.0f} t/s ({_fmt_int(lt.get('pp_tokens'))} tok · {(lt.get('pp_ms') or 0)/1000:.2f}s)")
+        p.kv("생성 평가", f"{(lt.get('ev_tps') or 0):.1f} t/s ({_fmt_int(lt.get('ev_tokens'))} tok · {(lt.get('ev_ms') or 0)/1000:.2f}s)")
+    if lt.get("total_ms") is not None:
+        p.kv("총 시간", f"{lt['total_ms']/1000:.2f}s ({_fmt_int(lt.get('total_tokens'))} tok)")
+    if lt.get("draft_acc") is not None:
+        p.kv("MTP draft", f"{lt['draft_acc']*100:.1f}% ({_fmt_int(lt.get('draft_ok'))}/{_fmt_int(lt.get('draft_gen'))} · mean {lt.get('draft_mean',0):.2f})")
+    if lt.get("graphs_reused") is not None:
+        p.kv("그래프", f"재사용 {_fmt_int(lt['graphs_reused'])} · realloc {_fmt_int(lt.get('reallocs'))}")
+    acc_avg = ses.get("accept_avg_pct")
+    p.kv("세션", f"{ses.get('tasks_done',0)}건 · {_fmt_int(ses.get('tokens_done'))} tok" + (f" · MTP {acc_avg:.1f}%" if acc_avg is not None else "") + f" · {_fmt_dur(ses.get('uptime_s'))}")
+    if tel.get("n_params"):
+        p.kv("모델", f"{tel['n_params']/1e9:.1f}B" + (f" · {_fmt_gb(tel.get('model_size'))}" if tel.get("model_size") else ""))
+    return p.render(height)
+
+
+def _panel_throughput(tel: dict, width: int, height: int, pal: dict) -> list[str]:
+    p = _Panel("THROUGHPUT · 생성/프롬프트 t/s", width, pal)
+    ser = tel.get("series") or {}
+    tg_st = (tel.get("stats") or {}).get("tg") or {}
+    graph_rows = max(2, height - 5)
+    vmax = max(50.0, float(tel.get("tg_max") or 0.0) * 1.15)
+    gw = max(8, p.inner - 5)
+    graph, hi = _area_graph(ser.get("tg") or [], gw, graph_rows, vmax=vmax)
+    for i, ln in enumerate(graph):
+        lb = f"{hi:4.0f}" if i == 0 else ("    " if i < graph_rows - 1 else "   0")
+        p.add(_sty(ln, pal, "cyan") + " " + _sty(lb, pal, "dim"), gw + 5)
+    now_s = f"{tel['tg_show']:.1f}" if tel.get("tg_show") is not None else "-"
+    avg_s = f"{tg_st['avg']:.1f}" if tg_st.get("avg") is not None else "-"
+    p95_s = f"{tg_st['p95']:.1f}" if tg_st.get("p95") is not None else "-"
+    p.kv("now/avg/p95/max", f"{now_s} / {avg_s} / {p95_s} / {tel.get('tg_max',0):.1f} t/s", label_w=16)
+    pp_now = f"{tel['pp_inst']:.0f}" if tel.get("pp_inst") is not None else "-"
+    pw = max(6, p.inner - 24)
+    p.add(_sty(_fit_width(f"pp {pp_now:>4} t/s ", 13), pal, "dim") + _sty(_spark(ser.get("pp") or [], pw), pal, "ok"), 13 + pw)
+    return p.render(height)
+
+
+def _panel_kv_mtp_trends(tel: dict, width: int, height: int, pal: dict) -> list[str]:
+    p = _Panel("KV CACHE · MTP · CTX 트렌드", width, pal)
+    ser = tel.get("series") or {}
+    lw = 10
+    sw = max(8, p.inner - lw - 13)
+    kv_now = tel.get("kv_hit_pct")
+    kv_avg = ((tel.get("stats") or {}).get("kv_hit") or {}).get("avg")
+    kv_s = f" {(kv_now if kv_now is not None else 0):4.1f}%/{(kv_avg if kv_avg is not None else 0):.0f}%"
+    p.add(
+        _sty(_fit_width("KV hit", lw), pal, "dim")
+        + _sty(_spark(ser.get("kv_hit") or [], sw, vmax=100.0), pal, "cyan")
+        + _sty(kv_s, pal, "mid"),
+    )
+    ses = tel.get("session") or {}
+    mtp_now = ses.get("accept_avg_pct")
+    if height >= 4:
+        p.add(
+            _sty(_fit_width("MTP acc", lw), pal, "dim")
+            + _sty(_spark(ser.get("draft_acc") or [], sw, vmax=100.0), pal, "pur")
+            + _sty(f" {(mtp_now if mtp_now is not None else 0):4.1f}%", pal, "mid"),
+        )
+    if height >= 5:
+        ctx_now = float(tel.get("ctx_pct") or 0.0)
+        p.add(
+            _sty(_fit_width("CTX occ", lw), pal, "dim")
+            + _sty(_spark(ser.get("ctx_pct") or [], sw, vmax=100.0), pal, "warn" if ctx_now >= 72 else "ok")
+            + _sty(f" {ctx_now:4.1f}%", pal, "mid"),
+        )
+    return p.render(height)
+
+
+def _panel_gpu(tel: dict, width: int, height: int, pal: dict) -> list[str]:
+    p = _Panel("GPU / VRAM", width, pal)
+    sysi = tel.get("sys") or {}
+    ser = tel.get("series") or {}
+    lw = 10
+    bw = max(8, p.inner - lw - 5)
+    util = sysi.get("gpu_util")
+    p.add(_sty(_fit_width("llama GPU", lw), pal, "dim") + _bar(util, bw, pal, "warn") + _sty(f" {util:3.0f}%" if util is not None else "   -", pal, "fg"))
+    gr = max(1, height - 6)
+    graph, _ = _area_graph(ser.get("gpu") or [], bw, gr, vmax=100.0)
+    for ln in graph:
+        p.add((" " * lw) + _sty(ln, pal, "warn"), lw + bw)
+    if sysi.get("vram_ded") is not None and sysi.get("vram_total"):
+        pct = min(100.0, sysi["vram_ded"] * 100.0 / sysi["vram_total"])
+        p.add(_sty(_fit_width("VRAM", lw), pal, "dim") + _bar(pct, bw, pal, "err" if pct >= 90 else "cyan") + _sty(f" {pct:3.0f}%", pal, "fg"))
+        p.kv("", f"{_fmt_gb(sysi['vram_ded'])}/{_fmt_gb(sysi['vram_total'])} 전용" + (f" · 공유 {_fmt_gb(sysi['vram_shared'])}" if sysi.get("vram_shared") is not None else ""), label_w=lw)
+    temp_s = f"{sysi['gpu_temp']:.0f}°C" if sysi.get("gpu_temp") is not None else "n/a"
+    extra = []
+    if sysi.get("gpu_power") is not None:
+        extra.append(f"{sysi['gpu_power']:.0f}W")
+    if sysi.get("gpu_fan") is not None:
+        extra.append(f"{sysi['gpu_fan']:.0f}rpm")
+    p.kv("온도", temp_s + (" · " + " · ".join(extra) if extra else "") + (f" ({sysi.get('temp_note')})" if sysi.get("gpu_temp") is None and sysi.get("temp_note") else ""), label_w=lw)
+    return p.render(height)
+
+
+def _panel_cpu_ram(tel: dict, width: int, height: int, pal: dict) -> list[str]:
+    p = _Panel("CPU / CORES / RAM / IO", width, pal)
+    sysi = tel.get("sys") or {}
+    ser = tel.get("series") or {}
+    lw = 10
+    bw = max(8, p.inner - lw - 5)
+    ct = sysi.get("cpu_total")
+    p.add(_sty(_fit_width("CPU 전체", lw), pal, "dim") + _bar(ct, bw, pal, "ok") + _sty(f" {ct:3.0f}%" if ct is not None else "   -", pal, "fg"))
+    inner_h = max(1, height - 2)
+    cores = sysi.get("cores") or []
+    if cores:
+        rows = 2 if inner_h >= 10 else 1
+        per = max(1, (len(cores) + rows - 1) // rows)
+        cell = max(2, (bw - (per - 1)) // per)
+        rem = max(0, bw - (cell * per + per - 1))
+        gaps = [1 + (1 if i < rem else 0) for i in range(max(0, per - 1))]
+        for r in range(rows):
+            chunk = cores[r * per:(r + 1) * per]
+            if not chunk:
+                continue
+            row_s = _sty(_fit_width("코어" if r == 0 else "", lw), pal, "dim")
+            row_w = lw
+            for i, cv in enumerate(chunk):
+                if i:
+                    g = gaps[i - 1]
+                    row_s += " " * g
+                    row_w += g
+                row_s += _bar(cv, cell, pal, "ok")
+                row_w += cell
+            p.add(row_s, row_w)
+    if inner_h >= 9:
+        p.add(_sty(_fit_width("CPU 기록", lw), pal, "dim") + _sty(_spark(ser.get("cpu") or [], bw, vmax=100.0), pal, "ok"), lw + bw)
+    l_cpu = f"{sysi['llama_cpu']:.0f}%" if sysi.get("llama_cpu") is not None else "-"
+    p.kv("llama", f"CPU {l_cpu}" + (f" · pid {sysi['llama_pid']}" if sysi.get("llama_pid") else "") + (f" · {_fmt_dur(sysi.get('llama_elapsed'))}" if sysi.get("llama_elapsed") else ""), label_w=lw)
+    if sysi.get("ram_total"):
+        used = sysi["ram_total"] - (sysi.get("ram_avail") or 0.0)
+        pct = min(100.0, used * 100.0 / sysi["ram_total"])
+        p.add(_sty(_fit_width("RAM", lw), pal, "dim") + _bar(pct, bw, pal, "err" if pct >= 92 else "cyan") + _sty(f" {pct:3.0f}%", pal, "fg"))
+        p.kv("", f"{_fmt_gb(used)}/{_fmt_gb(sysi['ram_total'])} · 여유 {_fmt_gb(sysi.get('ram_avail'))}" + (f" · 커밋 {sysi['committed_pct']:.0f}%" if sysi.get("committed_pct") is not None else ""), label_w=lw)
+    if sysi.get("llama_ws") is not None:
+        p.kv("llama 메모리", f"WS {_fmt_gb(sysi['llama_ws'])}" + (f" · Priv {_fmt_gb(sysi['llama_private'])}" if sysi.get("llama_private") is not None else ""), label_w=lw)
+    io_parts = []
+    if sysi.get("disk_r") is not None:
+        io_parts.append(f"R {_fmt_rate(sysi['disk_r'])} W {_fmt_rate(sysi.get('disk_w'))}")
+    if sysi.get("net_bps") is not None:
+        io_parts.append(f"Net {_fmt_rate(sysi['net_bps'])}")
+    if io_parts:
+        p.kv("IO", " · ".join(io_parts), label_w=lw)
+    return p.render(height)
+
+
+def _render_compact_dash(s: dict, width: int, height: int, pal: dict) -> list[str]:
+    tel = s.get("telemetry") or {}
+    slot = tel.get("slot") or {}
+    sysi = tel.get("sys") or {}
+    ser = tel.get("series") or {}
+    lines: list[str] = []
+    tg = f"{tel['tg_show']:.1f} t/s" if tel.get("tg_show") is not None else "-"
+    lines.append(_sty(_fit_width(f"{'BUSY' if slot.get('processing') else 'IDLE'} · task {slot.get('task')} · {tg} · KV {tel.get('kv_hit_pct') or '-'}%", width), pal, "fg"))
+    lines.append(_sty(_fit_width(f"prompt {_fmt_int(slot.get('prompt'))} · dec {_fmt_int(slot.get('decoded'))} tok · ctx {tel.get('ctx_pct') or 0:.0f}%", width), pal, "mid"))
+    lines.append(_sty(_spark(ser.get("tg") or [], width), pal, "cyan"))
+    lines.append(_sty(_fit_width(f"GPU {sysi.get('gpu_util') or '-'}% · VRAM {_fmt_gb(sysi.get('vram_ded'))} · CPU {sysi.get('cpu_total') or '-'}%", width), pal, "mid"))
+    return lines[:max(1, height)]
+
+
+def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, height: int = 36,
+                     plain: bool = False) -> str:
+    w = max(60, int(width))
+    h = max(18, int(height))
+    pal = _THEMES["plain"] if plain else _THEMES.get(ts.theme, _THEMES["color"])
     s = ctrl.get_state(probe=False)
+    tel = s.get("telemetry") or {}
     sv = s["server"]
     st = s["status"]
+    slot = tel.get("slot") or {}
+    online = bool(tel.get("online") or sv.get("healthy"))
     lines: list[str] = []
 
-    tabs = ["[1] Workspace", "[2] Statistics", "[3] Settings"]
-    tab_bar = "  ".join(f"\x1b[7m {t} \x1b[0m" if i == ts.tab else f" {t} " for i, t in enumerate(tabs))
-    hdr_info = (
-        f" qwen-harness v{s['version']} | {sv.get('model') or 'offline'} "
-        f"| ctx={sv.get('n_ctx') or '?'} | {st.get('state')}/{st.get('phase')} "
-        f"| step {st.get('step',0)}/{st.get('max_steps',0)} "
-        f"| think={ts.think} mode={ts.mode}"
-    )
-    lines.append("\x1b[1;44;37m" + _fit_width(hdr_info, w) + "\x1b[0m")
-    lines.append(tab_bar + "\x1b[K")
-    lines.append("-" * w)
-
-    body_h = h - 5
-    if ts.tab == 0:
-        lw = max(32, (w * 58) // 100)
-        rw = w - lw - 3
-        evs = s["events"]
-        ev_rows: list[str] = []
-        for e in evs:
-            ev_rows.append(f"@@{e['kind']} {e['label']}")
-            for bl in str(e.get("body") or "").splitlines()[:3]:
-                ev_rows.append("  " + bl)
-        if not ev_rows:
-            ev_rows = ["(no events yet — press 'n' to run a standalone task)"]
-        end_idx = max(0, len(ev_rows) - ts.scroll)
-        start_idx = max(0, end_idx - body_h)
-        vis_ev = ev_rows[start_idx:end_idx]
-
-        right_rows: list[str] = ["[Todos]"]
-        for t in (s["todos"] or [])[:8]:
-            right_rows.append(f"{'[x]' if t.get('done') else '[ ]'} {t.get('text','')}")
-        if not s["todos"]:
-            right_rows.append("(none)")
-        sc = s["scratch"] or {}
-        right_rows.append("")
-        right_rows.append("[Ledger]")
-        right_rows.append(f"plan={'O' if sc.get('plan') else 'X'} hyp={len(sc.get('hypotheses') or [])} ev={len(sc.get('evidence') or [])} ver={len(sc.get('verifications') or [])} ref={len(sc.get('reflections') or [])}")
-        right_rows.append("")
-        right_rows.append("[Latest Answer]")
-        ans = s["last_error"] or s["last_answer"] or "(idle)"
-        for al in ans.splitlines()[:10]:
-            right_rows.append(al)
-
-        for i in range(body_h):
-            left = _fit_width(vis_ev[i] if i < len(vis_ev) else "", lw)
-            right = _fit_width(right_rows[i] if i < len(right_rows) else "", rw)
-            lines.append(f"{left} | {right}")
-    elif ts.tab == 1:
-        x = s["stats"]
-        lr = s["learning"]
-        sec_lines = [
-            f"=== Execution & Tool Stats ===",
-            f"  Tool Calls:   {x.get('tool_calls',0)}  (1st-try {x.get('first_try_rate',0)}% | retry {x.get('retry_ok',0)} | err {x.get('failures',0)} | parse {x.get('parse_failures',0)})",
-            f"  Tokens:       prompt={x.get('prompt_tokens',0)}  completion={x.get('completion_tokens',0)}  ctx_now={st.get('context_tokens',0)}/{sv.get('n_ctx') or '?'}",
-            f"  Context Mgmt: mask={x.get('mask_events',0)} ({x.get('mask_saved_chars',0)}B saved)  compact={x.get('compactions',0)}  dedup={x.get('dedup_hits',0)}",
-            f"  Quality/Flow: gate_rej={x.get('gate_rejections',0)}  critic={x.get('critic_rounds',0)} (rev {x.get('critic_revisions',0)})  resumes={x.get('resumes',0)}/{x.get('auto_resumes',0)}",
-            f"  Infra:        ssh_mux={x.get('ssh_mux_calls',0)}  ssh_1shot={x.get('ssh_oneshot_calls',0)}  web={x.get('web_requests',0)}  cdp={x.get('web_cdp_launches',0)}  sub={x.get('subagent_runs',0)}  probe={x.get('subagent_probes',0)}",
-            "",
-            f"=== Internal RL (episodes={lr.get('total_episodes',0)}, memrl={lr.get('episodic_count',0)}) ===",
-        ]
-        for a in (lr.get("arms") or [])[:6]:
-            sec_lines.append(f"  {a['context']:<14} {a['tactic']:<20} n={a['n']:<3} Q={a['q']:+.3f}")
-        if not lr.get("arms"):
-            sec_lines.append("  (no RL episodes yet)")
-        sec_lines.append("")
-        sec_lines.append(f"=== RSI & Long-Term Memory (gen={lr.get('rsi_generation',0)}, rules={len(lr.get('rules') or [])}, LTM={lr.get('ltm_count',0)}) ===")
-        for r in (lr.get("rules") or [])[:5]:
-            sec_lines.append(f"  [{r['id']} fit={r['fitness']:+.2f}] {r['rule']}")
-        if s.get("doctor_text"):
-            sec_lines.append("")
-            sec_lines.append("=== Last Doctor ===")
-            for dl in s["doctor_text"].splitlines()[:6]:
-                sec_lines.append("  " + dl)
-        for i in range(body_h):
-            lines.append(_fit_width(sec_lines[i] if i < len(sec_lines) else "", w))
+    # Header line
+    clock = time.strftime("%H:%M:%S")
+    if not online:
+        badge_txt = " OFFLINE "
+        badge = _sty(badge_txt, pal, "rev", "err")
+    elif s["running"]:
+        badge_txt = " AGENT RUN "
+        badge = _sty(badge_txt, pal, "rev", "warn")
+    elif slot.get("processing"):
+        badge_txt = " PROCESSING "
+        badge = _sty(badge_txt, pal, "rev", "ok")
     else:
-        rows = SETTINGS_SCHEMA
-        start_idx = max(0, min(ts.sel_setting - body_h // 2, max(0, len(rows) - body_h)))
+        badge_txt = " IDLE "
+        badge = _sty(badge_txt, pal, "bold")
+    model = tel.get("model") or sv.get("model") or "offline"
+    meta_parts = []
+    if tel.get("ftype"):
+        meta_parts.append(str(tel["ftype"]))
+    n_ctx = tel.get("n_ctx") or sv.get("n_ctx")
+    if n_ctx:
+        meta_parts.append(f"ctx {_fmt_int(n_ctx)}")
+    meta_parts.append(f"slots {tel.get('total_slots') or sv.get('total_slots') or 1}")
+    tg_txt = f"{tel['tg_show']:.1f} t/s" if tel.get("tg_show") is not None else "- t/s"
+    kv_txt = f"KV {tel['kv_hit_pct']:.0f}%" if tel.get("kv_hit_pct") is not None else "KV -"
+    hdr_left = f" QWEN-HARNESS · DASH v{s['version']}  {model}  {' · '.join(meta_parts)} "
+    hdr_right = f" {tg_txt} · {kv_txt} · {clock} "
+    gap = max(1, w - _disp_width(hdr_left) - _disp_width(badge_txt) - _disp_width(hdr_right))
+    lines.append(pal["hdr"] + _clip(hdr_left, w) + badge + (" " * gap) + _clip(hdr_right, max(0, w - _disp_width(hdr_left) - _disp_width(badge_txt))) + pal["rst"] + pal["bg"] + pal["fg"])
+
+    # Tab bar
+    tab_names = ("[1] Live Dash", "[2] Workspace", "[3] Statistics", "[4] Settings")
+    tb = " ".join(
+        _sty(f" {nm} ", pal, "rev", "bold") if i == ts.tab else _sty(f" {nm} ", pal, "dim")
+        for i, nm in enumerate(tab_names)
+    )
+    rss_s = f"RSS {s['rss_mb']:.0f}MB" if s.get("rss_mb") is not None else "RSS -"
+    paused_s = " [PAUSED]" if s.get("paused") else ""
+    tb_right = f"think={ts.think} mode={ts.mode} {ts.theme} {rss_s}{paused_s} "
+    tb_plain_l = sum(_disp_width(f" {nm} ") + 1 for nm in tab_names)
+    lines.append(tb + (" " * max(1, w - tb_plain_l - _disp_width(tb_right))) + _sty(tb_right, pal, "mid"))
+
+    body_h = h - 4  # header + tabs + sep + footer
+    lines.append(_sty("─" * w, pal, "border"))
+
+    if ts.tab == 0:
+        if w < 76 or body_h < 18:
+            lines.extend(_render_compact_dash(s, w, body_h, pal))
+        else:
+            lw = int(w * 0.54)
+            rw = w - lw - 1
+            slot_h = 7 if body_h >= 24 else 6
+            last_h = 8 if body_h >= 30 else 6
+            has_agent = bool(st.get("task_id") or (s.get("stats") or {}).get("tool_calls"))
+            agent_h = (9 if body_h >= 29 else 7) if has_agent else 4
+            out_h = body_h - slot_h - agent_h - last_h
+            if out_h < 7:
+                need = 7 - out_h
+                take_l = min(need, max(0, last_h - 5))
+                last_h -= take_l
+                need -= take_l
+                take_a = min(need, max(0, agent_h - 4))
+                agent_h -= take_a
+                out_h += take_l + take_a
+            cpu_h = max(8, min(12, body_h - 16))
+            kvm_h = 5 if body_h >= 28 else 4
+            gpu_h = max(6, min(10, (body_h - cpu_h - kvm_h) // 2))
+            thr_h = max(6, body_h - cpu_h - kvm_h - gpu_h)
+            if thr_h + kvm_h + gpu_h + cpu_h > body_h:
+                cpu_h = max(6, cpu_h - (thr_h + kvm_h + gpu_h + cpu_h - body_h))
+
+            left = (
+                _panel_stream(ctrl, ts, lw, out_h, pal)
+                + _panel_agent(s, lw, agent_h, pal)
+                + _panel_slot(tel, lw, slot_h, pal)
+                + _panel_last_llm(tel, lw, last_h, pal)
+            )
+            right = (
+                _panel_throughput(tel, rw, thr_h, pal)
+                + _panel_kv_mtp_trends(tel, rw, kvm_h, pal)
+                + _panel_gpu(tel, rw, gpu_h, pal)
+                + _panel_cpu_ram(tel, rw, cpu_h, pal)
+            )
+            for i in range(body_h):
+                l_ln = left[i] if i < len(left) else (" " * lw)
+                r_ln = right[i] if i < len(right) else (" " * rw)
+                lines.append(l_ln + " " + r_ln)
+    elif ts.tab == 1:
+        lw = max(34, int(w * 0.58))
+        rw = w - lw - 1
+        left = _panel_stream(ctrl, ts, lw, body_h, pal)
+        todo_h = max(6, min(12, body_h // 3))
+        ans_h = body_h - todo_h
+        tp = _Panel("TODOS / LEDGER", rw, pal)
+        for t in (s["todos"] or [])[:max(1, todo_h - 4)]:
+            tp.text(f"{'[x]' if t.get('done') else '[ ]'} {t.get('text','')}", "dim" if t.get("done") else "fg")
+        if not s["todos"]:
+            tp.text("(todo 없음)", "mid")
+        sc = s.get("scratch") or {}
+        tp.kv("원장", f"plan={'O' if sc.get('plan') else 'X'} hyp={len(sc.get('hypotheses') or [])} ev={len(sc.get('evidence') or [])} ver={len(sc.get('verifications') or [])} ref={len(sc.get('reflections') or [])}", label_w=6)
+        ap = _Panel("LATEST ANSWER / MEMORY", rw, pal)
+        if s.get("memory_result"):
+            ap.text("[Memory Search]", "cyan")
+            for ml in str(s["memory_result"]).splitlines()[:5]:
+                ap.text(ml, "mid")
+        ans = s["last_error"] or s["last_answer"] or "(idle)"
+        for al in _wrap_text(ans, ap.inner)[:max(1, ans_h - 4)]:
+            ap.text(al, "err" if s["last_error"] else "fg")
+        right = tp.render(todo_h) + ap.render(ans_h)
         for i in range(body_h):
+            lines.append((left[i] if i < len(left) else " " * lw) + " " + (right[i] if i < len(right) else " " * rw))
+    elif ts.tab == 2:
+        lw = max(36, int(w * 0.52))
+        rw = w - lw - 1
+        ser = tel.get("series") or {}
+        st_tel = tel.get("stats") or {}
+        inf_h = max(11, body_h - 10)
+        rt_h = body_h - inf_h
+        ip = _Panel("INFERENCE · MTP · KV GRAPHS", lw, pal)
+        tg_st = st_tel.get("tg") or {}
+        gw = max(8, ip.inner - 5)
+        gh = max(2, min(5, (inf_h - 8) // 2 + 2))
+        tg_max = max(50.0, float(tel.get("tg_max") or 0.0) * 1.15)
+        g_tg, hi_tg = _area_graph(ser.get("tg") or [], gw, gh, vmax=tg_max)
+        ip.text(f"Gen t/s  now={tg_st.get('now') or '-'} avg={tg_st.get('avg') or '-'} p50={tg_st.get('p50') or '-'} p95={tg_st.get('p95') or '-'} max={tg_st.get('max') or '-'}", "cyan")
+        for i, gl in enumerate(g_tg):
+            ip.add(_sty(gl, pal, "cyan") + " " + _sty(f"{hi_tg:4.0f}" if i == 0 else "    ", pal, "dim"), gw + 5)
+        sw = max(8, ip.inner - 13)
+        ip.add(_sty(_fit_width("Prefill t/s", 12), pal, "dim") + _sty(_spark(ser.get("pp") or [], sw), pal, "ok"))
+        ip.add(_sty(_fit_width("MTP draft %", 12), pal, "dim") + _sty(_spark(ser.get("draft_acc") or [], sw, vmax=100.0), pal, "pur"))
+        ip.add(_sty(_fit_width("KV hit %", 12), pal, "dim") + _sty(_spark(ser.get("kv_hit") or [], sw, vmax=100.0), pal, "cyan"))
+        ip.add(_sty(_fit_width("Context %", 12), pal, "dim") + _sty(_spark(ser.get("ctx_pct") or [], sw, vmax=100.0), pal, "warn"))
+
+        rp = _Panel("RECENT LLM TASKS", lw, pal)
+        rt_list = tel.get("recent_tasks") or []
+        if rt_list:
+            rp.text(f"{'#Task':<8} {'PP tok@t/s':<14} {'TG tok@t/s':<14} {'MTP%':<6} {'Sec'}", "dim")
+            for t in rt_list[:max(1, rt_h - 3)]:
+                pp_s = f"{t.get('pp_tokens') or '-'}@{t.get('pp_tps') or '-'}"
+                tg_s = f"{t.get('ev_tokens') or '-'}@{t.get('ev_tps') or '-'}"
+                mp_s = f"{t['draft_pct']:.0f}%" if t.get("draft_pct") is not None else "-"
+                rp.text(f"{str(t.get('task')):<8} {pp_s:<14} {tg_s:<14} {mp_s:<6} {t.get('total_s') or '-'}", "fg")
+        else:
+            rp.text("(no completed tasks in server log yet)", "mid")
+
+        x = s["stats"]
+        eff = s.get("efficiency") or {}
+        lr = s["learning"]
+        ex_h = max(7, min(9, body_h // 3))
+        tb_h = max(6, min(9, body_h // 3))
+        rl_h = body_h - ex_h - tb_h
+        ep = _Panel("Execution & Tool Stats", rw, pal)
+        ep.kv("Tools", f"{x.get('tool_calls',0)} (1st {eff.get('first_try_rate',0)}% · retry {x.get('retry_ok',0)} · err {x.get('failures',0)})", label_w=8)
+        ep.kv("Tokens", f"in {_fmt_int(x.get('prompt_tokens'))} + out {_fmt_int(x.get('completion_tokens'))} · mask {eff.get('mask_saved_kb',0)}KB", label_w=8)
+        ep.kv("Quality", f"gate {x.get('gate_rejections',0)} · critic {x.get('critic_rounds',0)} (rev {x.get('critic_revisions',0)}) · res {x.get('resumes',0)}", label_w=8)
+        ep.kv("Infra", f"SSH mux {eff.get('ssh_mux_hit_pct',0)}% · Web T1 {eff.get('web_light_pct',0)}% · sub {x.get('subagent_runs',0)}", label_w=8)
+
+        tp = _Panel("PER-TOOL BREAKDOWN", rw, pal)
+        tb_rows = s.get("tool_breakdown") or []
+        if tb_rows:
+            mx_c = max(1, tb_rows[0]["calls"])
+            bw_t = max(6, tp.inner - 26)
+            for row in tb_rows[:max(1, tb_h - 2)]:
+                nm = _fit_width(row["tool"], 14)
+                fk = "warn" if row["err"] > 0 else "cyan"
+                cnt_s = f" {row['calls']:>3}({row['err']}e)"
+                tp.add(_sty(nm, pal, "fg") + _horiz_bar(row["calls"], mx_c, bw_t, pal, fk) + _sty(cnt_s, pal, "err" if row["err"] > 0 else "mid"))
+        else:
+            tp.text("(no tool calls recorded yet)", "mid")
+
+        lp = _Panel(f"Internal RL & RSI (ep={lr.get('total_episodes',0)} · gen={lr.get('rsi_generation',0)} · LTM={lr.get('ltm_count',0)})", rw, pal)
+        r_ser = lr.get("reward_series") or []
+        if r_ser:
+            norm_r = [max(0.0, min(100.0, (v + 1.0) * 50.0)) for v in r_ser]
+            lp.add(_sty(_fit_width("Reward", 8), pal, "dim") + _sty(_spark(norm_r, max(6, lp.inner - 24), vmax=100.0), pal, "ok") + _sty(f" pass {lr.get('pass_rate',0):.0f}%", pal, "mid"))
+        for a in (lr.get("arms") or [])[:3]:
+            lp.text(f"  {a['context']:<12} {a['tactic']:<18} n={a['n']} Q={a['q']:+.2f}", "mid")
+        if s.get("doctor_text"):
+            lp.text("[Doctor] " + s["doctor_text"].splitlines()[0][:lp.inner - 9], "cyan")
+        for r in (lr.get("rules") or [])[:2]:
+            lp.text(f"  [{r['id']} {r['fitness']:+.2f}] {r['rule']}", "dim")
+
+        left = ip.render(inf_h) + rp.render(rt_h)
+        right = ep.render(ex_h) + tp.render(tb_h) + lp.render(rl_h)
+        for i in range(body_h):
+            lines.append((left[i] if i < len(left) else " " * lw) + " " + (right[i] if i < len(right) else " " * rw))
+    else:
+        sp = _Panel(f"SETTINGS ({ctrl.cfg_path or 'defaults'})", w, pal)
+        rows = SETTINGS_SCHEMA
+        inner_h = max(1, body_h - 2)
+        start_idx = max(0, min(ts.sel_setting - inner_h // 2, max(0, len(rows) - inner_h)))
+        for i in range(inner_h):
             idx = start_idx + i
             if idx >= len(rows):
-                lines.append(" " * w)
-                continue
-            path, label, kind, _, group = rows[idx]
+                break
+            path, label, _, _, group = rows[idx]
             val = _setting_value(ctrl, ts, path)
             dirty = "*" if path in ts.pending_edits else " "
             row_txt = f"{dirty} [{group[:12]:<12}] {label:<24} = {val}"
             if idx == ts.sel_setting:
-                lines.append("\x1b[7m" + _fit_width(row_txt, w) + "\x1b[0m")
+                sp.add(_sty(_fit_width(row_txt, sp.inner), pal, "rev", "bold"), sp.inner)
             else:
-                lines.append(_fit_width(row_txt, w))
+                sp.add(_sty(_fit_width(row_txt, sp.inner), pal, "fg" if dirty == " " else "warn"), sp.inner)
+        lines.extend(sp.render(body_h))
 
-    lines.append("-" * w)
+    # Footer
     if ts.input_mode == "prompt":
         foot = f"TASK> {ts.input_buf}_   (Enter=run, Esc=cancel)"
     elif ts.input_mode == "setting":
         foot = f"EDIT {ts.input_key}> {ts.input_buf}_   (Enter=apply, Esc=cancel)"
+    elif ts.input_mode == "memory":
+        foot = f"MEMORY SEARCH> {ts.input_buf}_   (Enter=search, Esc=cancel)"
     elif ts.tab == 0:
-        foot = "n:Task  x:Cancel  c:Reset  m:Mode  t:Think  j/k:Scroll  Tab/1-3:Tabs  q:Quit"
+        foot = f"n:Task  /:Mem  x:Cancel  p:Pause  r:Reset  v:Theme  +/-:{s.get('interval_s',1.0):.1f}s  Tab/1-4:Tabs  q:Quit"
     elif ts.tab == 1:
-        foot = "d:Doctor  e:Evolve(RSI)  r:Refresh  Tab/1-3:Tabs  q:Quit"
+        foot = "n:Task  /:Mem  x:Cancel  c:Clear  m:Mode  t:Think  j/k:Scroll  v:Theme  Tab/1-4:Tabs  q:Quit"
+    elif ts.tab == 2:
+        foot = "d:Doctor  e:Evolve(RSI)  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4:Tabs  q:Quit"
     else:
-        foot = "j/k:Move  Enter/Space:Edit  s:Save  R:Reload  Tab/1-3:Tabs  q:Quit"
+        foot = "j/k:Move  Enter/Space:Edit  s:Save  R:Reload  v:Theme  Tab/1-4:Tabs  q:Quit"
     if ts.notice and not ts.input_mode:
         foot = f"{ts.notice} | {foot}"
-    lines.append("\x1b[2m" + _fit_width(foot, w) + "\x1b[0m")
-    return "\x1b[H" + "\n".join(lines)
+    lines.append(_sty(_fit_width(" " + foot, w), pal, "dim"))
+
+    if plain:
+        return "\n".join(_strip_ansi(ln) for ln in lines[:h])
+    buf = "\x1b[H" + pal["bg"] + pal["fg"]
+    buf += "\x1b[K\r\n".join(lines[:h])
+    buf += "\x1b[K\x1b[J" + pal["rst"]
+    return buf
 
 
 def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
@@ -1183,6 +3407,10 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
                 res = ctrl.start_task(val, think=ts.think, mode=ts.mode)
                 ts.notice = f"started {res['task_id']}" if res.get("started") else str(res.get("error"))
                 ts.scroll = 0
+            elif mode == "memory" and val:
+                ctrl.search_memory(val)
+                ts.tab = 1
+                ts.notice = f"memory: {val[:24]}"
             elif mode == "setting" and target_key:
                 ts.pending_edits[target_key] = val
                 ts.notice = f"staged {target_key}={val} (press 's' to save)"
@@ -1192,18 +3420,38 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
             ts.input_buf += key
         return True
 
+    # Global hotkeys
     if key in ("q", "CTRL_C"):
         return False
     if key == "TAB":
-        ts.tab = (ts.tab + 1) % 3
+        ts.tab = (ts.tab + 1) % 4
         return True
-    if key in ("1", "2", "3"):
+    if key in ("1", "2", "3", "4"):
         ts.tab = int(key) - 1
         return True
+    if key == "v":
+        ts.theme = "mono" if ts.theme == "color" else "color"
+        ts.notice = f"theme={ts.theme}"
+        return True
+    if key == "p":
+        res = ctrl.set_paused()
+        ts.notice = "paused" if res["paused"] else "resumed"
+        return True
+    if key in ("+", "="):
+        res = ctrl.set_interval(ctrl.telemetry.interval_s / 1.5)
+        ts.notice = f"interval={res['interval_s']:.1f}s"
+        return True
+    if key in ("-", "_"):
+        res = ctrl.set_interval(ctrl.telemetry.interval_s * 1.5)
+        ts.notice = f"interval={res['interval_s']:.1f}s"
+        return True
 
-    if ts.tab == 0:
+    if ts.tab in (0, 1):
         if key in ("n", "ENTER"):
             ts.input_mode = "prompt"
+            ts.input_buf = ""
+        elif key == "/":
+            ts.input_mode = "memory"
             ts.input_buf = ""
         elif key == "x":
             res = ctrl.cancel_task()
@@ -1211,6 +3459,9 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
         elif key == "c":
             res = ctrl.reset_context()
             ts.notice = "cleared" if res.get("reset") else str(res.get("error"))
+        elif key == "r" and ts.tab == 0:
+            ctrl.reset_telemetry()
+            ts.notice = "graphs reset"
         elif key == "m":
             order = ("strict", "standard", "fast")
             ts.mode = order[(order.index(ts.mode) + 1) % len(order)] if ts.mode in order else "strict"
@@ -1220,17 +3471,20 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
             ts.think = order[(order.index(ts.think) + 1) % len(order)] if ts.think in order else "high"
             ts.notice = f"think={ts.think}"
         elif key in ("UP", "k"):
-            ts.scroll = min(200, ts.scroll + 2)
+            ts.scroll = min(240, ts.scroll + 2)
         elif key in ("DOWN", "j"):
             ts.scroll = max(0, ts.scroll - 2)
         elif key == "PGUP":
-            ts.scroll = min(200, ts.scroll + 10)
+            ts.scroll = min(240, ts.scroll + 10)
         elif key == "PGDN":
             ts.scroll = max(0, ts.scroll - 10)
-    elif ts.tab == 1:
+    elif ts.tab == 2:
         if key == "r":
             ctrl.refresh_probe(force=True)
             ts.notice = "refreshed"
+        elif key == "0":
+            ctrl.reset_telemetry()
+            ts.notice = "graphs reset"
         elif key == "d":
             ctrl.run_doctor()
             ts.notice = "doctor done"
@@ -1276,7 +3530,7 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
 
 
 def _enable_win_vt() -> None:
-    if os.name != "nt":
+    if not IS_WIN:
         return
     try:
         import ctypes
@@ -1310,9 +3564,9 @@ def _read_key_win() -> str | None:
     return ch
 
 
-def _read_key_posix(fd: int) -> str | None:
+def _read_key_posix(fd: int, timeout_s: float = 0.05) -> str | None:
     import select
-    r, _, _ = select.select([fd], [], [], 0.2)
+    r, _, _ = select.select([fd], [], [], timeout_s)
     if not r:
         return None
     ch = os.read(fd, 1).decode("utf-8", errors="ignore")
@@ -1335,69 +3589,129 @@ def _read_key_posix(fd: int) -> str | None:
     return ch
 
 
-def run_tui(cfg: dict) -> int:
-    ctrl = HarnessController(cfg=cfg)
-    ctrl.refresh_probe(force=True)
+def render_once(cfg: dict, width: int = 0, height: int = 0) -> int:
+    """Poll telemetry twice for rate deltas and print one plain-text unified frame."""
+    ctrl = HarnessController(cfg=cfg, auto_probe=True)
+    try:
+        ctrl.poll_telemetry(force=True)
+        time.sleep(0.8)
+        ctrl.poll_telemetry(force=True)
+        sz = shutil.get_terminal_size((128, 40))
+        fw = int(width) if width and width > 0 else min(max(sz.columns, 100), 160)
+        fh = int(height) if height and height > 0 else min(max(sz.lines, 34), 48)
+        ts = TuiState(
+            think=str(cfg.get("think") or "high"),
+            mode=str((cfg.get("quality") or {}).get("mode") or "strict"),
+            tab=0,
+            theme="plain",
+        )
+        frame = render_tui_frame(ctrl, ts, width=fw, height=fh, plain=True)
+        sys.stdout.write(frame + "\n")
+        sys.stdout.flush()
+    finally:
+        ctrl.close()
+    return 0
+
+
+def run_tui(cfg: dict, pid_file: str | None = None) -> int:
+    pf = _write_pidfile(pid_file)
+    ctrl = HarnessController(cfg=cfg, auto_probe=True)
+    ctrl.poll_telemetry(force=True)
+    dash_cfg = cfg.get("dashboard") if isinstance(cfg.get("dashboard"), dict) else {}
+    theme = str(dash_cfg.get("theme") or "color").lower()
+    if theme not in ("color", "mono"):
+        theme = "color"
     ts = TuiState(
         think=str(cfg.get("think") or "high"),
         mode=str((cfg.get("quality") or {}).get("mode") or "strict"),
+        tab=0,
+        theme=theme,
     )
-    if os.name == "nt":
+    stop_flag = {"stop": False}
+
+    def _on_sig(signum, frame):
+        stop_flag["stop"] = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _on_sig)
+
+    old_tty = None
+    fd = -1
+    if IS_WIN:
         _enable_win_vt()
-        sys.stdout.write("\x1b[?1049h\x1b[?25l")
-        sys.stdout.flush()
-        try:
-            while True:
-                cols, rows = shutil.get_terminal_size((100, 28))
-                sys.stdout.write(render_tui_frame(ctrl, ts, cols, rows))
-                sys.stdout.flush()
-                k = _read_key_win()
-                if k is not None and not handle_tui_key(ctrl, ts, k):
-                    break
-                time.sleep(0.12)
-        finally:
-            ctrl.cancel_task()
-            sys.stdout.write("\x1b[?25h\x1b[?1049l")
-            sys.stdout.flush()
-    else:
+    elif sys.stdin.isatty():
         import termios
         import tty
         fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        sys.stdout.write("\x1b[?1049h\x1b[?25l")
-        sys.stdout.flush()
-        try:
-            tty.setcbreak(fd)
-            while True:
-                cols, rows = shutil.get_terminal_size((100, 28))
-                sys.stdout.write(render_tui_frame(ctrl, ts, cols, rows))
+        old_tty = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    sys.stdout.flush()
+    try:
+        next_poll = 0.0
+        dirty = True
+        while not stop_flag["stop"]:
+            now = time.monotonic()
+            if now >= next_poll:
+                if not ctrl.telemetry.paused:
+                    ctrl.poll_telemetry(force=False)
+                next_poll = now + max(0.2, ctrl.telemetry.interval_s)
+                dirty = True
+            if dirty:
+                cols, rows = shutil.get_terminal_size((120, 36))
+                sys.stdout.write(render_tui_frame(ctrl, ts, cols, rows, plain=False))
                 sys.stdout.flush()
-                k = _read_key_posix(fd)
-                if k is not None and not handle_tui_key(ctrl, ts, k):
+                dirty = False
+            k = _read_key_win() if IS_WIN else (_read_key_posix(fd, 0.05) if fd >= 0 else None)
+            if k is not None:
+                if not handle_tui_key(ctrl, ts, k):
                     break
-        finally:
-            ctrl.cancel_task()
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
-            sys.stdout.write("\x1b[?25h\x1b[?1049l")
-            sys.stdout.flush()
+                dirty = True
+                if k in ("r", "0", "p", "d", "e"):
+                    next_poll = 0.0
+            if IS_WIN or fd < 0:
+                time.sleep(0.04)
+    finally:
+        ctrl.close()
+        if old_tty is not None:
+            import termios
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+        sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        _remove_pidfile(pf)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="qwen-harness-ui", description="Standalone GUI/TUI for qwen-llama-harness")
+    ap = argparse.ArgumentParser(prog="qwen-harness-ui", description="Unified llama-dash + standalone GUI/TUI for qwen-llama-harness")
     ap.add_argument("--config", help="Path to JSON config file")
     ap.add_argument("--workspace", help="Override write_root workspace directory")
     ap.add_argument("--api", help="Override llama.cpp API base URL")
     ap.add_argument("--gui", action="store_true", help="Force GUI mode")
-    ap.add_argument("--tui", action="store_true", help="Force TUI mode")
+    ap.add_argument("--tui", action="store_true", help="Force TUI dashboard mode")
+    ap.add_argument("--dash", action="store_true", help="Alias for --tui")
+    ap.add_argument("--once", action="store_true", help="Print one plain-text dashboard snapshot and exit")
+    ap.add_argument("--interval", type=float, default=0.0, help="Telemetry poll interval in seconds")
+    ap.add_argument("--log", help="Path to llama-server log file")
+    ap.add_argument("--pid-file", help="Optional PID file path")
+    ap.add_argument("--width", type=int, default=0, help="Width override for --once")
+    ap.add_argument("--height", type=int, default=0, help="Height override for --once")
     ap.add_argument("--ui-port", type=int, default=0, help="Port for GUI loopback server")
     ap.add_argument("--no-open", action="store_true", help="Do not auto-open browser window")
     args = ap.parse_args(argv)
     cfg = harness.load_config(config_path=args.config, workspace=args.workspace, api_base=args.api)
-    use_tui = args.tui or (not args.gui and os.name != "nt" and bool(os.environ.get("SSH_CONNECTION")) and not os.environ.get("DISPLAY"))
+    if args.interval and args.interval > 0:
+        cfg.setdefault("dashboard", {})["interval_s"] = max(0.2, min(10.0, float(args.interval)))
+    if args.log:
+        cfg.setdefault("dashboard", {})["log_file"] = args.log
+    if args.once:
+        return render_once(cfg, width=args.width, height=args.height)
+    use_tui = args.tui or args.dash or (not args.gui and os.name != "nt" and bool(os.environ.get("SSH_CONNECTION")) and not os.environ.get("DISPLAY"))
     if use_tui:
-        return run_tui(cfg)
-    return serve_gui(cfg, port=args.ui_port, open_browser=not args.no_open)
+        return run_tui(cfg, pid_file=args.pid_file)
+    return serve_gui(cfg, port=args.ui_port, open_browser=not args.no_open, pid_file=args.pid_file)
 
 
 if __name__ == "__main__":

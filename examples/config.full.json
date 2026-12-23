@@ -17,7 +17,7 @@
   "default_shell": "auto",
   "extra_allowed_commands": [],
   "extra_git_subcommands": [],
-  "commit_trailer": "Agent: qwen-llama-harness/3.7.0\nVerified-By: harness tool run",
+  "commit_trailer": "Agent: qwen-llama-harness/3.8.0\nVerified-By: harness tool run",
   "system_prompt_append": "",
   "state_dir": ".qwen-harness",
   "status_file": "",
@@ -133,5 +133,12 @@
     },
     "auto_resume_rounds": 3,
     "max_total_steps": 0
+  },
+  "dashboard": {
+    "interval_s": 1.0,
+    "vram_gb": 16.0,
+    "theme": "color",
+    "log_file": "",
+    "sensors_file": ""
   }
 }

@@ -82,7 +82,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.7.0"
+VERSION = "3.8.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -522,6 +522,13 @@ def default_config() -> dict:
             "tavily_search_depth": "advanced",
             "tavily_extract_depth": "basic",
         },
+        "dashboard": {
+            "interval_s": 1.0,
+            "vram_gb": 16.0,
+            "log_file": "",
+            "sensors_file": "",
+            "theme": "color",
+        },
         "remote": {},
         "mcp_servers": {},
         "a2a": {},
@@ -827,6 +834,7 @@ class Harness:
             "subagent_runs": 0, "subagent_probes": 0,
             "ssh_mux_calls": 0, "ssh_oneshot_calls": 0,
             "web_requests": 0, "web_cdp_launches": 0,
+            "tool_counts": {},
         }
         self.status = {
             "version": VERSION, "state": "idle", "task_id": None, "title": "",
@@ -2534,13 +2542,20 @@ class Harness:
             self.stats["first_try_ok" if attempt == 1 else "retry_ok"] += 1
         else:
             self.stats["failures"] += 1
+        with self._stats_lock:
+            tc_map = self.stats.setdefault("tool_counts", {})
+            rec_tc = tc_map.get(name) if isinstance(tc_map.get(name), dict) else {"calls": 0, "err": 0}
+            rec_tc["calls"] = int(rec_tc.get("calls") or 0) + 1
+            if not ok:
+                rec_tc["err"] = int(rec_tc.get("err") or 0) + 1
+            tc_map[name] = rec_tc
         self._record_fact(name, args, ok, result)
         self.event("result", "ok" if ok else "ERR", result[:600])
         recent = (self.status["recent_tools"] + [{
             "tool": name, "ok": ok,
             "summary": result.replace("\n", " ")[:120],
             "at": time.strftime("%H:%M:%S"),
-        }])[-8:]
+        }])[-12:]
         self.set_status(recent_tools=recent)
         return result
 
@@ -7216,6 +7231,12 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     for k in h.stats:
                         if isinstance(old["stats"].get(k), int):
                             h.stats[k] = old["stats"][k]
+                    if isinstance(old["stats"].get("tool_counts"), dict):
+                        h.stats["tool_counts"] = {
+                            str(tk): {"calls": int(tv.get("calls") or 0), "err": int(tv.get("err") or 0)}
+                            for tk, tv in old["stats"]["tool_counts"].items()
+                            if isinstance(tv, dict)
+                        }
                 h.stats["resumes"] = h.stats.get("resumes", 0) + 1
                 h.last_mutation_step = int(old.get("last_mutation_step") or 0)
                 h.last_repo_mutation_step = int(old.get("last_repo_mutation_step") or 0)
@@ -7968,8 +7989,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task-id", help="Task ID for checkpoint resume")
     ap.add_argument("--output-format", choices=["text", "json"], default="text")
     ap.add_argument("--chat", action="store_true", help="Interactive multi-turn REPL")
-    ap.add_argument("--gui", action="store_true", help="Launch ultra-lightweight standalone GUI (stats, settings, workspace)")
-    ap.add_argument("--tui", action="store_true", help="Launch ultra-lightweight cross-platform terminal TUI")
+    ap.add_argument("--gui", action="store_true", help="Launch ultra-lightweight standalone GUI (live dash, workspace, analytics, settings)")
+    ap.add_argument("--tui", action="store_true", help="Launch unified cross-platform llama.cpp + agent TUI dashboard")
+    ap.add_argument("--dash", action="store_true", help="Alias for --tui (opens directly on Live Dash tab)")
+    ap.add_argument("--once", action="store_true", help="Render one plain-text unified dashboard snapshot frame and exit")
+    ap.add_argument("--interval", type=float, default=0.0, help="Telemetry poll interval in seconds for --tui/--dash/--gui")
+    ap.add_argument("--log", help="Path to llama-server log file for timing and MTP draft stats")
+    ap.add_argument("--pid-file", help="Optional PID file path written while UI is running")
+    ap.add_argument("--width", type=int, default=0, help="Frame width override for --once")
+    ap.add_argument("--height", type=int, default=0, help="Frame height override for --once")
     ap.add_argument("--ui-port", type=int, default=0, help="Port for --gui local server (default: auto)")
     ap.add_argument("--no-open", action="store_true", help="Do not auto-open browser/app window on --gui")
     ap.add_argument("--doctor", action="store_true", help="Check llama.cpp connectivity, n_ctx, shells, MCP")
@@ -8003,12 +8031,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.a2a_server:
         serve_a2a(args.a2a_server, cfg)
         return 0
+    if args.interval and args.interval > 0:
+        cfg.setdefault("dashboard", {})["interval_s"] = max(0.2, min(10.0, float(args.interval)))
+    if args.log:
+        cfg.setdefault("dashboard", {})["log_file"] = args.log
+    if args.once:
+        import harness_ui
+        return harness_ui.render_once(cfg, width=args.width, height=args.height)
     if args.gui:
         import harness_ui
-        return harness_ui.serve_gui(cfg, port=args.ui_port, open_browser=not args.no_open)
-    if args.tui:
+        return harness_ui.serve_gui(cfg, port=args.ui_port, open_browser=not args.no_open, pid_file=args.pid_file)
+    if args.tui or args.dash:
         import harness_ui
-        return harness_ui.run_tui(cfg)
+        return harness_ui.run_tui(cfg, pid_file=args.pid_file)
     if args.chat:
         return cmd_chat(cfg, think=args.think)
 

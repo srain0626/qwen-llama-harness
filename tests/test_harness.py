@@ -326,7 +326,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.7.0", ver.stdout)
+        self.assertIn("3.8.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -1739,30 +1739,189 @@ class PublicHarnessTests(unittest.TestCase):
         with open(cfg_file, "w", encoding="utf-8") as f:
             json.dump({k: v for k, v in self.cfg.items() if not k.startswith("_")}, f)
         ctrl = harness_ui.HarnessController(cfg=harness.load_config(config_path=cfg_file), auto_probe=False)
-        ts = harness_ui.TuiState(think="high", mode="strict")
-        # Tab 0: Workspace
-        f0 = harness_ui.render_tui_frame(ctrl, ts, width=100, height=24)
-        self.assertIn("Workspace", f0)
-        self.assertIn("[Todos]", f0)
-        # Tab 1: Statistics
-        self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "2"))
-        f1 = harness_ui.render_tui_frame(ctrl, ts, width=100, height=24)
-        self.assertIn("Execution & Tool Stats", f1)
-        self.assertIn("Internal RL", f1)
-        # Tab 2: Settings -> navigate down to think enum, cycle, save
-        self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "TAB"))
-        self.assertEqual(ts.tab, 2)
-        for _ in range(4):
-            harness_ui.handle_tui_key(ctrl, ts, "DOWN")
-        self.assertEqual(harness_ui.SETTINGS_SCHEMA[ts.sel_setting][0], "think")
-        harness_ui.handle_tui_key(ctrl, ts, "ENTER")
-        self.assertIn("think", ts.pending_edits)
-        harness_ui.handle_tui_key(ctrl, ts, "s")
-        self.assertEqual(ts.pending_edits, {})
-        f2 = harness_ui.render_tui_frame(ctrl, ts, width=100, height=24)
-        self.assertIn("Think Level", f2)
-        # Quit returns False
-        self.assertFalse(harness_ui.handle_tui_key(ctrl, ts, "q"))
+        try:
+            ts = harness_ui.TuiState(think="high", mode="strict")
+            # Tab 0: Live Dash
+            f0 = harness_ui.render_tui_frame(ctrl, ts, width=120, height=34)
+            self.assertIn("Live Dash", f0)
+            self.assertIn("THROUGHPUT", f0)
+            self.assertIn("SLOT / KV CACHE", f0)
+            # Toggle mono theme via 'v'
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "v"))
+            self.assertEqual(ts.theme, "mono")
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "v"))
+            self.assertEqual(ts.theme, "color")
+            # Tab 1: Workspace
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "2"))
+            f1 = harness_ui.render_tui_frame(ctrl, ts, width=120, height=34)
+            self.assertIn("TODOS / LEDGER", f1)
+            # Tab 2: Statistics & Graphs
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "3"))
+            f2 = harness_ui.render_tui_frame(ctrl, ts, width=120, height=34)
+            self.assertIn("Execution & Tool Stats", f2)
+            self.assertIn("PER-TOOL BREAKDOWN", f2)
+            self.assertIn("Internal RL", f2)
+            # Tab 3: Settings -> navigate down to think enum, cycle, save
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "TAB"))
+            self.assertEqual(ts.tab, 3)
+            for _ in range(4):
+                harness_ui.handle_tui_key(ctrl, ts, "DOWN")
+            self.assertEqual(harness_ui.SETTINGS_SCHEMA[ts.sel_setting][0], "think")
+            harness_ui.handle_tui_key(ctrl, ts, "ENTER")
+            self.assertIn("think", ts.pending_edits)
+            harness_ui.handle_tui_key(ctrl, ts, "s")
+            self.assertEqual(ts.pending_edits, {})
+            f3 = harness_ui.render_tui_frame(ctrl, ts, width=120, height=34)
+            self.assertIn("Think Level", f3)
+            # Memory search prompt entry & cancel
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "1"))
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "/"))
+            self.assertEqual(ts.input_mode, "memory")
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "ESC"))
+            self.assertIsNone(ts.input_mode)
+            # Quit returns False
+            self.assertFalse(harness_ui.handle_tui_key(ctrl, ts, "q"))
+        finally:
+            ctrl.close()
+
+    def test_unified_llama_dash_telemetry_log_tail_and_once_snapshot(self):
+        import contextlib
+        import io
+        import harness_ui
+
+        slot_state = {"calls": 0}
+
+        class DashMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, obj):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/slots":
+                    slot_state["calls"] += 1
+                    dec = 20 if slot_state["calls"] == 1 else 55
+                    self._send([{
+                        "id": 0, "id_task": 42, "is_processing": True, "n_ctx": 65536,
+                        "n_prompt_tokens": 10000, "n_prompt_tokens_processed": 500,
+                        "n_prompt_tokens_cache": 9500,
+                        "next_token": [{"n_decoded": dec, "n_remain": 1024}],
+                        "params": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "n_predict": 2048},
+                    }])
+                elif self.path == "/props":
+                    self._send({
+                        "model_alias": "mock-qwen-dash", "model_ftype": "IQ4_XS",
+                        "total_slots": 2, "default_generation_settings": {"n_ctx": 65536},
+                    })
+                elif self.path == "/v1/models":
+                    self._send({"data": [{"id": "mock-qwen-dash", "meta": {"n_params": 35000000000, "size": 18000000000}}]})
+                else:
+                    self._send({})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), DashMockHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            log_path = os.path.join(self.tmp.name, "server.err.log")
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "slot print_timing: task 42 | prompt eval time = 400.00 ms / 500 tokens (0.80 ms per token, 1250.00 tokens per second)\n"
+                    "slot print_timing: task 42 | eval time = 1000.00 ms / 50 tokens (20.00 ms per token, 50.00 tokens per second)\n"
+                    "slot print_timing: task 42 | total time = 1400.00 ms / 550 tokens\n"
+                    "slot print_timing: task 42 | draft acceptance = 0.720 ( 36 accepted / 50 generated), mean len = 2.44\n"
+                    "graphs reused = 1234\n"
+                    "graph reallocs = 2 / 100\n"
+                    "slot release: task 42 | stop processing: n_tokens = 550, truncated = 0\n"
+                )
+            sensors_path = os.path.join(self.tmp.name, "sensors.json")
+            with open(sensors_path, "w", encoding="utf-8") as f:
+                json.dump({"cpu_temp": 61, "gpu_temp": 54, "gpu_power_w": 205, "gpu_fan_rpm": 1350}, f)
+
+            # Seed RL episodic memory for reward_series + tool_counts on Harness
+            os.makedirs(self.h.state_dir, exist_ok=True)
+            with open(os.path.join(self.h.state_dir, "episodic_memory.json"), "w", encoding="utf-8") as f:
+                json.dump([
+                    {"task": "t1", "context": "fix:std", "tactic": "repro_probe_early", "reward": 0.8, "q_value": 0.75, "outcome": "completed"},
+                    {"task": "t2", "context": "verify:adv", "tactic": "hypothesis_first", "reward": -0.2, "q_value": 0.1, "outcome": "incomplete"},
+                ], f)
+            with open(os.path.join(self.tmp.name, "sample.txt"), "w", encoding="utf-8") as f:
+                f.write("hello\n")
+            self.h.call("read_file", {"path": "sample.txt"})
+            self.h.set_status(state="idle", phase="idle", task_id="t-ui")
+
+            dash_cfg = dict(self.cfg)
+            dash_cfg["api_base"] = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+            dash_cfg["dashboard"] = {
+                "interval_s": 0.5, "vram_gb": 16.0, "theme": "color",
+                "log_file": log_path, "sensors_file": sensors_path,
+            }
+
+            # Direct LlamaTelemetry verification
+            tel = harness_ui.LlamaTelemetry(dash_cfg, probe_network=True)
+            try:
+                tel.poll(force=True)
+                time.sleep(0.25)
+                snap = tel.poll(force=True)
+                self.assertTrue(snap["online"])
+                self.assertEqual(snap["model"], "mock-qwen-dash")
+                self.assertGreater(snap["tg_show"] or 0.0, 0.0)
+                self.assertAlmostEqual(snap["kv_hit_pct"], 95.0, places=1)
+                self.assertAlmostEqual(snap["last_task"]["draft_acc"], 0.72, places=2)
+                self.assertEqual(snap["last_task"]["graphs_reused"], 1234)
+                self.assertEqual(len(snap["recent_tasks"]), 1)
+                self.assertEqual(snap["sys"]["cpu_temp"], 61)
+                self.assertEqual(snap["sys"]["gpu_temp"], 54)
+                self.assertLessEqual(len(snap["series"]["tg"]), 240)
+            finally:
+                tel.close()
+
+            # HarnessController exposes telemetry, tool_breakdown, efficiency, reward_series
+            ctrl = harness_ui.HarnessController(cfg=dash_cfg, auto_probe=True)
+            gui_srv = harness_ui.HarnessGuiServer(ctrl, port=0)
+            gui_srv.start_background()
+            try:
+                ctrl.poll_telemetry(force=True)
+                st = ctrl.get_state(probe=False)
+                self.assertIn("telemetry", st)
+                self.assertIn("tool_breakdown", st)
+                self.assertIn("efficiency", st)
+                self.assertEqual(st["learning"]["reward_series"], [0.8, -0.2])
+                self.assertGreaterEqual(st["tool_breakdown"][0]["calls"], 1)
+
+                base = f"http://127.0.0.1:{gui_srv.port}"
+                html_txt = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8")
+                self.assertIn("svgDualArea", html_txt)
+                self.assertIn("svgHorizBars", html_txt)
+                req = urllib.request.Request(
+                    base + "/api/action/reset_telemetry",
+                    data=b"{}",
+                    headers={"X-Harness-Token": gui_srv.token, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["reset"])
+            finally:
+                gui_srv.shutdown()
+                ctrl.close()
+
+            # --once plain-text snapshot verification
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = harness_ui.render_once(dash_cfg, width=128, height=40)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertNotIn("\x1b[", out)
+            for marker in ("THROUGHPUT", "SLOT", "GPU", "CPU", "AGENT"):
+                self.assertIn(marker, out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -81,5 +81,12 @@
     },
     "auto_resume_rounds": 3,
     "max_total_steps": 0
+  },
+  "dashboard": {
+    "interval_s": 1.0,
+    "vram_gb": 16.0,
+    "theme": "color",
+    "log_file": "",
+    "sensors_file": ""
   }
 }

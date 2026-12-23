@@ -47,10 +47,11 @@
   - **2계층(`_LazyCdpEngine`, 필요 시에만 기동되는 JS 헤드리스 렌더러)**: 표준 라이브러리 RFC 6455 WebSocket + CDP 클라이언트로 시스템 Edge/Chrome/Chromium(`--headless=new`, 이미지 비활성, V8 128MB 상한, `file://` 차단, Windows `SW_HIDE`)을 제어합니다. `js=true`, JS 전용 버튼 클릭, `auto`의 미렌더링 SPA 감지 시에만 기동하며, `data-qh-ref`로 라이브 DOM과 `[ref]` 번호를 정확히 일치시킵니다. `web.cdp_idle_s`(기본 45초) 유휴 시 `Browser.close` → 프로세스 종료 → 임시 프로필 삭제까지 자동 수행해 다시 `0 MB`로 복귀합니다.
   - **최소 2개 도구 ACI**: `web_search`(`TAVILY_API_KEY` 설정 시 **Tavily** `POST /search` 우선 사용 — `depth`/`topic`/`time_range`/`include_domains`/`exclude_domains` 지원, 미설정 시 DDG Lite + Wikipedia/GitHub/HN/StackOverflow 자동 폴백, 선택적 `web.search_url`) 및 `web_browse`(`open`/`extract`/`next`/`prev`/`find`/`links`/`click`/`fill`/`submit`/`back`/`status`/`close`, `Tavily /extract` 마크다운 추출·`basic`→`advanced` 자동 재시도·HTTP `403`/`429` 자동 폴백 지원). 검색 결과가 `[1]..[N]` ref로 저장되어 바로 `web_browse(action='open'|'extract', ref=1)`로 열람 가능합니다. 읽기 전용 하위 에이전트에서도 검색·열람·추출 가능(`action='submit'` 차단).
   - **보안 가드**: 모든 리다이렉트 홉·CDP 탐색에서 사설망/루프백/링크로컬 메타데이터(`169.254.0.0/16`)/CGNAT(`100.64.0.0/10`) SSRF 차단, `tvly-*` 키 자동 마스킹, 모든 응답에 비신뢰 웹 콘텐츠 경계 헤더 부착. (`v3.6.1`에서 휴리스틱 안티봇/CAPTCHA 차단 가드 제거 — 실제 HTTP 상태와 페이지 내용을 그대로 반환)
-- **초경량 스탠드얼론 GUI & TUI(v3.7.0)**:
-  - 외부 의존성 0개(`harness_ui.py`, `--gui`/`--tui`/`qwen-harness-ui` 실행 시에만 지연 로드).
-  - **GUI (`--gui [--ui-port PORT] [--no-open]`)**: `127.0.0.1` 전용 `ThreadingHTTPServer`, 세션 랜덤 `#token=` + `X-Harness-Token` 인증, SSE 실시간 갱신, 외부 CDN 없는 다크 모드 SPA(Edge/Chrome `--app=` 창으로 자동 실행). **작업(Workspace)**(멀티턴 실행·중지 `cancel_event`·외부 브리지 충돌 경고·실시간 `@@` 스트림·todo/원장·응답), **통계(Statistics)**(도구 1회 성공률·토큰·압축 절감·SSH mux/웹/CDP·내부 RL UCB1/MemRL·RSI 진화 규칙·`--evolve`/`--doctor`/장기기억 검색), **설정(Settings)**(비밀값 비노출 상태 배지·`.bak` 자동 백업·원자적 저장 및 즉시 반영) 3개 화면 제공.
-  - **TUI (`--tui`)**: `curses` 없는 크로스플랫폼 ANSI 터미널 UI(Windows `msvcrt`/`ctypes`, Linux/macOS `termios`/`tty`/`select`)로 동일한 3개 탭(`1`/`2`/`3` 또는 `Tab`)과 인라인 작업·설정 편집을 제공합니다.
+- **통합 `llama.cpp` 대시보드 · GUI · TUI (v3.8.0)**:
+  - 외부 의존성 0개(`harness_ui.py`, `--gui`/`--tui`/`--dash`/`--once`/`qwen-harness-ui` 실행 시에만 지연 로드). 기존 `llama-dash` 실시간 서버·하드웨어 모니터링과 하네스 에이전트 스튜디오를 하나로 통합했습니다.
+  - **무서브프로세스 텔레메트리(`LlamaTelemetry`)**: `/slots`·`/props`·`/v1/models` keep-alive 소켓 클라이언트, `server.err.log` 증분 tail(프롬프트/생성 `t/s`, MTP draft 수락률·mean len, 그래프 재사용/realloc, 최근 완료 작업 이력), Windows PDH(`ctypes`) / Linux `/proc`·`/sys/class/drm` 하드웨어 수집(GPU 엔진·VRAM·CPU 전체/코어별·RAM/커밋·`llama` PID/WS/Private·디스크/네트워크 IO·선택적 `sensors.json`), 240샘플 링 버퍼 및 `now`/`avg`/`p50`/`p95`/`max` 통계.
+  - **4탭 ANSI TUI (`--tui` / `--dash [--interval S] [--log PATH] [--pid-file PATH]`, `--once [--width W --height H]`)**: `curses` 없는 크로스플랫폼 UI, `color`/`mono` 테마(`v`), CJK 정렬 박스, 2배 해상도 반블록 면적 그래프·스파크라인·접기 지원 스트림. **`[1] Live Dash`**(스트림·에이전트·슬롯/KV·최근 LLM/MTP·Throughput/KV/MTP/GPU/CPU/코어/RAM/IO), **`[2] Workspace`**(단독 작업 실행·`/` 장기기억 검색), **`[3] Statistics`**(대형 추론·MTP·KV 그래프, 최근 LLM 작업 표, 도구별 호출/오류 수평 막대, RL 보상 추세, UCB1/RSI, `--doctor`, `/evolve`), **`[4] Settings`**(그룹별 즉시 반영·`.bak` 백업).
+  - **4탭 SVG 그래프 Web GUI (`--gui [--ui-port PORT] [--no-open]`)**: `127.0.0.1` 전용 `ThreadingHTTPServer`, `#token=` + `X-Harness-Token` 인증, SSE 실시간 갱신, 일시정지/주기/그래프 초기화 버튼, RSS 표시, CDN 없는 인라인 SVG 차트(생성·프리필 `t/s`, KV hit·MTP 수락률, GPU·VRAM, CPU·RAM·코어 그리드, 72%/88% 기준선 포함 컨텍스트 궤적, 도구별 분포, RL reward/$Q$ 추세).
 - **작업 중 업데이트 무중단 재개(`checkpoint_schema: 2`)**: 매 도구 실행·품질 게이트 반려·`critic` 지적 시마다 마스킹된 전체 대화 `messages`, `read_records`, `seen_calls`, 재시도 횟수, 토큰 보정치를 원자적으로 저장합니다. 도구 호출 도중 재시작돼도 미응답 `tool_calls`를 자동 복구하며, 완료된 체크포인트는 재실행하지 않고 구형 체크포인트도 요약 재개로 호환됩니다.
 - **최소 도구 노출**: SSH 원격 도구와 A2A 도구는 설정했을 때만 모델 스키마에 포함되어 작은 모델의 토큰 낭비를 줄입니다.
 - **MCP / A2A 지원**: HTTP+SSE 및 stdio MCP 클라이언트, A2A 클라이언트 및 선택 실행 A2A 서버(`ThreadingHTTPServer`, Bearer 상수 시간 인증, 태스크별 체크포인트 격리).
@@ -82,9 +83,10 @@ python harness.py "실패하는 테스트를 찾아 원인 분석 후 수정해�
 # 대화형 REPL 모드
 python harness.py --chat
 
-# 초경량 스탠드얼론 GUI / 터미널 TUI
+# 통합 실시간 대시보드 + 에이전트 스튜디오 (GUI / TUI / 1프레임 스냅샷)
 python harness.py --gui
-python harness.py --tui
+python harness.py --tui   # 또는 --dash
+python harness.py --once  # 일반 텍스트 스냅샷 1프레임 출력
 # 또는 pip install . 후:
 qwen-harness-ui
 
