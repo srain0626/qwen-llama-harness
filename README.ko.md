@@ -36,6 +36,11 @@
 - **코드베이스 인덱싱 & 장기기억 2.0(v3.4.0)**:
   - `repo_map`(표준 라이브러리 `ast` + Rust/TS/JS/Go/C/C++/Java/Kotlin/Lean 시그니처 스캐너, 커밋 SHA/mtime 기준 `repo_index.json` 캐싱) 및 `symbol_impact`(로컬·원격·베어 git 레포 및 `base_rev..rev` diff 기반 정의/연관 테스트/호출자 분류 추적).
   - 장기기억 2.0: Okapi BM25 + 태그 + 최신성 + $Q$-효용 하이브리드 검색(`memory_index.json`), 중복 날짜 정리·비밀정보 차단·유사 항목 병합이 적용된 `memory_append`, `MEMORY.md`/에피소딕/진화 규칙 통합 검색 `memory_search`, 고보상 결정 자동 재활용, `--evolve`(`/evolve`) 시 자동 중복 병합·저효용 아카이브.
+- **네이티브 검색 가속 & 영속 SSH 멀티플렉서(v3.5.0)**:
+  - 이중 소스 무의존성 네이티브 바이너리 `qh-fast`(`native/qh_fast.c` 이식형 C11 + `native/qh_fast.rs` 외부 크레이트 0개 Rust 2021 `std`): Linux/macOS/Windows에서 `gcc`/`cc`/`clang` 또는 `rustc`로 자동 빌드·캐시(`<state_dir>/bin/` 및 원격 `~/.cache/qwen-harness/`)하며, 256바이트 ASCII 소문자 트라이그램 블룸 필터와 심볼 테이블로 `query`/`candidates`/`symbols`/`impact`를 가속합니다.
+  - 검색 라우터(`search.native_helper`, `search.prefer_rg`, `search.git_threads`): `qh-fast` → `rg --max-filesize 2M`(블룸 `candidates` 사전 필터 연동) / `fd`·`fdfind` → `git grep --threads=8`(베어 git 레포·특정 리비전) → Python 폴백 순으로 자동 선택합니다.
+  - 크로스플랫폼 바이트 길이 프레이밍 `SshMultiplexer`(`remote.multiplex`, `remote.mux_pool_size`, `remote.mux_idle_s`, `remote.native_helper`): Windows OpenSSH `ControlMaster` 미동작 문제를 우회해 Linux/macOS/Windows 모두에서 매 호출 SSH 핸드셰이크 병목을 제거합니다. `read`/`write`/`edit`는 자식 프로세스 없이 인프로세스로 처리하고, `symbols`/`impact`(`base_rev..rev` diff 추출 포함)는 단일 왕복(RTT)으로 실행하며, 자식 `stdin` 격리·EOF 1회 자동 재시도·단발 SSH 폴백을 지원합니다.
+  - `--doctor`에서 로컬 검색 도구(`native`/`rg`/`fd`/`ctags`)와 원격 SSH mux 콜드/웜 RTT, 원격 `qh-fast` 상태를 함께 점검합니다.
 - **작업 중 업데이트 무중단 재개(`checkpoint_schema: 2`)**: 매 도구 실행·품질 게이트 반려·`critic` 지적 시마다 마스킹된 전체 대화 `messages`, `read_records`, `seen_calls`, 재시도 횟수, 토큰 보정치를 원자적으로 저장합니다. 도구 호출 도중 재시작돼도 미응답 `tool_calls`를 자동 복구하며, 완료된 체크포인트는 재실행하지 않고 구형 체크포인트도 요약 재개로 호환됩니다.
 - **최소 도구 노출**: SSH 원격 도구와 A2A 도구는 설정했을 때만 모델 스키마에 포함되어 작은 모델의 토큰 낭비를 줄입니다.
 - **MCP / A2A 지원**: HTTP+SSE 및 stdio MCP 클라이언트, A2A 클라이언트 및 선택 실행 A2A 서버(`ThreadingHTTPServer`, Bearer 상수 시간 인증, 태스크별 체크포인트 격리).

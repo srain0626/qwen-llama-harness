@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 import urllib.error
 import urllib.request
+import zlib
 
 PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PKG_DIR)
@@ -322,7 +323,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.4.0", ver.stdout)
+        self.assertIn("3.5.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -1015,7 +1016,12 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertIn("def parse_token", rmap)
         self.assertIn("pub struct TokenSpan", rmap)
         self.assertIn("pub fn scan_brackets", rmap)
-        self.assertTrue(os.path.isfile(os.path.join(self.h.state_dir, "repo_index.json")))
+        has_native_idx = any(
+            fn.startswith("qhidx-") and fn.endswith(".bin")
+            for fn in os.listdir(self.h.state_dir)
+        )
+        has_json_idx = os.path.isfile(os.path.join(self.h.state_dir, "repo_index.json"))
+        self.assertTrue(has_native_idx or has_json_idx)
 
         imp = self.h.symbol_impact(symbols=["parse_token"], path=".")
         self.assertIn("[Definitions]", imp)
@@ -1099,6 +1105,157 @@ class PublicHarnessTests(unittest.TestCase):
             md_txt = f.read()
         self.assertNotIn("2026-12-23 2026-12-23", md_txt)
         self.assertNotIn(bad_txt, md_txt)
+
+    def test_native_qh_fast_build_trigram_query_symbols_and_impact(self):
+        qh = harness.ensure_local_qh_fast(self.h.state_dir, enabled=True)
+        if not qh:
+            self.skipTest("no gcc/cc/clang/rustc compiler installed")
+        self.assertTrue(os.path.isfile(qh))
+        ver = subprocess.run([qh, "version"], capture_output=True, text=True)
+        self.assertEqual(ver.returncode, 0)
+        self.assertEqual(ver.stdout.strip(), "qh-fast 3.5.0")
+
+        src_dir = os.path.join(self.tmp.name, "src")
+        tst_dir = os.path.join(self.tmp.name, "tests")
+        os.makedirs(src_dir, exist_ok=True)
+        os.makedirs(tst_dir, exist_ok=True)
+        with open(os.path.join(src_dir, "engine.rs"), "w", encoding="utf-8") as f:
+            f.write("pub fn needleAlpha(x: i32) -> i32 {\n    x + 1\n}\n")
+        with open(os.path.join(src_dir, "caller.rs"), "w", encoding="utf-8") as f:
+            f.write("fn use_it() { let _ = needleAlpha(3); }\n")
+        with open(os.path.join(tst_dir, "test_engine.py"), "w", encoding="utf-8") as f:
+            f.write("def test_needle():\n    assert 'needleAlpha'\n")
+        # Binary file should be skipped without breaking cache hits
+        with open(os.path.join(src_dir, "blob.bin"), "wb") as f:
+            f.write(b"\x00\x01\x02needleAlpha\x03")
+
+        idx = os.path.join(self.h.state_dir, "test-idx.bin")
+        r1 = subprocess.run([qh, "index", self.tmp.name, idx], capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 0)
+        self.assertTrue(r1.stdout.startswith("indexed "), r1.stdout)
+        r2 = subprocess.run([qh, "index", self.tmp.name, idx], capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 0)
+        self.assertTrue(r2.stdout.startswith("cached "), r2.stdout)
+
+        q_cs = subprocess.run([qh, "query", self.tmp.name, idx, "needleAlpha", "*.rs", "10", "0"], capture_output=True, text=True)
+        self.assertIn("src/engine.rs:1:", q_cs.stdout)
+        self.assertIn("src/caller.rs:1:", q_cs.stdout)
+        self.assertNotIn("test_engine.py", q_cs.stdout)
+        self.assertNotIn("blob.bin", q_cs.stdout)
+
+        q_ci = subprocess.run([qh, "query", self.tmp.name, idx, "needlealpha", "*", "10", "1"], capture_output=True, text=True)
+        self.assertIn("src/engine.rs:1:", q_ci.stdout)
+        self.assertIn("tests/test_engine.py:2:", q_ci.stdout)
+
+        q_miss = subprocess.run([qh, "query", self.tmp.name, idx, "needlealpha", "*", "10", "0"], capture_output=True, text=True)
+        self.assertEqual(q_miss.stdout.strip(), "(no matches)")
+
+        cands = subprocess.run([qh, "candidates", self.tmp.name, idx, "NEEDLEALPHA", "*.rs"], capture_output=True, text=True)
+        self.assertEqual(sorted(cands.stdout.splitlines()), ["src/caller.rs", "src/engine.rs"])
+
+        syms = subprocess.run([qh, "symbols", self.tmp.name, idx, "needleAlpha", "10"], capture_output=True, text=True)
+        self.assertIn("[Repo Map: .", syms.stdout)
+        self.assertIn("src/engine.rs", syms.stdout)
+        self.assertIn("pub fn needleAlpha", syms.stdout)
+
+        imp = subprocess.run([qh, "impact", self.tmp.name, idx, "needleAlpha"], capture_output=True, text=True)
+        self.assertIn("[Definitions]", imp.stdout)
+        self.assertIn("src/engine.rs:1:", imp.stdout)
+        self.assertIn("[Related Tests]", imp.stdout)
+        self.assertIn("tests/test_engine.py:2:", imp.stdout)
+        self.assertIn("[Callers & References]", imp.stdout)
+        self.assertIn("src/caller.rs:1:", imp.stdout)
+
+    def test_regex_literal_hint_and_fast_grep_router(self):
+        self.assertTrue(harness._is_pure_literal_pattern("parse_token_v2"))
+        self.assertFalse(harness._is_pure_literal_pattern(r"parse_\w+"))
+        self.assertEqual(harness._extract_regex_literal_hint(r"foo_bar\s+\d+"), "foo_bar")
+        self.assertEqual(harness._extract_regex_literal_hint(r"foo|bar_baz"), "")
+        self.assertEqual(harness._extract_regex_literal_hint(r"ab?cde"), "cde")
+        self.assertEqual(harness._extract_regex_literal_hint(r"pre[0-9]+unique_tok"), "unique_tok")
+        self.assertEqual(harness._extract_regex_literal_hint(r"x\.y\.z"), "x.y.z")
+
+        with open(os.path.join(self.tmp.name, "a.py"), "w", encoding="utf-8") as f:
+            f.write("def unique_router_hit():\n    return 42\n")
+        with open(os.path.join(self.tmp.name, "b.txt"), "w", encoding="utf-8") as f:
+            f.write("unique_router_hit in text\n")
+
+        # Literal + regex via router
+        g_lit = self.h.grep("unique_router_hit", ".", "*.py")
+        self.assertIn("a.py:1:", g_lit)
+        self.assertNotIn("b.txt", g_lit)
+        g_rx = self.h.grep(r"unique_router_\w+", ".", "*")
+        self.assertIn("a.py:1:", g_rx)
+        self.assertIn("b.txt:1:", g_rx)
+
+        # Pure Python fallback when native & rg disabled
+        self.h.cfg["search"] = {"native_helper": False, "prefer_rg": False, "git_threads": 4}
+        g_fb = self.h.grep(r"unique_router_\w+", ".", "*.py")
+        self.assertIn("a.py:1:", g_fb)
+        self.assertNotIn("b.txt", g_fb)
+
+    def test_ssh_multiplexer_framed_protocol_recovery_and_ops(self):
+        # Verify zlib+base64 worker stays well under Windows CreateProcess 32 KB limit
+        wb64 = base64.b64encode(zlib.compress(harness._REMOTE_MUX_WORKER_PY.encode("utf-8"), 9)).decode("ascii")
+        self.assertLess(len(wb64), 12000)
+
+        mux = harness.SshMultiplexer(
+            {"mux_pool_size": 1, "mux_idle_s": 60, "native_helper": False},
+            local_cmd=[sys.executable, "-u", "-c", harness._REMOTE_MUX_WORKER_PY],
+        )
+        try:
+            p = mux.call({"op": "ping"}, timeout=10, idempotent=True)
+            self.assertTrue(p["ok"])
+
+            target = os.path.join(self.tmp.name, "mux_demo.py")
+            w = mux.call({"op": "write", "path": target, "content": "def greet():\n    return 'hi'\n"}, timeout=10, idempotent=False)
+            self.assertEqual(w["rc"], 0)
+
+            r = mux.call({"op": "read", "path": target, "start": 1, "end": 5, "cap": 1000}, timeout=10, idempotent=True)
+            self.assertEqual(r["rc"], 0)
+            self.assertIn("def greet():", r["out"])
+
+            e_bad = mux.call({"op": "edit", "path": target, "old": "return 'hi'", "new": "return ("}, timeout=10, idempotent=False)
+            self.assertEqual(e_bad["rc"], 1)
+            self.assertIn("syntax error", e_bad["out"])
+
+            e_miss = mux.call({"op": "edit", "path": target, "old": "def greet():\n  return 'bye'\n", "new": "pass"}, timeout=10, idempotent=False)
+            self.assertEqual(e_miss["rc"], 1)
+            self.assertIn("closest", e_miss["out"])
+
+            e_ok = mux.call({"op": "edit", "path": target, "old": "return 'hi'", "new": "return 'hello'"}, timeout=10, idempotent=False)
+            self.assertEqual(e_ok["rc"], 0)
+
+            b = mux.call({"op": "batch", "ops": [
+                {"op": "read", "path": target, "start": 1, "end": 5, "cap": 500},
+                {"op": "grep", "path": self.tmp.name, "pattern": "hello", "glob": "*.py", "max_hits": 10, "native": False},
+                {"op": "symbols", "path": self.tmp.name, "query": "greet", "max_files": 10, "native": False},
+                {"op": "impact", "path": self.tmp.name, "symbols": ["greet"], "native": False},
+            ]}, timeout=15, idempotent=True)
+            self.assertTrue(b["ok"])
+            self.assertIn("hello", b["results"][0]["out"])
+            self.assertIn("mux_demo.py", b["results"][1]["out"])
+            self.assertIn("[Repo Map:", b["results"][2]["out"])
+            self.assertIn("[Symbol Impact:", b["results"][3]["out"])
+
+            # Verify child stdin isolation on exec (stdin_data=None must not eat framing)
+            ex = mux.call(
+                {"op": "exec", "command": "cat; echo stdin_ok", "timeout": 10, "stdin_data": None},
+                timeout=15, idempotent=False,
+            )
+            self.assertEqual(ex["rc"], 0, ex.get("out"))
+            self.assertEqual(ex["out"].strip(), "stdin_ok")
+
+            # Kill underlying worker process to verify idempotent EOF auto-recovery
+            sess = mux._pool.get_nowait()
+            sess._proc.kill()
+            sess._proc.wait(timeout=3)
+            mux._pool.put_nowait(sess)
+            r_rec = mux.call({"op": "read", "path": target, "start": 1, "end": 5, "cap": 1000}, timeout=10, idempotent=True)
+            self.assertEqual(r_rec["rc"], 0)
+            self.assertIn("return 'hello'", r_rec["out"])
+        finally:
+            mux.close_all()
 
 
 if __name__ == "__main__":

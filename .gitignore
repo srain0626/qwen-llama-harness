@@ -10,3 +10,7 @@ build/
 *token*.txt
 *api-key*
 qwen-harness.json
+*.exe
+*.o
+*.out
+qh-fast-*

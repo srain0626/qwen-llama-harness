@@ -42,6 +42,11 @@ An ultra-lightweight, **zero-dependency** (Python standard library only) agent h
 - **Codebase indexing & Long-Term Memory 2.0 (v3.4.0)**:
   - `repo_map` (pure stdlib `ast` for Python + regex scanner for Rust/TS/JS/Go/C/C++/Java/Kotlin/Lean, cached by commit SHA or mtime in `repo_index.json`) and `symbol_impact` (classifies `[Definitions]`, `[Related Tests]`, and `[Callers & References]` across local, remote, and bare git repos, or auto-extracts changed symbols from `git diff base_rev..rev`).
   - Long-Term Memory 2.0: hybrid Okapi BM25 + tag + recency + $Q$-utility recall (`memory_index.json`), deduplicated/redacted `memory_append` (strips repeated dates & merges near-duplicates), unified `memory_search` across `MEMORY.md` / episodic cases / evolved rules, automatic high-reward lesson recycling, and consolidation/archiving inside `--evolve` (`/evolve`).
+- **Native search acceleration & persistent SSH multiplexing (v3.5.0)**:
+  - Dual-source zero-dependency native helper `qh-fast` (`native/qh_fast.c` in portable C11 + `native/qh_fast.rs` in zero-crate Rust 2021 `std`): builds on demand (Linux, macOS, Windows MinGW/MSVC-adjacent via `gcc`/`cc`/`clang` or `rustc`) into `<state_dir>/bin/` (or `~/.cache/qwen-harness/` remotely) with a 256-byte ASCII-lowercased trigram Bloom filter + compact symbol table for `query`, `candidates`, `symbols`, and `impact`.
+  - Fast search router (`search.native_helper`, `search.prefer_rg`, `search.git_threads`): routes `qh-fast` → `rg --max-filesize 2M` (optionally pre-filtered by trigram `candidates`) / `fd`·`fdfind` → `git grep --threads=8` (bare git repos & revisions) → pure Python fallback.
+  - Cross-platform persistent byte-length-prefixed `SshMultiplexer` (`remote.multiplex`, `remote.mux_pool_size`, `remote.mux_idle_s`, `remote.native_helper`): eliminates per-call SSH handshake overhead on Windows (where OpenSSH `ControlMaster` does not multiplex), Linux, and macOS. Runs `read`/`write`/`edit` in-process with zero child spawns, handles `symbols`/`impact` (including `base_rev..rev` diff extraction) in a single RTT, isolates child `stdin`, retries idempotent ops once on EOF, and falls back to one-shot SSH if spawning fails.
+  - `--doctor` now reports detected local search tools (`native`, `rg`, `fd`, `ctags`) and live SSH mux cold/warm RTT + remote native helper status.
 - **Seamless mid-task update resume (`checkpoint_schema: 2`)**: saves redacted full conversation `messages`, `read_records`, `seen_calls`, retry counters, and token calibration after every tool call, gate rejection, and critic revision. Automatically repairs dangling `tool_calls` if killed mid-batch, ignores already-completed checkpoints, and gracefully falls back to summary resume for legacy checkpoints.
 - **Great DX**: `--doctor`, `--init`, `--chat` interactive REPL, `--output-format json`, live event stream (`@@think`/`@@say`/`@@cmd`/`@@result`/`@@sys`), and atomic `status.json`.
 
@@ -110,7 +115,8 @@ See [config.example.json](config.example.json) (minimal) and [examples/config.fu
 | `context.n_ctx` | `0` | `0` = auto-detect from llama.cpp `/props` (fallback `65536`) |
 | `context.mask_at_tokens` | `0` | `0` = 72% of usable prompt budget (`n_ctx - max_tokens`) |
 | `context.compact_at_tokens` | `0` | `0` = 88% of usable prompt budget |
-| `remote` | `{}` | Optional SSH host, roots, `env_file`, `heavy_command_wrapper`, `heavy_commands` |
+| `search` | `native_helper: true`, `prefer_rg: true`, `git_threads: 8` | Auto-compile `qh-fast`, prefer `rg`/`fd`, and thread count for `git grep` |
+| `remote` | `{}` | Optional SSH host, roots, `env_file`, `heavy_command_wrapper`, `heavy_commands`, `multiplex`, `mux_pool_size`, `mux_idle_s`, `native_helper` |
 | `mcp_servers` | `{}` | HTTP+SSE (`url`) or stdio (`command`) MCP servers (`mcp__<server>__<tool>`) |
 | `a2a` | `{}` | Optional A2A endpoint (`url`, `token_env`/`token_file`) |
 

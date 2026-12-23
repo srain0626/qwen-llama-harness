@@ -50,6 +50,11 @@
     "adversarial_probe": "auto",
     "probe_steps": 8
   },
+  "search": {
+    "native_helper": true,
+    "prefer_rg": true,
+    "git_threads": 8
+  },
   "steps": {
     "tier": "auto",
     "tiers": {

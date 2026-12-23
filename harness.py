@@ -58,6 +58,7 @@ import hmac
 import json
 import math
 import os
+import platform
 import posixpath
 import queue
 import re
@@ -69,8 +70,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -488,6 +490,11 @@ def default_config() -> dict:
             "adversarial_probe": "auto",  # auto | true | false
             "probe_steps": 8,
         },
+        "search": {
+            "native_helper": True,
+            "prefer_rg": True,
+            "git_threads": 8,
+        },
         "remote": {},
         "mcp_servers": {},
         "a2a": {},
@@ -791,6 +798,7 @@ class Harness:
             "completion_tokens": 0, "gate_rejections": 0, "critic_rounds": 0,
             "critic_revisions": 0, "notes": 0, "resumes": 0, "auto_resumes": 0,
             "subagent_runs": 0, "subagent_probes": 0,
+            "ssh_mux_calls": 0, "ssh_oneshot_calls": 0,
         }
         self.status = {
             "version": VERSION, "state": "idle", "task_id": None, "title": "",
@@ -799,6 +807,8 @@ class Harness:
             "context_chars": 0, "context_tokens": 0, "stats": self.stats,
         }
         self._started: float | None = None
+        self._ssh_mux: SshMultiplexer | None = None
+        self._ssh_mux_lock = threading.Lock()
 
     # ---------- Status & Logging ----------
     def set_status(self, **kw) -> None:
@@ -946,14 +956,141 @@ class Harness:
         body = "".join(f"{i}: {lines[i-1]}" for i in range(start, end + 1))
         return f"[{path} {start}-{end}/{len(lines)}]\n{body}"
 
+    def _search_cfg(self) -> dict:
+        sc = self.cfg.get("search")
+        return sc if isinstance(sc, dict) else {}
+
+    def _qh_index_path(self, root_full: str) -> str:
+        norm = os.path.normpath(root_full).replace("\\", "/")
+        return os.path.join(self.state_dir, f"qhidx-{hashlib.sha1(norm.encode('utf-8', 'replace')).hexdigest()[:10]}.bin")
+
     def grep(self, pattern: str, path: str = ".", glob: str = "*") -> str:
-        full, rx, hits, files = self.resolve(path), re.compile(pattern), [], []
+        full = self.resolve(path)
+        rx = re.compile(pattern)
         if os.path.isfile(full):
-            files = [full]
-        else:
-            for dp, dns, fns in os.walk(full):
-                dns[:] = [d for d in dns if d not in (".git", "target", "node_modules", "__pycache__", ".venv")]
-                files += [os.path.join(dp, fn) for fn in fns if fnmatch.fnmatch(fn, glob)]
+            hits = []
+            try:
+                if os.path.getsize(full) <= 2_000_000:
+                    with open(full, encoding="utf-8", errors="replace") as f:
+                        for i, line in enumerate(f, 1):
+                            if rx.search(line):
+                                hits.append(f"{os.path.basename(full)}:{i}: {line.rstrip()[:200]}")
+                                if len(hits) >= 50:
+                                    return "\n".join(hits) + "\n(top 50)"
+            except OSError:
+                return "(no matches)"
+            return "\n".join(hits) or "(no matches)"
+
+        sc = self._search_cfg()
+        native_on = bool(sc.get("native_helper", True))
+        prefer_rg = bool(sc.get("prefer_rg", True))
+        git_threads = max(1, int(sc.get("git_threads", 8) or 8))
+        is_bare = full.endswith(".git") or os.path.isfile(os.path.join(full, "HEAD"))
+
+        # 1) Native trigram-indexed literal query
+        if native_on and not is_bare and _is_pure_literal_pattern(pattern):
+            qh = ensure_local_qh_fast(self.state_dir, enabled=True)
+            if qh:
+                idx_path = self._qh_index_path(full)
+                try:
+                    p = subprocess.run(
+                        [qh, "query", full, idx_path, pattern, glob or "*", "50", "0"],
+                        capture_output=True, text=True, timeout=30,
+                        encoding="utf-8", errors="replace", **_headless(),
+                    )
+                    if p.returncode == 0 and p.stdout.strip():
+                        return p.stdout.strip()
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+        # 2) ripgrep (optionally pre-filtered via qh-fast trigram candidates)
+        rg_bin = _find_rg() if (prefer_rg and not is_bare) else None
+        if rg_bin:
+            cand_args: list[str] | None = None
+            hint = _extract_regex_literal_hint(pattern)
+            if native_on and hint:
+                qh = ensure_local_qh_fast(self.state_dir, enabled=True)
+                if qh:
+                    idx_path = self._qh_index_path(full)
+                    try:
+                        cp = subprocess.run(
+                            [qh, "candidates", full, idx_path, hint, glob or "*"],
+                            capture_output=True, text=True, timeout=20,
+                            encoding="utf-8", errors="replace", **_headless(),
+                        )
+                        if cp.returncode == 0:
+                            cands = [ln.strip() for ln in cp.stdout.splitlines() if ln.strip()]
+                            if not cands:
+                                return "(no matches)"
+                            if len(cands) <= 120 and sum(len(c) + 1 for c in cands) < 12000:
+                                cand_args = cands
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            cmd = [rg_bin, "--no-heading", "--line-number", "--color=never",
+                   "--max-filesize", "2M"]
+            if cand_args is not None:
+                cmd += ["-e", pattern, "--", *cand_args]
+                rg_cwd = full
+            else:
+                for ex in (".git", "target", "node_modules", "__pycache__", ".venv"):
+                    cmd += ["-g", f"!{ex}"]
+                if glob and glob != "*":
+                    cmd += ["-g", glob]
+                cmd += ["-e", pattern, "--", full]
+                rg_cwd = full
+            try:
+                p = subprocess.run(
+                    cmd, cwd=rg_cwd, capture_output=True, text=True, timeout=30,
+                    encoding="utf-8", errors="replace", **_headless(),
+                )
+                if p.returncode in (0, 1):
+                    if p.returncode == 1 or not p.stdout.strip():
+                        return "(no matches)"
+                    hits = []
+                    for ln in p.stdout.splitlines():
+                        rel_ln = ln
+                        if ln.startswith(full + os.sep) or ln.startswith(full + "/"):
+                            rel_ln = ln[len(full) + 1:]
+                        parts = rel_ln.split(":", 2)
+                        if len(parts) == 3:
+                            hits.append(f"{parts[0].replace(chr(92), '/')}:{parts[1]}: {parts[2][:200]}")
+                        else:
+                            hits.append(rel_ln[:220])
+                        if len(hits) >= 50:
+                            return "\n".join(hits) + "\n(top 50)"
+                    return "\n".join(hits) or "(no matches)"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        # 3) Multi-threaded git grep for bare repositories
+        if is_bare:
+            cmd = ["git", "-C", full, "grep", "-n", "-I", f"--threads={git_threads}", "-E", "-e", pattern, "HEAD"]
+            if glob and glob != "*":
+                cmd += ["--", glob]
+            try:
+                p = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=30,
+                    encoding="utf-8", errors="replace", **_headless(),
+                )
+                if p.returncode == 0 and p.stdout.strip():
+                    hits = []
+                    for ln in p.stdout.splitlines():
+                        if ln.startswith("HEAD:"):
+                            ln = ln[5:]
+                        hits.append(ln[:220])
+                        if len(hits) >= 50:
+                            return "\n".join(hits) + "\n(top 50)"
+                    return "\n".join(hits) or "(no matches)"
+                if p.returncode == 1:
+                    return "(no matches)"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        # 4) Portable stdlib fallback
+        hits, files = [], []
+        for dp, dns, fns in os.walk(full):
+            dns[:] = [d for d in dns if d not in (".git", "target", "node_modules", "__pycache__", ".venv")]
+            files += [os.path.join(dp, fn) for fn in fns if fnmatch.fnmatch(fn, glob)]
         for fp in files[:3000]:
             try:
                 if os.path.getsize(fp) > 2_000_000:
@@ -1149,7 +1286,26 @@ class Harness:
             return bool(self._remote_write_guard(full))
         return True
 
-    def _ssh(self, command: str, timeout: int = 120, stdin_data: str | None = None) -> tuple[int, str]:
+    def _use_mux(self) -> bool:
+        return (
+            bool(self.remote.get("host"))
+            and bool(self.remote.get("multiplex", True))
+            and "_ssh" not in self.__dict__
+        )
+
+    def _get_mux(self) -> SshMultiplexer:
+        with self._ssh_mux_lock:
+            if self._ssh_mux is None:
+                self._ssh_mux = SshMultiplexer(self.remote)
+            return self._ssh_mux
+
+    def _mux_call(self, payload: dict, timeout: int = 120, idempotent: bool = True) -> dict:
+        res = self._get_mux().call(payload, timeout=timeout, idempotent=idempotent)
+        with self._stats_lock:
+            self.stats["ssh_mux_calls"] += 1
+        return res
+
+    def _ssh_oneshot(self, command: str, timeout: int = 120, stdin_data: str | None = None) -> tuple[int, str]:
         host = self.remote.get("host")
         if not host:
             raise ValueError("remote.host not configured")
@@ -1165,7 +1321,23 @@ class Harness:
             timeout=max(5, min(int(timeout), 600)),
             encoding="utf-8", errors="replace", input=stdin_data, **_headless(),
         )
+        with self._stats_lock:
+            self.stats["ssh_oneshot_calls"] += 1
         return proc.returncode, _format_stdio(proc.stdout, proc.stderr)[:RESULT_CAP]
+
+    def _ssh(self, command: str, timeout: int = 120, stdin_data: str | None = None) -> tuple[int, str]:
+        if self._use_mux():
+            try:
+                res = self._mux_call(
+                    {"op": "exec", "command": command, "timeout": max(5, min(int(timeout), 600)),
+                     "stdin_data": stdin_data},
+                    timeout=max(10, min(int(timeout), 600) + 15),
+                    idempotent=False,
+                )
+                return int(res.get("rc", 1)), str(res.get("out", ""))[:RESULT_CAP]
+            except _MuxSpawnError:
+                pass
+        return self._ssh_oneshot(command, timeout=timeout, stdin_data=stdin_data)
 
     def remote_exec(self, argv, cwd: str = ".", timeout: int = 120) -> str:
         if not isinstance(argv, list) or not argv:
@@ -1196,13 +1368,40 @@ class Harness:
 
     def remote_read(self, path: str, start: int = 1, end: int = 200) -> str:
         full = self._remote_path(path)
+        s_ln, e_ln = max(1, int(start)), max(1, int(end))
+        if self._use_mux():
+            try:
+                res = self._mux_call(
+                    {"op": "read", "path": full, "start": s_ln, "end": e_ln, "cap": RESULT_CAP},
+                    timeout=30, idempotent=True,
+                )
+                rc = int(res.get("rc", 1))
+                out = str(res.get("out", ""))
+                return out if rc == 0 else f"error exit={rc}\n{out}"
+            except _MuxSpawnError:
+                pass
         code, out = self._ssh(
-            f"sed -n '{int(start)},{int(end)}p' {shlex.quote(full)} | head -c {RESULT_CAP}"
+            f"sed -n '{s_ln},{e_ln}p' {shlex.quote(full)} | head -c {RESULT_CAP}"
         )
         return out if code == 0 else f"error exit={code}\n{out}"
 
     def remote_grep(self, pattern: str, path: str = ".", glob: str = "*") -> str:
         full = self._remote_path(path)
+        sc = self._search_cfg()
+        if self._use_mux():
+            try:
+                res = self._mux_call(
+                    {"op": "grep", "path": full, "pattern": pattern, "glob": glob or "*",
+                     "max_hits": 50,
+                     "native": bool(self.remote.get("native_helper", sc.get("native_helper", True))),
+                     "prefer_rg": bool(sc.get("prefer_rg", True)),
+                     "git_threads": max(1, int(sc.get("git_threads", 8) or 8))},
+                    timeout=45, idempotent=True,
+                )
+                if res.get("ok"):
+                    return str(res.get("out", "")).strip() or "(no matches)"
+            except _MuxSpawnError:
+                pass
         code, out = self._ssh(
             f"grep -rn --include={shlex.quote(glob)} -e {shlex.quote(pattern)} "
             f"{shlex.quote(full)} 2>/dev/null | head -50"
@@ -1213,6 +1412,15 @@ class Harness:
         full = self._remote_path(path)
         if not self._remote_writable(full):
             raise ValueError("remote write outside writable roots")
+        if self._use_mux():
+            try:
+                res = self._mux_call(
+                    {"op": "write", "path": full, "content": content},
+                    timeout=45, idempotent=False,
+                )
+                return f"wrote remote {path}" if res.get("rc", 1) == 0 else f"error {res.get('out', '')}"
+            except _MuxSpawnError:
+                pass
         b64 = base64.b64encode(content.encode()).decode()
         code, out = self._ssh(
             f"mkdir -p {shlex.quote(posixpath.dirname(full))} && "
@@ -1226,6 +1434,17 @@ class Harness:
         full = self._remote_path(path)
         if not self._remote_writable(full):
             raise ValueError("remote edit outside writable roots")
+        if self._use_mux():
+            try:
+                res = self._mux_call(
+                    {"op": "edit", "path": full, "old": old, "new": new},
+                    timeout=45, idempotent=False,
+                )
+                rc = int(res.get("rc", 1))
+                out = str(res.get("out", ""))
+                return out if rc == 0 else f"error exit={rc}\n{out}"
+            except _MuxSpawnError:
+                pass
         script = (
             "import difflib,json,os,sys\n"
             "d=json.load(sys.stdin)\n"
@@ -1466,6 +1685,7 @@ class Harness:
                 pass
             return payload
 
+        git_threads = max(1, int(self._search_cfg().get("git_threads", 8) or 8))
         if use_git:
             target_rev = rev or "HEAD"
             if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", target_rev):
@@ -1478,7 +1698,9 @@ class Harness:
                     return cache[ckey]
                 rc_ls, ls_out = _run_git_text(["ls-tree", "-r", "--name-only", head_sha], timeout=45)
                 files = [ln.strip() for ln in ls_out.splitlines() if ln.strip()][:2000] if rc_ls == 0 else []
-                rc_gr, gr_out = _run_git_text(["grep", "-n", "-I", "-E", sym_ere, head_sha], timeout=60)
+                rc_gr, gr_out = _run_git_text(
+                    ["grep", "-n", "-I", f"--threads={git_threads}", "-E", sym_ere, head_sha], timeout=60
+                )
                 symbols: dict[str, list[str]] = {}
                 if rc_gr == 0:
                     prefix = head_sha + ":"
@@ -1561,6 +1783,46 @@ class Harness:
 
     def repo_map(self, path: str = ".", query: str = "", rev: str = "",
                  max_files: int = 40) -> str:
+        limit = max(1, min(80, int(max_files or 40)))
+        sc = self._search_cfg()
+        git_threads = max(1, int(sc.get("git_threads", 8) or 8))
+        is_remote = self._is_remote_path_spec(path)
+        if is_remote and self._use_mux():
+            full_r = self._remote_path(path)
+            try:
+                res = self._mux_call(
+                    {"op": "symbols", "path": full_r, "query": query, "rev": rev,
+                     "max_files": limit, "git_threads": git_threads,
+                     "native": bool(self.remote.get("native_helper", sc.get("native_helper", True)))},
+                    timeout=60, idempotent=True,
+                )
+                if res.get("ok") and res.get("out"):
+                    out_txt = str(res["out"]).strip()
+                    if out_txt.startswith("[Repo Map: . "):
+                        out_txt = f"[Repo Map: {path} " + out_txt[len("[Repo Map: . "):]
+                    return out_txt
+            except _MuxSpawnError:
+                pass
+        elif not is_remote and not rev and bool(sc.get("native_helper", True)):
+            full_l = self.resolve(path)
+            is_bare = full_l.endswith(".git") or os.path.isfile(os.path.join(full_l, "HEAD"))
+            if not is_bare and os.path.isdir(full_l):
+                qh = ensure_local_qh_fast(self.state_dir, enabled=True)
+                if qh:
+                    try:
+                        p = subprocess.run(
+                            [qh, "symbols", full_l, self._qh_index_path(full_l), query or "", str(limit)],
+                            capture_output=True, text=True, timeout=30,
+                            encoding="utf-8", errors="replace", **_headless(),
+                        )
+                        if p.returncode == 0 and p.stdout.strip():
+                            out_txt = p.stdout.strip()
+                            if out_txt.startswith("[Repo Map: . "):
+                                out_txt = f"[Repo Map: {path} " + out_txt[len("[Repo Map: . "):]
+                            return out_txt
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
         idx = self._build_or_load_repo_index(path=path, rev=rev)
         files: list[str] = list(idx.get("files") or [])
         symbols: dict[str, list[str]] = dict(idx.get("symbols") or {})
@@ -1580,7 +1842,6 @@ class Harness:
                     score += 2.0
             scored.append((score, rel))
         scored.sort(key=lambda x: (-x[0], x[1]))
-        limit = max(1, min(80, int(max_files or 40)))
         picked = scored[:limit]
         head = idx.get("head") or ""
         head_tag = f"@{head[:8]}" if re.fullmatch(r"[0-9a-f]{7,40}", head) else (f" ({head})" if head else "")
@@ -1602,12 +1863,35 @@ class Harness:
                       base_rev: str = "") -> str:
         is_remote = self._is_remote_path_spec(path)
         full = self._remote_path(path) if is_remote else self.resolve(path)
+        sc = self._search_cfg()
+        git_threads = max(1, int(sc.get("git_threads", 8) or 8))
         if isinstance(symbols, str):
             sym_list = [s.strip() for s in re.split(r"[\s,;]+", symbols) if s.strip()]
         elif isinstance(symbols, list):
             sym_list = [str(s).strip() for s in symbols if str(s).strip()]
         else:
             sym_list = []
+
+        if is_remote and self._use_mux():
+            pre_syms = list(dict.fromkeys(
+                s for s in sym_list if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,}", s)
+            ))[:12]
+            if pre_syms or base_rev:
+                if base_rev and not re.fullmatch(r"[A-Za-z0-9._/~^-]+", base_rev):
+                    raise ValueError("invalid git ref in base_rev/rev")
+                if rev and not re.fullmatch(r"[A-Za-z0-9._/~^-]+", rev):
+                    raise ValueError("invalid git ref in base_rev/rev")
+                try:
+                    res = self._mux_call(
+                        {"op": "impact", "path": full, "symbols": pre_syms,
+                         "rev": rev, "base_rev": base_rev, "git_threads": git_threads,
+                         "native": bool(self.remote.get("native_helper", sc.get("native_helper", True)))},
+                        timeout=60, idempotent=True,
+                    )
+                    if res.get("ok") and res.get("out"):
+                        return str(res["out"]).strip()[:4500]
+                except _MuxSpawnError:
+                    pass
 
         def _git_raw(gargs: list[str], timeout: int = 45) -> tuple[int, str]:
             if is_remote:
@@ -1651,6 +1935,21 @@ class Harness:
         if not clean_syms:
             raise ValueError("provide valid symbols or a base_rev with diffed definitions")
 
+        if (not is_remote and not rev and not base_rev and bool(sc.get("native_helper", True))
+                and not full.endswith(".git") and not os.path.isfile(os.path.join(full, "HEAD"))):
+            qh = ensure_local_qh_fast(self.state_dir, enabled=True)
+            if qh:
+                try:
+                    p = subprocess.run(
+                        [qh, "impact", full, self._qh_index_path(full), ",".join(clean_syms)],
+                        capture_output=True, text=True, timeout=30,
+                        encoding="utf-8", errors="replace", **_headless(),
+                    )
+                    if p.returncode == 0 and p.stdout.strip():
+                        return p.stdout.strip()[:4500]
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
         pattern = r"\b(" + "|".join(re.escape(s) for s in clean_syms) + r")\b"
         raw_hits: list[str] = []
         use_git = bool(rev) or full.endswith(".git") or (not is_remote and os.path.isfile(os.path.join(full, "HEAD"))) or is_remote
@@ -1658,7 +1957,9 @@ class Harness:
             target_rev = rev or "HEAD"
             if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", target_rev):
                 raise ValueError(f"invalid git revision: {target_rev}")
-            rc_g, g_out = _git_raw(["grep", "-n", "-I", "-E", pattern, target_rev], timeout=45)
+            rc_g, g_out = _git_raw(
+                ["grep", "-n", "-I", f"--threads={git_threads}", "-E", pattern, target_rev], timeout=45
+            )
             if rc_g == 0:
                 prefix = target_rev + ":"
                 for ln in g_out.splitlines()[:300]:
@@ -1867,6 +2168,14 @@ class Harness:
 
     # ---------- MCP & A2A ----------
     def close(self) -> None:
+        with getattr(self, "_ssh_mux_lock", threading.Lock()):
+            mux = getattr(self, "_ssh_mux", None)
+            self._ssh_mux = None
+        if mux is not None:
+            try:
+                mux.close_all()
+            except Exception:  # noqa: BLE001
+                pass
         for client in getattr(self, "_mcp", {}).values():
             try:
                 client.close()
@@ -3122,6 +3431,851 @@ def adversarial_probe_review(h: Harness, cfg: dict, budgets: dict, model: str,
     passed = bool(re.match(r"^(?:verdict\s*[:=]\s*)?PASS\b", first_line, re.I)) \
         and "REVISE" not in first_line.upper()
     return passed, text
+
+
+# ---------- Native Accelerators & Persistent SSH Multiplexer ----------
+_NATIVE_BIN_CACHE: dict[tuple[str, str], str] = {}
+_NATIVE_BUILD_LOCK = threading.Lock()
+
+
+def _find_rg() -> str | None:
+    return shutil.which("rg")
+
+
+def _find_fd() -> str | None:
+    return shutil.which("fd") or shutil.which("fdfind")
+
+
+def _find_ctags() -> str | None:
+    return shutil.which("ctags")
+
+
+def _is_pure_literal_pattern(pattern: str) -> bool:
+    if not pattern:
+        return False
+    return not any(ch in pattern for ch in ".*+?^$[](){}|\\")
+
+
+def _extract_regex_literal_hint(pattern: str) -> str:
+    """Return a guaranteed literal substring (len >= 3) required by every regex match."""
+    if not pattern:
+        return ""
+    depth_c = 0
+    depth_p = 0
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "[" and depth_c == 0:
+            depth_c = 1
+        elif ch == "]" and depth_c == 1:
+            depth_c = 0
+        elif depth_c == 0:
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")" and depth_p > 0:
+                depth_p -= 1
+            elif ch == "|" and depth_p == 0:
+                return ""
+        i += 1
+
+    runs: list[str] = []
+    cur: list[str] = []
+    i = 0
+    in_class = False
+    in_brace = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            if not in_class and not in_brace and nxt in ".()[]{}+*?^$|\\":
+                cur.append(nxt)
+            else:
+                if cur:
+                    runs.append("".join(cur))
+                    cur = []
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if in_brace:
+            if ch == "}":
+                in_brace = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+            if cur:
+                runs.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        if ch == "{":
+            if i + 1 < n and pattern[i + 1] == "0" and cur:
+                cur.pop()
+            in_brace = True
+            if cur:
+                runs.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        if ch in ("?", "*"):
+            if cur:
+                cur.pop()
+            if cur:
+                runs.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        if ch in (".", "^", "$", "+", "(", ")", "|"):
+            if cur:
+                runs.append("".join(cur))
+                cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        runs.append("".join(cur))
+    valid = [r for r in runs if len(r) >= 3]
+    if not valid:
+        return ""
+    valid.sort(key=lambda r: (len(r), sum(c.isalnum() or c == "_" for c in r)), reverse=True)
+    return valid[0]
+
+
+def _native_sources() -> tuple[str, str, str]:
+    c_path = os.path.join(HERE, "native", "qh_fast.c")
+    rs_path = os.path.join(HERE, "native", "qh_fast.rs")
+    c_src = ""
+    rs_src = ""
+    try:
+        if os.path.isfile(c_path):
+            with open(c_path, encoding="utf-8") as f:
+                c_src = f.read()
+    except OSError:
+        c_src = ""
+    try:
+        if os.path.isfile(rs_path):
+            with open(rs_path, encoding="utf-8") as f:
+                rs_src = f.read()
+    except OSError:
+        rs_src = ""
+    if not c_src and not rs_src:
+        return "", "", ""
+    digest = hashlib.sha1((c_src + "\n---\n" + rs_src).encode("utf-8")).hexdigest()[:10]
+    return c_src, rs_src, digest
+
+
+def _verify_qh_fast_bin(path: str) -> bool:
+    try:
+        p = subprocess.run(
+            [path, "version"], capture_output=True, text=True, timeout=5,
+            encoding="utf-8", errors="replace", **_headless(),
+        )
+        return p.returncode == 0 and p.stdout.strip().startswith("qh-fast ")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def ensure_local_qh_fast(state_dir: str, enabled: bool = True) -> str | None:
+    """Compile or return cached native qh-fast binary (C11 first, then Rust)."""
+    if not enabled:
+        return None
+    c_path = os.path.join(HERE, "native", "qh_fast.c")
+    rs_path = os.path.join(HERE, "native", "qh_fast.rs")
+    c_src, rs_src, src_hash = _native_sources()
+    if not src_hash:
+        return None
+    cache_key = (os.path.abspath(state_dir), src_hash)
+    with _NATIVE_BUILD_LOCK:
+        cached = _NATIVE_BIN_CACHE.get(cache_key)
+        if cached is not None:
+            if cached and os.path.isfile(cached):
+                return cached
+            return None
+        bin_dir = os.path.join(state_dir, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        plat = sys.platform
+        arch = (platform.machine() or "unknown").lower()
+        ext = ".exe" if os.name == "nt" else ""
+        target = os.path.join(bin_dir, f"qh-fast-{plat}-{arch}-{src_hash}{ext}")
+        if os.path.isfile(target) and _verify_qh_fast_bin(target):
+            _NATIVE_BIN_CACHE[cache_key] = target
+            return target
+        tmp = os.path.join(bin_dir, f"qh-fast-tmp-{os.getpid()}{ext}")
+        attempts: list[list[str]] = []
+        if c_src and os.path.isfile(c_path):
+            c_compilers = ("gcc", "clang") if os.name == "nt" else ("gcc", "cc", "clang")
+            for cc in c_compilers:
+                exe = shutil.which(cc)
+                if exe:
+                    attempts.append([exe, "-O3", "-std=c11", "-o", tmp, c_path])
+                    break
+        if rs_src and os.path.isfile(rs_path):
+            rustc = shutil.which("rustc")
+            if rustc:
+                attempts.append([rustc, "-C", "opt-level=3", "--edition=2021", "-o", tmp, rs_path])
+        for cmd in attempts:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                p = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=60,
+                    encoding="utf-8", errors="replace", **_headless(),
+                )
+                if p.returncode == 0 and os.path.isfile(tmp):
+                    if os.name != "nt":
+                        os.chmod(tmp, 0o755)
+                    if _verify_qh_fast_bin(tmp):
+                        os.replace(tmp, target)
+                        _NATIVE_BIN_CACHE[cache_key] = target
+                        return target
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+        _NATIVE_BIN_CACHE[cache_key] = ""
+        return None
+
+
+class _MuxSpawnError(RuntimeError):
+    """Raised when the persistent SSH mux worker could not be started."""
+
+
+_REMOTE_MUX_WORKER_PY = r'''
+import difflib, hashlib, itertools, json, os, platform, re, shutil, subprocess, sys, tempfile
+_C_DIR = os.path.expanduser("~/.cache/qwen-harness")
+_RG = shutil.which("rg")
+_FD = shutil.which("fd") or shutil.which("fdfind")
+_GIT = shutil.which("git")
+_SH = shutil.which("bash") or "/bin/sh"
+_NAT = None
+_REPO_CACHE = {}
+_SYM_ERE = (
+    r"^[[:space:]]*(pub[[:space:]]+)?(async[[:space:]]+)?"
+    r"(fn|struct|enum|trait|type|class|def|func|interface|theorem|lemma|inductive|"
+    r"export[[:space:]]+(async[[:space:]]+)?(function|class|interface|type))"
+    r"[[:space:]]+[A-Za-z_][A-Za-z0-9_]*"
+)
+_SKIP = {".git","target","node_modules","__pycache__",".venv","dist","build",".qwen-harness"}
+def _send(obj):
+    b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"{len(b)}\n".encode("ascii") + b)
+    sys.stdout.buffer.flush()
+def _recv():
+    hdr = sys.stdin.buffer.readline()
+    if not hdr:
+        return None
+    n = int(hdr.strip())
+    buf = bytearray()
+    while len(buf) < n:
+        ch = sys.stdin.buffer.read(n - len(buf))
+        if not ch:
+            return None
+        buf.extend(ch)
+    return json.loads(buf.decode("utf-8"))
+def _fmt(out, err):
+    out = out or ""
+    err = err or ""
+    return (f"{out}\n[stderr]\n{err}" if out else f"[stderr]\n{err}") if err else out
+def _idx_path(root):
+    os.makedirs(_C_DIR, exist_ok=True)
+    return os.path.join(_C_DIR, "qhidx-" + hashlib.sha1(root.encode("utf-8","replace")).hexdigest()[:10] + ".bin")
+def _is_bare(p):
+    return p.endswith(".git") or os.path.isfile(os.path.join(p, "HEAD"))
+def _pure_lit(pat):
+    return bool(pat) and not any(c in pat for c in ".*+?^$[](){}|\\")
+def _ensure_native(req):
+    global _NAT
+    h = str(req.get("src_hash") or "")
+    if not h:
+        return {"ok": True, "native_path": _NAT, "reason": "no hash"}
+    os.makedirs(_C_DIR, exist_ok=True)
+    plat = sys.platform
+    arch = (platform.machine() or "unknown").lower()
+    tgt = os.path.join(_C_DIR, f"qh-fast-{plat}-{arch}-{h}")
+    if os.path.isfile(tgt):
+        try:
+            p = subprocess.run([tgt, "version"], capture_output=True, text=True, timeout=5)
+            if p.returncode == 0 and p.stdout.strip().startswith("qh-fast "):
+                _NAT = tgt
+                return {"ok": True, "native_path": tgt, "cached": True}
+        except Exception:
+            pass
+    c_src = req.get("c_src") or ""
+    rs_src = req.get("rs_src") or ""
+    with tempfile.TemporaryDirectory() as td:
+        for kind, src, compilers, args_fn in (
+            ("c", c_src, ("gcc", "cc", "clang"), lambda cc, sp, tp: [cc, "-O3", "-std=c11", "-o", tp, sp]),
+            ("rs", rs_src, ("rustc",), lambda rc, sp, tp: [rc, "-C", "opt-level=3", "--edition=2021", "-o", tp, sp]),
+        ):
+            if not src:
+                continue
+            comp = next((shutil.which(c) for c in compilers if shutil.which(c)), None)
+            if not comp:
+                continue
+            sp = os.path.join(td, f"qh_fast.{kind}")
+            tp = os.path.join(td, "qh-fast")
+            with open(sp, "w", encoding="utf-8") as f:
+                f.write(src)
+            try:
+                p = subprocess.run(args_fn(comp, sp, tp), capture_output=True, text=True, timeout=60)
+                if p.returncode == 0 and os.path.isfile(tp):
+                    os.chmod(tp, 0o755)
+                    vp = subprocess.run([tp, "version"], capture_output=True, text=True, timeout=5)
+                    if vp.returncode == 0 and vp.stdout.strip().startswith("qh-fast "):
+                        dst_tmp = tgt + f".tmp.{os.getpid()}"
+                        shutil.copy2(tp, dst_tmp)
+                        os.chmod(dst_tmp, 0o755)
+                        os.replace(dst_tmp, tgt)
+                        _NAT = tgt
+                        return {"ok": True, "native_path": tgt, "compiler": os.path.basename(comp)}
+            except Exception:
+                continue
+    return {"ok": True, "native_path": None, "reason": "no working compiler"}
+def _op_exec(req):
+    cmd = str(req.get("command") or "")
+    tmo = max(5, min(int(req.get("timeout") or 120), 600))
+    sd = req.get("stdin_data")
+    kw = {"capture_output": True, "text": True, "timeout": tmo, "errors": "replace"}
+    if sd is None:
+        kw["stdin"] = subprocess.DEVNULL
+    else:
+        kw["input"] = sd
+    p = subprocess.run([_SH, "-c", cmd], **kw)
+    return {"ok": True, "rc": p.returncode, "out": _fmt(p.stdout, p.stderr)[:6000]}
+def _op_read(req):
+    p = str(req["path"])
+    s = max(1, int(req.get("start") or 1))
+    e = max(1, int(req.get("end") or 200))
+    cap = int(req.get("cap") or 6000)
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            out = "".join(itertools.islice(f, s - 1, e))
+        return {"ok": True, "rc": 0, "out": out[:cap]}
+    except OSError as ex:
+        return {"ok": True, "rc": 1, "out": str(ex)}
+def _op_write(req):
+    p = str(req["path"])
+    content = str(req.get("content") or "")
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+        tmp = p + ".tmp-qh"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, p)
+        return {"ok": True, "rc": 0, "out": "wrote"}
+    except OSError as ex:
+        return {"ok": True, "rc": 1, "out": str(ex)}
+def _op_edit(req):
+    p, old, new = str(req["path"]), str(req["old"]), str(req["new"])
+    try:
+        with open(p, encoding="utf-8") as f:
+            t = f.read()
+    except OSError as ex:
+        return {"ok": True, "rc": 1, "out": str(ex)}
+    c = t.count(old)
+    if c > 1:
+        ls, pos = [], 0
+        while True:
+            i = t.find(old, pos)
+            if i < 0: break
+            ls.append(str(t.count("\n", 0, i) + 1)); pos = i + max(1, len(old))
+        return {"ok": True, "rc": 1, "out": f"old occurs {c} times (lines {', '.join(ls[:10])}), need 1"}
+    if c == 0:
+        sl, ol = t.splitlines(), old.splitlines()
+        w = max(1, len(ol))
+        on = "\n".join(x.strip() for x in ol)
+        br, bi = 0.0, 0
+        lim = min(len(sl), 4000)
+        st = 1 if lim <= 1500 else max(1, w // 2)
+        for i in range(0, max(1, lim - w + 1), st):
+            r = difflib.SequenceMatcher(None, on, "\n".join(x.strip() for x in sl[i:i+w])).quick_ratio()
+            if r > br: br, bi = r, i
+        if sl:
+            br = difflib.SequenceMatcher(None, on, "\n".join(x.strip() for x in sl[bi:bi+w])).ratio()
+        if br >= 0.35:
+            s, e = bi + 1, min(len(sl), bi + w)
+            sn = "\n".join(f"{k}: {sl[k-1]}" for k in range(s, e + 1))[:600]
+            return {"ok": True, "rc": 1, "out": f"old occurs 0 times, need 1. closest ({s}-{e}, sim {br:.2f}):\n{sn}"}
+        return {"ok": True, "rc": 1, "out": "old occurs 0 times, need 1"}
+    u = t.replace(old, new)
+    if p.endswith(".py"):
+        try: compile(u, p, "exec")
+        except SyntaxError as ex:
+            return {"ok": True, "rc": 1, "out": f"edit refused, syntax error: {ex}"}
+    tmp = p + ".tmp-qh"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(u)
+    os.replace(tmp, p)
+    return {"ok": True, "rc": 0, "out": "edited\n"}
+def _op_grep(req):
+    root = str(req["path"])
+    pat = str(req["pattern"])
+    glob = str(req.get("glob") or "*")
+    mh = max(1, min(int(req.get("max_hits") or 50), 200))
+    use_nat = bool(req.get("native", True)) and bool(_NAT)
+    prefer_rg = bool(req.get("prefer_rg", True)) and bool(_RG)
+    gt = max(1, int(req.get("git_threads") or 8))
+    if use_nat and not _is_bare(root) and os.path.isdir(root) and _pure_lit(pat):
+        p = subprocess.run([_NAT, "query", root, _idx_path(root), pat, glob, str(mh), "0"],
+                           capture_output=True, text=True, timeout=30, errors="replace")
+        if p.returncode == 0 and p.stdout.strip():
+            return {"ok": True, "out": p.stdout.strip()}
+    if prefer_rg and not _is_bare(root):
+        cmd = [_RG, "--no-heading", "--line-number", "--color=never", "--max-filesize", "2M"]
+        for ex in (".git","target","node_modules","__pycache__",".venv"):
+            cmd += ["-g", f"!{ex}"]
+        if glob and glob != "*":
+            cmd += ["-g", glob]
+        cmd += ["-e", pat, "--", root]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30, errors="replace")
+        if p.returncode == 1:
+            return {"ok": True, "out": "(no matches)"}
+        if p.returncode == 0:
+            hits = []
+            pref = root.rstrip("/") + "/"
+            for ln in p.stdout.splitlines():
+                hits.append((ln[len(pref):] if ln.startswith(pref) else ln)[:220])
+                if len(hits) >= mh:
+                    return {"ok": True, "out": "\n".join(hits) + f"\n(top {mh})"}
+            return {"ok": True, "out": "\n".join(hits) or "(no matches)"}
+    if _GIT and _is_bare(root):
+        cmd = [_GIT, "-C", root, "grep", "-n", "-I", f"--threads={gt}", "-E", "-e", pat, "HEAD"]
+        if glob and glob != "*":
+            cmd += ["--", glob]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30, errors="replace")
+        if p.returncode == 1:
+            return {"ok": True, "out": "(no matches)"}
+        if p.returncode == 0:
+            all_lines = p.stdout.splitlines()
+            hits = [(ln[5:] if ln.startswith("HEAD:") else ln)[:220] for ln in all_lines[:mh]]
+            if len(all_lines) > mh:
+                hits.append(f"(top {mh})")
+            return {"ok": True, "out": "\n".join(hits) or "(no matches)"}
+    p = subprocess.run(["grep", "-rn", f"--include={glob}", "-e", pat, root],
+                       capture_output=True, text=True, timeout=30, errors="replace")
+    lines = p.stdout.splitlines()[:mh]
+    return {"ok": True, "out": "\n".join(lines) or "(no matches)"}
+def _op_symbols(req):
+    root = str(req["path"])
+    query = str(req.get("query") or "")
+    rev = str(req.get("rev") or "")
+    lim = max(1, min(80, int(req.get("max_files") or 40)))
+    gt = max(1, int(req.get("git_threads") or 8))
+    use_nat = bool(req.get("native", True)) and bool(_NAT)
+    if not rev and not _is_bare(root) and os.path.isdir(root) and use_nat:
+        p = subprocess.run([_NAT, "symbols", root, _idx_path(root), query, str(lim)],
+                           capture_output=True, text=True, timeout=30, errors="replace")
+        if p.returncode == 0 and p.stdout.strip():
+            return {"ok": True, "out": p.stdout.strip()}
+    files, syms, head = [], {}, ""
+    if _GIT and (rev or _is_bare(root)):
+        t_rev = rev or "HEAD"
+        if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", t_rev):
+            return {"ok": False, "err": "invalid git revision"}
+        pr = subprocess.run([_GIT, "-C", root, "rev-parse", t_rev], capture_output=True, text=True, timeout=20, errors="replace")
+        sha = pr.stdout.strip().splitlines()[0] if pr.returncode == 0 and pr.stdout.strip() else ""
+        if re.fullmatch(r"[0-9a-f]{7,40}", sha):
+            head = sha
+            ck = (root, sha)
+            if ck in _REPO_CACHE:
+                files, syms = _REPO_CACHE[ck]
+            else:
+                pl = subprocess.run([_GIT, "-C", root, "ls-tree", "-r", "--name-only", sha],
+                                    capture_output=True, text=True, timeout=45, errors="replace")
+                files = [ln.strip() for ln in pl.stdout.splitlines() if ln.strip()][:2000] if pl.returncode == 0 else []
+                pg = subprocess.run([_GIT, "-C", root, "grep", "-n", "-I", f"--threads={gt}", "-E", _SYM_ERE, sha],
+                                    capture_output=True, text=True, timeout=60, errors="replace")
+                if pg.returncode == 0:
+                    pref = sha + ":"
+                    for ln in pg.stdout.splitlines():
+                        if ln.startswith(pref): ln = ln[len(pref):]
+                        parts = ln.split(":", 2)
+                        if len(parts) == 3:
+                            lst = syms.setdefault(parts[0], [])
+                            if len(lst) < 24:
+                                lst.append(f":{parts[1]} {parts[2].strip()[:90]}")
+                if len(_REPO_CACHE) >= 4:
+                    _REPO_CACHE.pop(next(iter(_REPO_CACHE)))
+                _REPO_CACHE[ck] = (files, syms)
+    if not files and not _is_bare(root):
+        if _FD:
+            pf = subprocess.run([_FD, "--type", "f", "--max-depth", "5", "--exclude", ".git",
+                                 "--exclude", "target", "--exclude", "node_modules", ".", root],
+                                capture_output=True, text=True, timeout=20, errors="replace")
+            pref = root.rstrip("/") + "/"
+            files = [(ln[len(pref):] if ln.startswith(pref) else ln).strip() for ln in pf.stdout.splitlines()[:400] if ln.strip()]
+        else:
+            for dp, dns, fns in os.walk(root):
+                dns[:] = sorted(d for d in dns if d not in _SKIP)
+                for fn in sorted(fns):
+                    files.append(os.path.relpath(os.path.join(dp, fn), root).replace("\\", "/"))
+                    if len(files) >= 400: break
+                if len(files) >= 400: break
+        if _RG:
+            pg = subprocess.run([_RG, "--no-heading", "--line-number", "--color=never", "-e", _SYM_ERE, "--", root],
+                                capture_output=True, text=True, timeout=30, errors="replace")
+            pref = root.rstrip("/") + "/"
+            for ln in pg.stdout.splitlines()[:800]:
+                if ln.startswith(pref): ln = ln[len(pref):]
+                parts = ln.split(":", 2)
+                if len(parts) == 3:
+                    lst = syms.setdefault(parts[0], [])
+                    if len(lst) < 24:
+                        lst.append(f":{parts[1]} {parts[2].strip()[:90]}")
+        head = "remote-fs"
+    kws = list(dict.fromkeys(w for w in re.findall(r"[a-z0-9_]{2,}", query.lower())))[:20]
+    scored = []
+    for rel in files:
+        low = rel.lower()
+        sl = syms.get(rel) or []
+        sb = " ".join(sl).lower()
+        sc = 0.05 * min(10, len(sl))
+        if any(t in low for t in ("src/","lib.","main.","mod.","__init__.py","index.")): sc += 0.5
+        for w in kws:
+            if w in low: sc += 3.0
+            if w in sb: sc += 2.0
+        scored.append((sc, rel))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    picked = scored[:lim]
+    htag = f"@{head[:8]}" if re.fullmatch(r"[0-9a-f]{7,40}", head) else (f" ({head})" if head else "")
+    lines = [f"[Repo Map: .{htag} ({len(files)} files, top {len(picked)})]"]
+    tot = len(lines[0])
+    for _, rel in picked:
+        sl = syms.get(rel) or []
+        blk = rel + ("\n  " + " | ".join(sl[:12]) if sl else "")
+        if tot + len(blk) + 1 > 4000:
+            lines.append("... (truncated)")
+            break
+        lines.append(blk)
+        tot += len(blk) + 1
+    return {"ok": True, "out": "\n".join(lines)}
+def _op_impact(req):
+    root = str(req["path"])
+    syms = [str(s) for s in (req.get("symbols") or []) if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,}", str(s))][:12]
+    rev = str(req.get("rev") or "")
+    base_rev = str(req.get("base_rev") or "")
+    gt = max(1, int(req.get("git_threads") or 8))
+    use_nat = bool(req.get("native", True)) and bool(_NAT)
+    if not syms and base_rev and _GIT:
+        er = rev or "HEAD"
+        if not re.fullmatch(r"[A-Za-z0-9._/~^-]+", base_rev) or not re.fullmatch(r"[A-Za-z0-9._/~^-]+", er):
+            return {"ok": False, "err": "invalid git ref"}
+        pd = subprocess.run([_GIT, "-C", root, "diff", "-U0", f"{base_rev}..{er}"],
+                            capture_output=True, text=True, timeout=45, errors="replace")
+        if pd.returncode == 0:
+            drx = re.compile(r"\b(?:fn|def|class|struct|enum|trait|interface|type|func|theorem|lemma|function|const)\s+([A-Za-z_][A-Za-z0-9_]{2,})")
+            for ln in pd.stdout.splitlines():
+                if ln.startswith("@@") or (ln.startswith(("+","-")) and not ln.startswith(("+++","---"))):
+                    for m in drx.finditer(ln):
+                        tok = m.group(1)
+                        if tok not in syms: syms.append(tok)
+                        if len(syms) >= 12: break
+                if len(syms) >= 12: break
+    if not syms:
+        return {"ok": False, "err": "no valid symbols"}
+    if not rev and not _is_bare(root) and os.path.isdir(root) and use_nat:
+        p = subprocess.run([_NAT, "impact", root, _idx_path(root), ",".join(syms)],
+                           capture_output=True, text=True, timeout=30, errors="replace")
+        if p.returncode == 0 and p.stdout.strip():
+            return {"ok": True, "out": p.stdout.strip()}
+    pat = r"\b(" + "|".join(re.escape(s) for s in syms) + r")\b"
+    hits = []
+    if _GIT and (rev or _is_bare(root)):
+        tr = rev or "HEAD"
+        pg = subprocess.run([_GIT, "-C", root, "grep", "-n", "-I", f"--threads={gt}", "-E", pat, tr],
+                            capture_output=True, text=True, timeout=45, errors="replace")
+        if pg.returncode == 0:
+            pref = tr + ":"
+            hits = [ln[len(pref):] if ln.startswith(pref) else ln for ln in pg.stdout.splitlines()[:250]]
+    elif _RG and not _is_bare(root):
+        pr = subprocess.run([_RG, "--no-heading", "--line-number", "--color=never", "-e", pat, "--", root],
+                            capture_output=True, text=True, timeout=30, errors="replace")
+        pref = root.rstrip("/") + "/"
+        hits = [ln[len(pref):] if ln.startswith(pref) else ln for ln in pr.stdout.splitlines()[:250]]
+    dr = re.compile(r"\b(?:pub\s+)?(?:async\s+)?(?:fn|def|class|struct|enum|trait|interface|type|func|theorem|lemma|function|inductive)\s+(?:" + "|".join(re.escape(s) for s in syms) + r")\b")
+    defs, tests, callers = [], [], []
+    for h in hits:
+        parts = h.split(":", 2)
+        if len(parts) < 3: continue
+        fp, lno, snip = parts[0], parts[1], parts[2].strip()[:140]
+        fmt = f"{fp}:{lno}: {snip}"
+        if dr.search(snip): defs.append(fmt)
+        elif "test" in fp.lower() or "spec" in fp.lower() or "#[test]" in snip or "def test_" in snip: tests.append(fmt)
+        else: callers.append(fmt)
+    sec = [f"[Symbol Impact: {', '.join(syms)} ({len(hits)} hit(s))]"]
+    for lbl, bkt, cap in (("[Definitions]", defs, 12), ("[Related Tests]", tests, 15), ("[Callers & References]", callers, 25)):
+        sec.append(lbl)
+        sec.extend([f"- {x}" for x in bkt[:cap]] if bkt else ["- (none)"])
+    return {"ok": True, "out": "\n".join(sec)[:4500]}
+_OPS = {
+    "ping": lambda r: {"ok": True, "rg": _RG, "fd": _FD, "git": _GIT,
+                       "platform": sys.platform, "arch": (platform.machine() or "unknown").lower(),
+                       "native_path": _NAT},
+    "ensure_native": _ensure_native,
+    "exec": _op_exec,
+    "read": _op_read,
+    "write": _op_write,
+    "edit": _op_edit,
+    "grep": _op_grep,
+    "symbols": _op_symbols,
+    "impact": _op_impact,
+}
+while True:
+    req = _recv()
+    if req is None:
+        break
+    try:
+        op = req.get("op")
+        if op == "batch":
+            res = [_OPS[x["op"]](x) for x in (req.get("ops") or [])]
+            _send({"ok": True, "results": res})
+        elif op in _OPS:
+            _send(_OPS[op](req))
+        else:
+            _send({"ok": False, "err": f"unknown op: {op}"})
+    except Exception as ex:
+        _send({"ok": False, "err": str(ex)[:400]})
+'''
+
+
+class _SshMuxSession:
+    """Single persistent framed SSH worker session (binary pipe + daemon reader)."""
+
+    def __init__(self, remote_cfg: dict, local_cmd: list[str] | None = None):
+        self.created_at = time.monotonic()
+        self.last_used = self.created_at
+        self.alive = False
+        self.native_checked = False
+        self.info: dict = {}
+        self._resp_q: queue.Queue = queue.Queue()
+        self._stderr_tail = bytearray()
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+
+        if local_cmd is not None:
+            cmd = list(local_cmd)
+        else:
+            host = remote_cfg.get("host")
+            if not host:
+                raise _MuxSpawnError("remote.host not configured")
+            ssh = remote_cfg.get("ssh") or "ssh"
+            wb64 = base64.b64encode(zlib.compress(_REMOTE_MUX_WORKER_PY.encode("utf-8"), 9)).decode("ascii")
+            launch = f"python3 -u -c \"import base64,zlib;exec(zlib.decompress(base64.b64decode('{wb64}')).decode())\""
+            cmd = [
+                ssh, "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=10",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=3",
+            ]
+            key = remote_cfg.get("key_file")
+            if key:
+                cmd += ["-o", "IdentitiesOnly=yes", "-i", os.path.expanduser(key)]
+            cmd += [host, launch]
+        try:
+            self._proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0, **_headless(),
+            )
+        except OSError as e:
+            raise _MuxSpawnError(str(e)) from e
+        self.alive = True
+        self._reader = threading.Thread(target=self._read_stdout, daemon=True)
+        self._err_drain = threading.Thread(target=self._read_stderr, daemon=True)
+        self._reader.start()
+        self._err_drain.start()
+
+    def _read_stdout(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        stream = self._proc.stdout
+        try:
+            while True:
+                hdr = stream.readline()
+                if not hdr:
+                    break
+                length = int(hdr.strip())
+                buf = bytearray()
+                while len(buf) < length:
+                    chunk = stream.read(length - len(buf))
+                    if not chunk:
+                        buf = bytearray()
+                        break
+                    buf.extend(chunk)
+                if len(buf) != length:
+                    break
+                msg = json.loads(buf.decode("utf-8"))
+                self._resp_q.put(msg)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self.alive = False
+            self._resp_q.put(None)
+
+    def _read_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        stream = self._proc.stderr
+        try:
+            while True:
+                chunk = stream.read(512)
+                if not chunk:
+                    break
+                self._stderr_tail.extend(chunk)
+                if len(self._stderr_tail) > 1024:
+                    del self._stderr_tail[:-1024]
+        except Exception:  # noqa: BLE001
+            pass
+
+    def stderr_hint(self) -> str:
+        return self._stderr_tail.decode("utf-8", errors="replace").strip()[-200:]
+
+    def request(self, payload: dict, timeout: float = 120.0) -> dict:
+        with self._lock:
+            if not self.alive or self._proc is None or self._proc.stdin is None:
+                raise EOFError("mux session closed")
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            frame = f"{len(body)}\n".encode("ascii") + body
+            try:
+                self._proc.stdin.write(frame)
+                self._proc.stdin.flush()
+            except OSError as e:
+                self.close()
+                raise EOFError(str(e)) from e
+            try:
+                resp = self._resp_q.get(timeout=timeout)
+            except queue.Empty as e:
+                self.close()
+                raise TimeoutError(f"mux request timed out after {timeout:.0f}s") from e
+            if resp is None:
+                hint = self.stderr_hint()
+                self.close()
+                raise EOFError(f"mux EOF ({hint})" if hint else "mux EOF")
+            self.last_used = time.monotonic()
+            return resp
+
+    def close(self) -> None:
+        self.alive = False
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.wait(timeout=1.5)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        for s in (proc.stdout, proc.stderr):
+            try:
+                if s:
+                    s.close()
+            except OSError:
+                pass
+
+
+class SshMultiplexer:
+    """Thread-safe pool of persistent framed SSH worker sessions."""
+
+    def __init__(self, remote_cfg: dict, local_cmd: list[str] | None = None):
+        self.remote_cfg = dict(remote_cfg or {})
+        self.local_cmd = list(local_cmd) if local_cmd is not None else None
+        self.pool_size = max(1, min(int(self.remote_cfg.get("mux_pool_size", 2) or 2), 8))
+        self.idle_s = max(10.0, float(self.remote_cfg.get("mux_idle_s", 300) or 300))
+        self.native_enabled = bool(self.remote_cfg.get("native_helper", True))
+        self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=self.pool_size)
+        self._closed = False
+        atexit.register(self.close_all)
+
+    def _spawn(self) -> _SshMuxSession:
+        sess = _SshMuxSession(self.remote_cfg, local_cmd=self.local_cmd)
+        try:
+            info = sess.request({"op": "ping"}, timeout=20.0)
+            if not info.get("ok"):
+                raise _MuxSpawnError(f"ping failed: {info}")
+            sess.info = info
+        except Exception as e:
+            sess.close()
+            raise _MuxSpawnError(str(e)) from e
+        if self.native_enabled and not sess.native_checked and self.local_cmd is None:
+            sess.native_checked = True
+            c_src, rs_src, src_hash = _native_sources()
+            if src_hash:
+                try:
+                    nres = sess.request(
+                        {"op": "ensure_native", "c_src": c_src, "rs_src": rs_src, "src_hash": src_hash},
+                        timeout=75.0,
+                    )
+                    if nres.get("ok"):
+                        sess.info["native_path"] = nres.get("native_path")
+                except Exception:  # noqa: BLE001
+                    pass
+        return sess
+
+    def _acquire(self) -> _SshMuxSession:
+        now = time.monotonic()
+        while True:
+            try:
+                sess = self._pool.get_nowait()
+            except queue.Empty:
+                return self._spawn()
+            if sess.alive and (now - sess.last_used) < self.idle_s:
+                return sess
+            sess.close()
+
+    def _release(self, sess: _SshMuxSession) -> None:
+        if self._closed or not sess.alive:
+            sess.close()
+            return
+        try:
+            self._pool.put_nowait(sess)
+        except queue.Full:
+            sess.close()
+
+    def call(self, payload: dict, timeout: float = 120.0, idempotent: bool = True) -> dict:
+        if self._closed:
+            raise _MuxSpawnError("multiplexer closed")
+        attempts = 2 if idempotent else 1
+        last_err: Exception | None = None
+        for att in range(attempts):
+            sess = self._acquire()
+            try:
+                res = sess.request(payload, timeout=timeout)
+                self._release(sess)
+                return res
+            except (EOFError, BrokenPipeError, OSError) as e:
+                sess.close()
+                last_err = e
+                if att + 1 >= attempts:
+                    raise
+        raise last_err or EOFError("mux request failed")
+
+    def close_all(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                sess = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            sess.close()
 
 
 # ---------- Codebase Indexing & Long-Term Memory 2.0 ----------
@@ -4740,6 +5894,27 @@ def cmd_doctor(cfg: dict) -> int:
     print(f"Shell:       {_detect_default_shell() if cfg.get('default_shell') == 'auto' else cfg.get('default_shell')}")
     shells = [s for s in ("fastsh", "pwsh", "powershell", "bash", "sh") if shutil.which(s)]
     print(f"Shells:      {', '.join(shells) or '(direct only)'}")
+    st_dir = os.path.join(cfg["write_root"], os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")))
+    sc = cfg.get("search") if isinstance(cfg.get("search"), dict) else {}
+    qh_local = ensure_local_qh_fast(st_dir, enabled=bool(sc.get("native_helper", True)))
+    print(f"Search:      native={qh_local or 'none'} rg={_find_rg() or 'none'} "
+          f"fd={_find_fd() or 'none'} ctags={_find_ctags() or 'none'}")
+    rem_cfg = cfg.get("remote") if isinstance(cfg.get("remote"), dict) else {}
+    if rem_cfg.get("host") and bool(rem_cfg.get("multiplex", True)):
+        mux = SshMultiplexer(rem_cfg)
+        try:
+            t0 = time.perf_counter()
+            mux.call({"op": "ping"}, timeout=20, idempotent=True)
+            t1 = time.perf_counter()
+            p2 = mux.call({"op": "ping"}, timeout=15, idempotent=True)
+            t2 = time.perf_counter()
+            print(f"Remote SSH:  mux=ok cold={(t1-t0)*1000:.1f}ms warm={(t2-t1)*1000:.1f}ms "
+                  f"remote_native={p2.get('native_path') or 'none'} "
+                  f"remote_rg={p2.get('rg') or 'none'} remote_fd={p2.get('fd') or 'none'}")
+        except Exception as e:  # noqa: BLE001
+            print(f"Remote SSH:  mux=err ({e})")
+        finally:
+            mux.close_all()
     api_key = _resolve_api_key(cfg)
     print(f"API key:     {'configured' if api_key else 'not set (ok for local unauthenticated llama-server)'}")
     info = probe_llama_server(cfg.get("api_base") or DEFAULT_API, api_key)
@@ -4766,7 +5941,6 @@ def cmd_doctor(cfg: dict) -> int:
             h.close()
     else:
         print("MCP tools:   (none configured)")
-    st_dir = os.path.join(cfg["write_root"], os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")))
     pol = _load_json_safe(os.path.join(st_dir, "rl_policy.json"), {"total_episodes": 0, "contexts": {}})
     epi = _load_json_safe(os.path.join(st_dir, "episodic_memory.json"), [])
     evr = _load_json_safe(os.path.join(st_dir, "evolved_rules.json"), {"generation": 0, "rules": []})
