@@ -82,7 +82,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.6.1"
+VERSION = "3.7.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -7107,6 +7107,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
               remote_write_guard=None,
               task_tier: str | None = None,
               adversarial: bool | None = None,
+              cancel_event: threading.Event | None = None,
               _subagent_override: dict | None = None) -> tuple[str, dict]:
     """Run one task through the harness loop and return (answer, summary_dict)."""
     h = harness or Harness(cfg, extra_tools=extra_tools,
@@ -7366,8 +7367,9 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
 
     def _finish(state_label: str, phase: str, answer: str, step: int) -> tuple[str, dict]:
         nonlocal rsi_gen
-        reward = compute_episode_reward(phase, state_label, h.stats, step, max_total_steps)
-        if learning_on:
+        is_cancelled = phase == "cancelled"
+        reward = 0.0 if is_cancelled else compute_episode_reward(phase, state_label, h.stats, step, max_total_steps)
+        if learning_on and not is_cancelled:
             try:
                 update_rl_policy(h.state_dir, rl_ctx, rl_tactic, reward)
                 record_and_update_episodic_memory(
@@ -7398,8 +7400,10 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 h.log(f"learning update error: {e}")
         h.set_status(state=state_label, phase=phase, last_reward=reward,
                      rl_tactic=rl_tactic, rsi_generation=rsi_gen)
+        if is_cancelled:
+            _repair_dangling_tool_calls(messages)
         save_checkpoint(h, task_id, title, step, messages, runtime=_runtime(),
-                        completed=True, mirror_per_task=not explicit_ckpt)
+                        completed=(not is_cancelled), mirror_per_task=not explicit_ckpt)
         return answer, {
             "state": state_label, "phase": phase, "model": model,
             "n_ctx": budgets["n_ctx"], "steps": step,
@@ -7414,6 +7418,9 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         tool_schemas = h.active_tool_schemas(step_tier=step_tier, is_adversarial=is_adversarial)
         schema_chars = len(json.dumps(tool_schemas, ensure_ascii=False))
         for step in range(start_step + 1, max_total_steps + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                h.event("sys", "cancel", "cancelled by user")
+                return _finish("done", "cancelled", "BLOCKED: cancelled by user", max(start_step, step - 1))
             if step > max_steps:
                 # Segment budget exhausted: auto-resume with a fresh segment
                 # only if this segment made real progress. No progress, or
@@ -7585,6 +7592,9 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             }
             messages.append({"role": "assistant", "content": content or None, "tool_calls": calls})
             for call in calls:
+                if cancel_event is not None and cancel_event.is_set():
+                    h.event("sys", "cancel", "cancelled by user")
+                    return _finish("done", "cancelled", "BLOCKED: cancelled by user", step)
                 fn = call.get("function") or {}
                 name = fn.get("name", "")
                 raw_args = fn.get("arguments") or "{}"
@@ -7958,6 +7968,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task-id", help="Task ID for checkpoint resume")
     ap.add_argument("--output-format", choices=["text", "json"], default="text")
     ap.add_argument("--chat", action="store_true", help="Interactive multi-turn REPL")
+    ap.add_argument("--gui", action="store_true", help="Launch ultra-lightweight standalone GUI (stats, settings, workspace)")
+    ap.add_argument("--tui", action="store_true", help="Launch ultra-lightweight cross-platform terminal TUI")
+    ap.add_argument("--ui-port", type=int, default=0, help="Port for --gui local server (default: auto)")
+    ap.add_argument("--no-open", action="store_true", help="Do not auto-open browser/app window on --gui")
     ap.add_argument("--doctor", action="store_true", help="Check llama.cpp connectivity, n_ctx, shells, MCP")
     ap.add_argument("--evolve", action="store_true",
                     help="Run LLM-driven recursive self-improvement over stored RL episodes and evolved rules")
@@ -7989,6 +8003,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.a2a_server:
         serve_a2a(args.a2a_server, cfg)
         return 0
+    if args.gui:
+        import harness_ui
+        return harness_ui.serve_gui(cfg, port=args.ui_port, open_browser=not args.no_open)
+    if args.tui:
+        import harness_ui
+        return harness_ui.run_tui(cfg)
     if args.chat:
         return cmd_chat(cfg, think=args.think)
 

@@ -53,6 +53,10 @@ An ultra-lightweight, **zero-dependency** (Python standard library only) agent h
   - **Tier 2 (`_LazyCdpEngine`, on-demand headless JS renderer)**: pure-stdlib RFC 6455 WebSocket + Chrome DevTools Protocol driving system Edge/Chrome/Chromium (`--headless=new`, images disabled, 128 MB V8 heap cap, `file://` blocked, Windows `SW_HIDE`). Activates only when `js=true`, clicking JS-only elements, or `auto` detects an unrendered SPA shell; tags live DOM elements with `data-qh-ref` so `click`/`fill` stay aligned, sends `Browser.close` before cleanup, deletes temp profiles, and **auto-reaps back to `0 MB`** after `web.cdp_idle_s` (default `45s`).
   - **Minimal 2-tool ACI**: `web_search` (uses **Tavily** `POST /search` with `depth`/`topic`/`time_range`/`include_domains`/`exclude_domains` when `TAVILY_API_KEY` is configured, else zero-key DDG Lite + Wikipedia/GitHub/HN/StackOverflow fallback, plus optional custom `web.search_url`) and `web_browse` (`open`/`extract`/`next`/`prev`/`find`/`links`/`click`/`fill`/`submit`/`back`/`status`/`close`, including `Tavily /extract` Markdown extraction with automatic `basic`→`advanced` retry and HTTP `403`/`429` fallback when Tavily is configured). Search results become `[1]..[N]` refs for immediate `web_browse(action='open'|'extract', ref=1)`. Read-only subagents get web search/read/extract with `action='submit'` blocked.
   - **Security guardrails**: SSRF IP/DNS check blocking private, loopback, link-local metadata (`169.254.0.0/16`), and CGNAT (`100.64.0.0/10`) across every redirect hop and CDP navigation; `tvly-*` API-key redaction across logs/status/checkpoints; untrusted-web-content boundary header on every response. (Heuristic anti-bot/CAPTCHA blocking removed in `v3.6.1`; pages return their real HTTP status and distilled content.)
+- **Ultra-lightweight standalone GUI & TUI (v3.7.0)**:
+  - Zero extra dependencies (`harness_ui.py`, lazy-imported only when launched via `--gui`, `--tui`, or `qwen-harness-ui`).
+  - **GUI (`--gui [--ui-port PORT] [--no-open]`)**: loopback-only `ThreadingHTTPServer` with per-session `#token=` fragment + `X-Harness-Token` auth, SSE live stream, dark-mode vanilla SPA (~25 KB, zero CDN), launched in an Edge/Chrome `--app=` window when available. Three views: **Workspace** (standalone multi-turn task runner with cooperative `cancel_event`, external-bridge conflict warning, `@@` live stream, todos/ledger, answer), **Statistics** (tool 1st-try %, tokens, mask/compact savings, SSH mux & web/CDP counters, Internal RL UCB1 arms & MemRL episodes, RSI evolved rules, `--evolve`, `--doctor`, LTM search), and **Settings** (safe grouped editor with secret-presence badges only, automatic `.bak` backup, atomic save & hot-reload).
+  - **TUI (`--tui`)**: zero-curses cross-platform ANSI terminal UI (`msvcrt`/`ctypes` on Windows, `termios`/`tty`/`select` on Linux/macOS) with the same 3 tabs (`1`/`2`/`3` or `Tab`), inline task/setting editing, and live tailing.
 - **Seamless mid-task update resume (`checkpoint_schema: 2`)**: saves redacted full conversation `messages`, `read_records`, `seen_calls`, retry counters, and token calibration after every tool call, gate rejection, and critic revision. Automatically repairs dangling `tool_calls` if killed mid-batch, ignores already-completed checkpoints, and gracefully falls back to summary resume for legacy checkpoints.
 - **Great DX**: `--doctor`, `--init`, `--chat` interactive REPL, `--output-format json`, live event stream (`@@think`/`@@say`/`@@cmd`/`@@result`/`@@sys`), and atomic `status.json`.
 
@@ -84,6 +88,12 @@ python harness.py "Inspect the failing test and fix it"
 
 # Interactive multi-turn chat REPL
 python harness.py --chat
+
+# Standalone ultra-lightweight GUI (app window) or terminal TUI
+python harness.py --gui
+python harness.py --tui
+# Or after pip install .:
+qwen-harness-ui
 
 # Fast mode (skip quality gate and critic for quick tasks)
 python harness.py --mode fast "Summarize src/main.py"

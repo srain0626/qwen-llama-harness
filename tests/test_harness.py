@@ -93,8 +93,10 @@ class PublicHarnessTests(unittest.TestCase):
     def test_stdlib_only_imports(self):
         targets = [
             os.path.join(PKG_DIR, "harness.py"),
+            os.path.join(PKG_DIR, "harness_ui.py"),
             os.path.join(PKG_DIR, "examples", "echo_mcp_server.py"),
         ]
+        allowed_local = {"harness", "harness_ui"}
         for path in targets:
             with open(path, encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename=path)
@@ -102,10 +104,10 @@ class PublicHarnessTests(unittest.TestCase):
                 if isinstance(node, ast.Import):
                     for a in node.names:
                         mod = a.name.split(".")[0]
-                        self.assertIn(mod, sys.stdlib_module_names, f"{path}: {mod}")
+                        self.assertIn(mod, sys.stdlib_module_names | allowed_local, f"{path}: {mod}")
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     mod = node.module.split(".")[0]
-                    self.assertIn(mod, sys.stdlib_module_names, f"{path}: {mod}")
+                    self.assertIn(mod, sys.stdlib_module_names | allowed_local, f"{path}: {mod}")
 
     def test_no_private_data_leak_in_distribution(self):
         forbidden = (
@@ -324,7 +326,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.6.1", ver.stdout)
+        self.assertIn("3.7.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -1646,6 +1648,121 @@ class PublicHarnessTests(unittest.TestCase):
                     sub.close()
         finally:
             h.close()
+
+    def test_cancel_event_stops_run_agent_and_keeps_resumable_checkpoint(self):
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        with mock.patch.object(harness, "chat_completion", side_effect=AssertionError("should not call LLM when cancelled")):
+            ans, summary = harness.run_agent(
+                "Cancelled task", cfg=self.cfg, task_id="cancel-1", cancel_event=cancel_ev,
+            )
+        self.assertEqual(summary["phase"], "cancelled")
+        self.assertIn("cancelled", ans.lower())
+        ckpt_path = os.path.join(self.h.state_dir, "checkpoint.json")
+        self.assertTrue(os.path.isfile(ckpt_path))
+        with open(ckpt_path, encoding="utf-8") as f:
+            ck = json.load(f)
+        self.assertFalse(ck["completed"])
+        self.assertEqual(ck["task_id"], "cancel-1")
+        # No RL episode recorded for cancelled task
+        pol_path = os.path.join(self.h.state_dir, "rl_policy.json")
+        self.assertFalse(os.path.exists(pol_path))
+
+    def test_gui_server_auth_stats_settings_and_standalone_task(self):
+        import harness_ui
+        cfg_file = os.path.join(self.tmp.name, "qwen-harness.json")
+        self.cfg["api_base"] = "http://127.0.0.1:1/v1"
+        self.cfg["model"] = "mock-gui"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        self.cfg["remote"] = {"host": "user@box.example", "aliases": {"keep": "/srv/keep"}}
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in self.cfg.items() if not k.startswith("_")}, f)
+        loaded = harness.load_config(config_path=cfg_file)
+        ctrl = harness_ui.HarnessController(cfg=loaded, auto_probe=False)
+        srv = harness_ui.HarnessGuiServer(ctrl, port=0)
+        srv.start_background()
+        base = f"http://127.0.0.1:{srv.port}"
+        try:
+            # 1. HTML served on / without token
+            html_txt = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8")
+            self.assertIn("qwen-<span>harness</span>", html_txt)
+
+            # 2. /api/state requires X-Harness-Token
+            with self.assertRaises(urllib.error.HTTPError) as e_unauth:
+                urllib.request.urlopen(base + "/api/state", timeout=5)
+            self.assertEqual(e_unauth.exception.code, 401)
+
+            def req_json(path, data=None):
+                hdrs = {"X-Harness-Token": srv.token, "Content-Type": "application/json"}
+                body = json.dumps(data).encode("utf-8") if data is not None else None
+                r = urllib.request.Request(base + path, data=body, headers=hdrs, method="POST" if data is not None else "GET")
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            st = req_json("/api/state")
+            self.assertEqual(st["version"], harness.VERSION)
+            self.assertIn("llama_key_configured", st["secret_status"])
+
+            # 3. Settings save creates .bak, preserves unknown keys (remote.aliases), hot-reloads
+            res = req_json("/api/settings", {"think": "med", "web.cdp_idle_s": "60", "search.git_threads": 4})
+            self.assertTrue(res["saved"])
+            self.assertTrue(os.path.isfile(cfg_file + ".bak"))
+            with open(cfg_file, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["think"], "med")
+            self.assertEqual(saved["web"]["cdp_idle_s"], 60)
+            self.assertEqual(saved["search"]["git_threads"], 4)
+            self.assertEqual(saved["remote"]["aliases"], {"keep": "/srv/keep"})
+
+            # 4. Standalone task execution via /api/task/start
+            with mock.patch.object(harness, "chat_completion", return_value={
+                "usage": {"prompt_tokens": 100, "completion_tokens": 12},
+                "choices": [{"finish_reason": "stop", "message": {"content": "GUI standalone answer OK"}}],
+            }):
+                st_run = req_json("/api/task/start", {"prompt": "say ok", "mode": "fast", "think": "med"})
+                self.assertTrue(st_run["started"])
+                deadline = time.monotonic() + 5.0
+                while ctrl.is_running and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                st2 = req_json("/api/state")
+                self.assertFalse(st2["running"])
+                self.assertEqual(st2["last_answer"], "GUI standalone answer OK")
+        finally:
+            srv.shutdown()
+
+    def test_tui_renderer_tabs_and_settings_key_navigation(self):
+        import harness_ui
+        cfg_file = os.path.join(self.tmp.name, "qwen-harness.json")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in self.cfg.items() if not k.startswith("_")}, f)
+        ctrl = harness_ui.HarnessController(cfg=harness.load_config(config_path=cfg_file), auto_probe=False)
+        ts = harness_ui.TuiState(think="high", mode="strict")
+        # Tab 0: Workspace
+        f0 = harness_ui.render_tui_frame(ctrl, ts, width=100, height=24)
+        self.assertIn("Workspace", f0)
+        self.assertIn("[Todos]", f0)
+        # Tab 1: Statistics
+        self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "2"))
+        f1 = harness_ui.render_tui_frame(ctrl, ts, width=100, height=24)
+        self.assertIn("Execution & Tool Stats", f1)
+        self.assertIn("Internal RL", f1)
+        # Tab 2: Settings -> navigate down to think enum, cycle, save
+        self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "TAB"))
+        self.assertEqual(ts.tab, 2)
+        for _ in range(4):
+            harness_ui.handle_tui_key(ctrl, ts, "DOWN")
+        self.assertEqual(harness_ui.SETTINGS_SCHEMA[ts.sel_setting][0], "think")
+        harness_ui.handle_tui_key(ctrl, ts, "ENTER")
+        self.assertIn("think", ts.pending_edits)
+        harness_ui.handle_tui_key(ctrl, ts, "s")
+        self.assertEqual(ts.pending_edits, {})
+        f2 = harness_ui.render_tui_frame(ctrl, ts, width=100, height=24)
+        self.assertIn("Think Level", f2)
+        # Quit returns False
+        self.assertFalse(harness_ui.handle_tui_key(ctrl, ts, "q"))
 
 
 if __name__ == "__main__":
