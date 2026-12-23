@@ -51,6 +51,7 @@ import ast
 import atexit
 import base64
 import concurrent.futures
+import csv
 import difflib
 import fnmatch
 import gzip
@@ -82,7 +83,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.8.1"
+VERSION = "3.9.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -381,7 +382,9 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0) ->
     v1_base, root = _normalize_api(api_url)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     info: dict = {"api_base": v1_base, "root": root, "healthy": None,
-                  "model": None, "models": [], "n_ctx": None, "total_slots": 1}
+                  "model": None, "models": [], "n_ctx": None, "total_slots": 1,
+                  "model_ftype": "", "model_file": "", "n_params": None,
+                  "model_size": None, "build_info": ""}
     # /health
     try:
         req = urllib.request.Request(root + "/health", headers=headers)
@@ -395,10 +398,15 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0) ->
         req = urllib.request.Request(v1_base + "/models", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", "replace") or "{}")
-            ids = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
+            items = [m for m in (data.get("data") or []) if isinstance(m, dict)]
+            ids = [m.get("id") for m in items if m.get("id")]
             info["models"] = ids
             if ids:
                 info["model"] = ids[0]
+            if items and isinstance(items[0].get("meta"), dict):
+                meta = items[0]["meta"]
+                info["n_params"] = meta.get("n_params")
+                info["model_size"] = meta.get("size")
             if info["healthy"] is False and ids:
                 info["healthy"] = True
     except Exception:  # noqa: BLE001
@@ -415,6 +423,10 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0) ->
             ts = props.get("total_slots")
             if isinstance(ts, int) and ts > 0:
                 info["total_slots"] = ts
+            info["model_ftype"] = str(props.get("model_ftype") or "")
+            mp = str(props.get("model_path") or "").replace("\\", "/")
+            info["model_file"] = os.path.basename(mp) if mp else ""
+            info["build_info"] = str(props.get("build_info") or "")[:120]
     except Exception:  # noqa: BLE001
         pass
     return info
@@ -530,6 +542,12 @@ def default_config() -> dict:
             "sensors_file": "",
             "theme": "color",
         },
+        "metrics": {
+            "enabled": True,
+            "dir": "",
+            "export_csv": True,
+            "log_llm_calls": True,
+        },
         "remote": {},
         "mcp_servers": {},
         "a2a": {},
@@ -588,6 +606,8 @@ def load_config(config_path: str | None = None, workspace: str | None = None,
     for key in ("state_dir", "status_file", "live_file"):
         if cfg.get(key):
             cfg[key] = os.path.normpath(os.path.expanduser(str(cfg[key])))
+    if isinstance(cfg.get("metrics"), dict) and cfg["metrics"].get("dir"):
+        cfg["metrics"]["dir"] = os.path.normpath(os.path.expanduser(str(cfg["metrics"]["dir"])))
     os.makedirs(cfg["write_root"], exist_ok=True)
     return cfg
 
@@ -851,6 +871,17 @@ class Harness:
         self._ssh_mux_lock = threading.Lock()
         self._browser: AgentBrowser | None = None
         self._browser_lock = threading.Lock()
+        self._bench: dict = self._new_bench_acc()
+
+    @staticmethod
+    def _new_bench_acc() -> dict:
+        return {
+            "llm_calls": 0, "llm_time_s": 0.0, "step_latencies_ms": [],
+            "reasoning_chars": 0, "content_chars": 0, "peak_context_tokens": 0,
+            "pp_tps": [], "tg_tps": [], "ttft_ms": [],
+            "cache_tokens": 0, "prompt_eval_tokens": 0,
+            "draft_n": 0, "draft_accepted": 0,
+        }
 
     # ---------- Status & Logging ----------
     def set_status(self, **kw) -> None:
@@ -3268,6 +3299,7 @@ def compact(h: Harness, cfg: dict, budgets: dict, model: str,
     transcript = "\n".join(lines)
     summary = ""
     try:
+        t0_llm = time.monotonic()
         body = chat_completion(
             cfg, budgets, model,
             [{"role": "user", "content":
@@ -3277,6 +3309,7 @@ def compact(h: Harness, cfg: dict, budgets: dict, model: str,
               f"{transcript[-40000:]}"}],
             tools=False,
         )
+        _record_llm_call_bench(h, body, time.monotonic() - t0_llm)
         usage = body.get("usage") or {}
         h.stats["prompt_tokens"] += usage.get("prompt_tokens") or 0
         h.stats["completion_tokens"] += usage.get("completion_tokens") or 0
@@ -3523,6 +3556,7 @@ def critic_review(h: Harness, cfg: dict, budgets: dict, model: str,
         if adversarial else ""
     )
     try:
+        t0_llm = time.monotonic()
         body = chat_completion(
             cfg, budgets, model,
             [
@@ -3539,6 +3573,7 @@ def critic_review(h: Harness, cfg: dict, budgets: dict, model: str,
             ],
             tools=False,
         )
+        _record_llm_call_bench(h, body, time.monotonic() - t0_llm)
         usage = body.get("usage") or {}
         h.stats["prompt_tokens"] += usage.get("prompt_tokens") or 0
         h.stats["completion_tokens"] += usage.get("completion_tokens") or 0
@@ -3561,17 +3596,27 @@ def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
     sub_cfg = cfg.get("subagents") if isinstance(cfg.get("subagents"), dict) else {}
     detected_ctx = None
     detected_slots = 1
+    model_meta = {"model_ftype": "", "model_file": "", "n_params": None,
+                  "model_size": None, "build_info": ""}
     if configured_model == "auto" or configured_ctx == 0:
         info = probe_llama_server(cfg.get("api_base") or DEFAULT_API, _resolve_api_key(cfg))
         if configured_model == "auto":
             configured_model = info.get("model") or "qwen"
         detected_ctx = info.get("n_ctx")
         detected_slots = int(info.get("total_slots") or 1)
+        model_meta = {
+            "model_ftype": str(info.get("model_ftype") or ""),
+            "model_file": str(info.get("model_file") or ""),
+            "n_params": info.get("n_params"),
+            "model_size": info.get("model_size"),
+            "build_info": str(info.get("build_info") or ""),
+        }
     if not cfg.get("allow_think_override", True):
         think = str(cfg.get("think") or "high")
     budgets = compute_context_budgets(cfg, think, detected_n_ctx=detected_ctx)
     cfg_slots = int(sub_cfg.get("total_slots") or 0)
     budgets["total_slots"] = cfg_slots if cfg_slots > 0 else detected_slots
+    budgets["model_meta"] = model_meta
     return configured_model, budgets
 
 
@@ -3636,6 +3681,13 @@ def _run_isolated_subagent(parent_h: Harness, prompt: str, system_role: str,
         with parent_h._stats_lock:
             parent_h.stats["prompt_tokens"] += int(child.stats.get("prompt_tokens", 0) or 0)
             parent_h.stats["completion_tokens"] += int(child.stats.get("completion_tokens", 0) or 0)
+            pb = getattr(parent_h, "_bench", None)
+            cb = getattr(child, "_bench", None)
+            if isinstance(pb, dict) and isinstance(cb, dict):
+                for bk in ("llm_calls", "reasoning_chars", "content_chars",
+                           "cache_tokens", "prompt_eval_tokens", "draft_n", "draft_accepted"):
+                    pb[bk] = int(pb.get(bk) or 0) + int(cb.get(bk) or 0)
+                pb["llm_time_s"] = float(pb.get("llm_time_s") or 0.0) + float(cb.get("llm_time_s") or 0.0)
         child.close()
     return (
         str(answer or "")[:result_chars],
@@ -7241,6 +7293,527 @@ def recursive_self_improve(h: Harness, cfg: dict | None = None,
     }
 
 
+# ---------- Persistent Cross-Model Benchmark & Telemetry ----------
+def _record_llm_call_bench(h: Harness | None, body: dict, elapsed_s: float) -> None:
+    if h is None or not isinstance(body, dict):
+        return
+    msg = ((body.get("choices") or [{}])[0].get("message") or {})
+    r_len = len(str(msg.get("reasoning_content") or msg.get("reasoning") or ""))
+    c_len = len(str(msg.get("content") or ""))
+    tm = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+    with h._stats_lock:
+        b = getattr(h, "_bench", None)
+        if not isinstance(b, dict):
+            b = Harness._new_bench_acc()
+            h._bench = b
+        b["llm_calls"] += 1
+        b["llm_time_s"] += max(0.0, float(elapsed_s))
+        b["step_latencies_ms"].append(round(max(0.0, float(elapsed_s)) * 1000.0, 1))
+        b["reasoning_chars"] += r_len
+        b["content_chars"] += c_len
+        pps = tm.get("prompt_per_second")
+        if isinstance(pps, (int, float)) and pps > 0:
+            b["pp_tps"].append(float(pps))
+        tps = tm.get("predicted_per_second")
+        if isinstance(tps, (int, float)) and tps > 0:
+            b["tg_tps"].append(float(tps))
+        pms = tm.get("prompt_ms")
+        if isinstance(pms, (int, float)) and pms >= 0:
+            b["ttft_ms"].append(float(pms))
+        if isinstance(tm.get("cache_n"), (int, float)):
+            b["cache_tokens"] += int(tm["cache_n"])
+        if isinstance(tm.get("prompt_n"), (int, float)):
+            b["prompt_eval_tokens"] += int(tm["prompt_n"])
+        if isinstance(tm.get("draft_n"), (int, float)):
+            b["draft_n"] += int(tm["draft_n"])
+        if isinstance(tm.get("draft_n_accepted"), (int, float)):
+            b["draft_accepted"] += int(tm["draft_n_accepted"])
+
+
+def _pct_stat(vals: list[float], q: float) -> float | None:
+    clean = sorted(float(v) for v in vals if v is not None)
+    if not clean:
+        return None
+    idx = int(round(max(0.0, min(1.0, q)) * (len(clean) - 1)))
+    return round(clean[idx], 2)
+
+
+def _ctx_bucket(tok: int) -> str:
+    if tok < 8192:
+        return "<8k"
+    if tok < 16384:
+        return "8k-16k"
+    if tok < 32768:
+        return "16k-32k"
+    if tok < 65536:
+        return "32k-64k"
+    return "64k+"
+
+
+def resolve_metrics_dir(cfg: dict, state_dir: str) -> str:
+    m_cfg = cfg.get("metrics") if isinstance(cfg.get("metrics"), dict) else {}
+    raw = str(m_cfg.get("dir") or "").strip()
+    if raw:
+        exp = os.path.expanduser(raw)
+        if not os.path.isabs(exp):
+            exp = os.path.join(cfg.get("write_root") or os.getcwd(), exp)
+        return os.path.normpath(exp)
+    return os.path.join(state_dir, "metrics")
+
+
+def _read_jsonl_safe(path: str) -> list[dict]:
+    if not os.path.isfile(path):
+        return []
+    out: list[dict] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return out
+
+
+_AGENT_RUN_CSV_COLS = (
+    "ts", "task_id", "task_hash", "model", "model_ftype", "n_params",
+    "model_size_gb", "n_ctx", "total_slots", "think", "quality_mode",
+    "step_tier", "adversarial", "state", "phase", "completed", "reward",
+    "rl_tactic", "steps", "auto_resumes", "todo_completion_pct",
+    "gate_rejections", "critic_rounds", "critic_revisions", "subagent_runs",
+    "subagent_probes", "tool_calls", "first_try_ok", "failures",
+    "parse_failures", "first_try_rate_pct", "tool_success_rate_pct",
+    "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_chars",
+    "content_chars", "thinking_ratio_pct", "peak_context_tokens",
+    "peak_context_pct", "chars_per_tok", "mask_events", "mask_saved_chars",
+    "compactions", "dedup_hits", "elapsed_s", "llm_time_s", "tool_time_s",
+    "llm_calls", "step_latency_p50_ms", "step_latency_p95_ms",
+    "effective_output_tps", "llama_pp_tps_avg", "llama_tg_tps_avg",
+    "llama_tg_tps_p50", "llama_tg_tps_max", "llama_ttft_ms_p50",
+    "llama_kv_hit_pct", "llama_draft_accept_pct", "ssh_mux_calls",
+    "ssh_oneshot_calls", "web_requests", "web_cdp_launches", "answer_chars",
+    "task_preview",
+)
+
+
+def _model_key_of(rec: dict) -> str:
+    m = str(rec.get("model") or "unknown").strip() or "unknown"
+    ft = str(rec.get("model_ftype") or "").strip()
+    return f"{m} [{ft}]" if ft else m
+
+
+def rebuild_model_comparison(metrics_dir: str) -> dict:
+    """Aggregate agent_runs.jsonl and llm_calls.jsonl into model_comparison.json."""
+    os.makedirs(metrics_dir, exist_ok=True)
+    agent_runs = _read_jsonl_safe(os.path.join(metrics_dir, "agent_runs.jsonl"))
+    llm_calls = _read_jsonl_safe(os.path.join(metrics_dir, "llm_calls.jsonl"))
+    buckets: dict[str, dict] = {}
+
+    def _get_b(rec: dict) -> dict:
+        mk = _model_key_of(rec)
+        if mk not in buckets:
+            buckets[mk] = {
+                "model_key": mk,
+                "model": str(rec.get("model") or "unknown"),
+                "model_ftype": str(rec.get("model_ftype") or ""),
+                "n_params": rec.get("n_params"),
+                "model_size_gb": rec.get("model_size_gb"),
+                "n_ctx": rec.get("n_ctx"),
+                "total_slots": rec.get("total_slots"),
+                "agent_recs": [],
+                "llm_recs": [],
+            }
+        b = buckets[mk]
+        if not b["n_params"] and rec.get("n_params"):
+            b["n_params"] = rec["n_params"]
+        if not b["model_size_gb"] and rec.get("model_size_gb"):
+            b["model_size_gb"] = rec["model_size_gb"]
+        if rec.get("n_ctx"):
+            b["n_ctx"] = rec["n_ctx"]
+        if rec.get("total_slots"):
+            b["total_slots"] = rec["total_slots"]
+        return b
+
+    for r in agent_runs:
+        _get_b(r)["agent_recs"].append(r)
+    for lrec in llm_calls:
+        _get_b(lrec)["llm_recs"].append(lrec)
+
+    models_out: list[dict] = []
+    for mk, b in sorted(buckets.items()):
+        ar = b["agent_recs"]
+        lr = b["llm_recs"]
+        runs = len(ar)
+        completed = sum(1 for x in ar if x.get("completed"))
+        rewards = [float(x["reward"]) for x in ar if x.get("reward") is not None]
+        steps_list = [float(x["steps"]) for x in ar if x.get("steps") is not None]
+        el_list = [float(x["elapsed_s"]) for x in ar if x.get("elapsed_s") is not None]
+        lt_list = [float(x["llm_time_s"]) for x in ar if x.get("llm_time_s") is not None]
+        tt_list = [float(x["tool_time_s"]) for x in ar if x.get("tool_time_s") is not None]
+        tc_sum = sum(int(x.get("tool_calls") or 0) for x in ar)
+        ok1_sum = sum(int(x.get("first_try_ok") or 0) for x in ar)
+        fail_sum = sum(int(x.get("failures") or 0) for x in ar)
+        pf_sum = sum(int(x.get("parse_failures") or 0) for x in ar)
+        gr_sum = sum(int(x.get("gate_rejections") or 0) for x in ar)
+        cr_sum = sum(int(x.get("critic_revisions") or 0) for x in ar)
+        pt_list = [float(x.get("prompt_tokens") or 0) for x in ar]
+        ct_list = [float(x.get("completion_tokens") or 0) for x in ar]
+        comp_toks = [float(x.get("total_tokens") or 0) for x in ar if x.get("completed")]
+        rc_sum = sum(int(x.get("reasoning_chars") or 0) for x in ar)
+        cc_sum = sum(int(x.get("content_chars") or 0) for x in ar)
+        peak_ctxs = [float(x.get("peak_context_pct") or 0) for x in ar]
+        eff_tps_vals = [float(x["effective_output_tps"]) for x in ar if x.get("effective_output_tps")]
+
+        tg_vals: list[float] = []
+        pp_vals: list[float] = []
+        ttft_vals: list[float] = []
+        kv_vals: list[float] = []
+        mtp_vals: list[float] = []
+        mtp_len_vals: list[float] = []
+        ctx_scale: dict[str, list[float]] = {k: [] for k in ("<8k", "8k-16k", "16k-32k", "32k-64k", "64k+")}
+        vram_vals: list[float] = []
+        gpu_vals: list[float] = []
+        ws_vals: list[float] = []
+        pwr_vals: list[float] = []
+
+        for x in ar:
+            if x.get("llama_tg_tps_avg"):
+                v = float(x["llama_tg_tps_avg"])
+                tg_vals.append(v)
+                ctx_scale[_ctx_bucket(int(x.get("peak_context_tokens") or 0))].append(v)
+            if x.get("llama_pp_tps_avg"):
+                pp_vals.append(float(x["llama_pp_tps_avg"]))
+            if x.get("llama_ttft_ms_p50") is not None:
+                ttft_vals.append(float(x["llama_ttft_ms_p50"]))
+            if x.get("llama_kv_hit_pct") is not None:
+                kv_vals.append(float(x["llama_kv_hit_pct"]))
+            if x.get("llama_draft_accept_pct") is not None:
+                mtp_vals.append(float(x["llama_draft_accept_pct"]))
+        for lx in lr:
+            if lx.get("ev_tps"):
+                v = float(lx["ev_tps"])
+                tg_vals.append(v)
+                ctx_scale[_ctx_bucket(int(lx.get("ctx_tokens_after") or lx.get("pp_tokens") or 0))].append(v)
+            if lx.get("pp_tps"):
+                pp_vals.append(float(lx["pp_tps"]))
+            if lx.get("pp_ms") is not None:
+                ttft_vals.append(float(lx["pp_ms"]))
+            if lx.get("kv_hit_pct") is not None:
+                kv_vals.append(float(lx["kv_hit_pct"]))
+            if lx.get("draft_pct") is not None:
+                mtp_vals.append(float(lx["draft_pct"]))
+            if lx.get("draft_mean") is not None:
+                mtp_len_vals.append(float(lx["draft_mean"]))
+            if lx.get("vram_ded_gb") is not None:
+                vram_vals.append(float(lx["vram_ded_gb"]))
+            if lx.get("gpu_util") is not None:
+                gpu_vals.append(float(lx["gpu_util"]))
+            if lx.get("llama_ws_gb") is not None:
+                ws_vals.append(float(lx["llama_ws_gb"]))
+            if lx.get("gpu_power_w") is not None:
+                pwr_vals.append(float(lx["gpu_power_w"]))
+
+        tg_avg = round(sum(tg_vals) / len(tg_vals), 2) if tg_vals else None
+        pwr_avg = round(sum(pwr_vals) / len(pwr_vals), 1) if pwr_vals else None
+        models_out.append({
+            "model_key": mk,
+            "model": b["model"],
+            "model_ftype": b["model_ftype"],
+            "n_params": b["n_params"],
+            "model_size_gb": b["model_size_gb"],
+            "n_ctx": b["n_ctx"],
+            "total_slots": b["total_slots"],
+            "runs": runs,
+            "completed": completed,
+            "completion_rate_pct": round(completed * 100.0 / runs, 1) if runs else 0.0,
+            "avg_reward": round(sum(rewards) / len(rewards), 3) if rewards else None,
+            "median_steps": _pct_stat(steps_list, 0.5),
+            "avg_elapsed_s": round(sum(el_list) / len(el_list), 2) if el_list else None,
+            "avg_llm_time_s": round(sum(lt_list) / len(lt_list), 2) if lt_list else None,
+            "avg_tool_time_s": round(sum(tt_list) / len(tt_list), 2) if tt_list else None,
+            "tool_calls": tc_sum,
+            "first_try_tool_pct": round(ok1_sum * 100.0 / tc_sum, 1) if tc_sum else 0.0,
+            "tool_ok_pct": round(max(0, tc_sum - fail_sum) * 100.0 / tc_sum, 1) if tc_sum else 0.0,
+            "parse_fail_per_run": round(pf_sum / runs, 2) if runs else 0.0,
+            "gate_rej_per_run": round(gr_sum / runs, 2) if runs else 0.0,
+            "critic_rev_per_run": round(cr_sum / runs, 2) if runs else 0.0,
+            "avg_prompt_tokens": round(sum(pt_list) / runs, 0) if runs else 0,
+            "avg_completion_tokens": round(sum(ct_list) / runs, 0) if runs else 0,
+            "tokens_per_completed_run": round(sum(comp_toks) / len(comp_toks), 0) if comp_toks else None,
+            "thinking_ratio_pct": round(rc_sum * 100.0 / (rc_sum + cc_sum), 1) if (rc_sum + cc_sum) else 0.0,
+            "peak_ctx_pct_max": round(max(peak_ctxs), 1) if peak_ctxs else 0.0,
+            "llm_samples": len(lr),
+            "tg_tps_avg": tg_avg,
+            "tg_tps_p50": _pct_stat(tg_vals, 0.5),
+            "tg_tps_p95": _pct_stat(tg_vals, 0.95),
+            "tg_tps_max": round(max(tg_vals), 2) if tg_vals else None,
+            "effective_tps_avg": round(sum(eff_tps_vals) / len(eff_tps_vals), 2) if eff_tps_vals else None,
+            "pp_tps_avg": round(sum(pp_vals) / len(pp_vals), 1) if pp_vals else None,
+            "ttft_ms_p50": _pct_stat(ttft_vals, 0.5),
+            "kv_hit_avg_pct": round(sum(kv_vals) / len(kv_vals), 1) if kv_vals else None,
+            "mtp_accept_avg_pct": round(sum(mtp_vals) / len(mtp_vals), 1) if mtp_vals else None,
+            "mtp_mean_len_avg": round(sum(mtp_len_vals) / len(mtp_len_vals), 2) if mtp_len_vals else None,
+            "ctx_scaling": {
+                bk: (round(sum(vs) / len(vs), 2) if vs else None)
+                for bk, vs in ctx_scale.items()
+            },
+            "peak_vram_ded_gb": round(max(vram_vals), 2) if vram_vals else None,
+            "avg_gpu_util_pct": round(sum(gpu_vals) / len(gpu_vals), 1) if gpu_vals else None,
+            "peak_llama_ws_gb": round(max(ws_vals), 2) if ws_vals else None,
+            "avg_gpu_power_w": pwr_avg,
+            "tok_per_watt": round(tg_avg / pwr_avg, 3) if (tg_avg and pwr_avg and pwr_avg > 0) else None,
+        })
+
+    # Matched head-to-head tasks (same task_hash evaluated by >= 2 distinct models)
+    by_hash: dict[str, dict] = {}
+    for r in agent_runs:
+        th = str(r.get("task_hash") or "")
+        if not th:
+            continue
+        ent = by_hash.setdefault(th, {"task_hash": th, "task_preview": str(r.get("task_preview") or "")[:90], "models": {}})
+        mk = _model_key_of(r)
+        ent["models"][mk] = {
+            "completed": bool(r.get("completed")),
+            "reward": r.get("reward"),
+            "steps": r.get("steps"),
+            "elapsed_s": r.get("elapsed_s"),
+            "total_tokens": r.get("total_tokens"),
+            "tg_tps": r.get("llama_tg_tps_avg") or r.get("effective_output_tps"),
+        }
+    matched_tasks = [v for v in by_hash.values() if len(v["models"]) >= 2]
+    comp = {
+        "schema": 1,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "metrics_dir": metrics_dir,
+        "agent_runs_count": len(agent_runs),
+        "llm_calls_count": len(llm_calls),
+        "models": models_out,
+        "matched_tasks": matched_tasks[-20:],
+    }
+    try:
+        atomic_write(os.path.join(metrics_dir, "model_comparison.json"), json.dumps(comp, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
+    return comp
+
+
+def format_model_comparison_report(comp: dict) -> str:
+    models = comp.get("models") or []
+    lines = [
+        f"# Cross-Model Benchmark Report (qwen-llama-harness v{VERSION})",
+        f"Metrics dir: {comp.get('metrics_dir')}",
+        f"Totals: agent_runs={comp.get('agent_runs_count', 0)}, llm_calls={comp.get('llm_calls_count', 0)}, models={len(models)}",
+        "",
+    ]
+    if not models:
+        lines.append("(no benchmark records collected yet)")
+        return "\n".join(lines)
+    lines.append("## Quality & Agent Efficiency")
+    lines.append("| Model [Quant] | Runs | Pass% | Reward | Steps(p50) | 1st-Try% | ToolOK% | GateRej/Run | CriticRev/Run | Think% | Tok/Done |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for m in models:
+        lines.append(
+            f"| {m['model_key']} | {m['runs']} | {m['completion_rate_pct']}% | "
+            f"{m['avg_reward'] if m['avg_reward'] is not None else '-'} | "
+            f"{m['median_steps'] if m['median_steps'] is not None else '-'} | "
+            f"{m['first_try_tool_pct']}% | {m['tool_ok_pct']}% | "
+            f"{m['gate_rej_per_run']} | {m['critic_rev_per_run']} | "
+            f"{m['thinking_ratio_pct']}% | {int(m['tokens_per_completed_run']) if m['tokens_per_completed_run'] is not None else '-'} |"
+        )
+    lines.append("")
+    lines.append("## Speed, KV Cache, MTP & Hardware")
+    lines.append("| Model [Quant] | LLM Samples | Gen p50/p95 t/s | Prefill t/s | TTFT p50(ms) | KV Hit% | MTP% | Peak VRAM(G) | GPU% | tok/W |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for m in models:
+        tg_s = f"{m['tg_tps_p50'] or '-'}/{m['tg_tps_p95'] or '-'}"
+        lines.append(
+            f"| {m['model_key']} | {m['llm_samples']} | {tg_s} | "
+            f"{m['pp_tps_avg'] if m['pp_tps_avg'] is not None else '-'} | "
+            f"{m['ttft_ms_p50'] if m['ttft_ms_p50'] is not None else '-'} | "
+            f"{m['kv_hit_avg_pct'] if m['kv_hit_avg_pct'] is not None else '-'} | "
+            f"{m['mtp_accept_avg_pct'] if m['mtp_accept_avg_pct'] is not None else '-'} | "
+            f"{m['peak_vram_ded_gb'] if m['peak_vram_ded_gb'] is not None else '-'} | "
+            f"{m['avg_gpu_util_pct'] if m['avg_gpu_util_pct'] is not None else '-'} | "
+            f"{m['tok_per_watt'] if m['tok_per_watt'] is not None else '-'} |"
+        )
+    lines.append("")
+    lines.append("## Context-Depth Scaling (Gen t/s)")
+    lines.append("| Model [Quant] | <8k | 8k-16k | 16k-32k | 32k-64k | 64k+ |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for m in models:
+        cs = m.get("ctx_scaling") or {}
+        lines.append(
+            f"| {m['model_key']} | {cs.get('<8k') or '-'} | {cs.get('8k-16k') or '-'} | "
+            f"{cs.get('16k-32k') or '-'} | {cs.get('32k-64k') or '-'} | {cs.get('64k+') or '-'} |"
+        )
+    matched = comp.get("matched_tasks") or []
+    if matched:
+        lines.append("")
+        lines.append("## Matched Head-to-Head Tasks")
+        for mt in matched:
+            lines.append(f"- `{mt['task_hash']}` {mt['task_preview']}")
+            for mk, mv in mt["models"].items():
+                lines.append(f"  - {mk}: done={mv['completed']} reward={mv['reward']} steps={mv['steps']} tok={mv['total_tokens']} tg={mv['tg_tps']}s={mv['elapsed_s']}")
+    return "\n".join(lines)
+
+
+def record_agent_run_metrics(
+    h: Harness, cfg: dict, budgets: dict, model: str, chosen_think: str,
+    q_mode: str, task: str, task_id, step_tier: str, segment_budget: int,
+    auto_resumes: int, is_adversarial: bool, state_label: str, phase: str,
+    reward: float, rl_tactic: str, rsi_gen: int, step: int,
+    chars_per_tok: float, answer: str,
+) -> dict | None:
+    if getattr(h, "_is_subagent", False) or getattr(h, "_quiet_io", False) or phase == "cancelled":
+        return None
+    m_cfg = cfg.get("metrics") if isinstance(cfg.get("metrics"), dict) else {}
+    if not bool(m_cfg.get("enabled", True)):
+        return None
+    metrics_dir = resolve_metrics_dir(cfg, h.state_dir)
+    os.makedirs(metrics_dir, exist_ok=True)
+    meta = budgets.get("model_meta") if isinstance(budgets.get("model_meta"), dict) else {}
+    b = getattr(h, "_bench", None) if isinstance(getattr(h, "_bench", None), dict) else Harness._new_bench_acc()
+    st = h.stats or {}
+    tc = int(st.get("tool_calls") or 0)
+    ok1 = int(st.get("first_try_ok") or 0)
+    fails = int(st.get("failures") or 0)
+    pt = int(st.get("prompt_tokens") or 0)
+    ct = int(st.get("completion_tokens") or 0)
+    r_chars = int(b.get("reasoning_chars") or 0)
+    c_chars = int(b.get("content_chars") or 0)
+    n_ctx = int(budgets.get("n_ctx") or DEFAULT_N_CTX)
+    peak_tok = int(b.get("peak_context_tokens") or 0)
+    elapsed_s = float(h.status.get("elapsed_s") or 0.0)
+    llm_time_s = float(b.get("llm_time_s") or 0.0)
+    todos_total = len(h.todos)
+    todos_done = sum(1 for t in h.todos if t.get("done"))
+    norm_task = re.sub(r"\s+", " ", str(task or "").strip().lower())
+    task_hash = hashlib.sha1(norm_task.encode("utf-8", "replace")).hexdigest()[:12]
+    pp_list = b.get("pp_tps") or []
+    tg_list = b.get("tg_tps") or []
+    ttft_list = b.get("ttft_ms") or []
+    cache_tok = int(b.get("cache_tokens") or 0)
+    peval_tok = int(b.get("prompt_eval_tokens") or 0)
+    draft_n = int(b.get("draft_n") or 0)
+    draft_acc = int(b.get("draft_accepted") or 0)
+    m_size = meta.get("model_size")
+    rec = _redact_obj({
+        "schema": 1,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "task_id": task_id,
+        "task_hash": task_hash,
+        "task_preview": str(task or "").replace("\n", " ")[:140],
+        "harness_version": VERSION,
+        "model": str(model or ""),
+        "model_ftype": str(meta.get("model_ftype") or ""),
+        "model_file": str(meta.get("model_file") or ""),
+        "n_params": meta.get("n_params"),
+        "model_size_gb": round(float(m_size) / 1073741824.0, 2) if isinstance(m_size, (int, float)) and m_size > 0 else None,
+        "build_info": str(meta.get("build_info") or ""),
+        "n_ctx": n_ctx,
+        "total_slots": int(budgets.get("total_slots") or 1),
+        "think": chosen_think,
+        "temperature": float(cfg.get("temperature", 0.6)),
+        "top_p": float(cfg.get("top_p", 0.95)),
+        "top_k": int(cfg.get("top_k", 20)),
+        "quality_mode": q_mode,
+        "step_tier": step_tier,
+        "adversarial": bool(is_adversarial),
+        "state": state_label,
+        "phase": phase,
+        "completed": phase == "completed",
+        "reward": round(float(reward), 4),
+        "rl_tactic": rl_tactic,
+        "rsi_generation": int(rsi_gen),
+        "steps": int(step),
+        "segment_budget": int(segment_budget),
+        "auto_resumes": int(auto_resumes),
+        "todos_total": todos_total,
+        "todos_done": todos_done,
+        "todo_completion_pct": round(todos_done * 100.0 / todos_total, 1) if todos_total else 0.0,
+        "has_plan": bool(h.scratch.get("plan")),
+        "hypotheses_n": len(h.scratch.get("hypotheses") or []),
+        "evidence_n": len(h.scratch.get("evidence") or []),
+        "verifications_n": len(h.scratch.get("verifications") or []),
+        "reflections_n": len(h.scratch.get("reflections") or []),
+        "decisions_n": len(h.scratch.get("decisions") or []),
+        "gate_rejections": int(st.get("gate_rejections") or 0),
+        "critic_rounds": int(st.get("critic_rounds") or 0),
+        "critic_revisions": int(st.get("critic_revisions") or 0),
+        "subagent_runs": int(st.get("subagent_runs") or 0),
+        "subagent_probes": int(st.get("subagent_probes") or 0),
+        "tool_calls": tc,
+        "first_try_ok": ok1,
+        "retry_ok": int(st.get("retry_ok") or 0),
+        "failures": fails,
+        "parse_failures": int(st.get("parse_failures") or 0),
+        "first_try_rate_pct": round(ok1 * 100.0 / tc, 1) if tc else 0.0,
+        "tool_success_rate_pct": round(max(0, tc - fails) * 100.0 / tc, 1) if tc else 0.0,
+        "tool_counts": dict(st.get("tool_counts") or {}),
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": pt + ct,
+        "reasoning_chars": r_chars,
+        "content_chars": c_chars,
+        "thinking_ratio_pct": round(r_chars * 100.0 / (r_chars + c_chars), 1) if (r_chars + c_chars) else 0.0,
+        "peak_context_tokens": peak_tok,
+        "peak_context_pct": round(peak_tok * 100.0 / max(1, n_ctx), 1),
+        "chars_per_tok": round(float(chars_per_tok), 3),
+        "mask_events": int(st.get("mask_events") or 0),
+        "mask_saved_chars": int(st.get("mask_saved_chars") or 0),
+        "compactions": int(st.get("compactions") or 0),
+        "dedup_hits": int(st.get("dedup_hits") or 0),
+        "elapsed_s": round(elapsed_s, 2),
+        "llm_time_s": round(llm_time_s, 2),
+        "tool_time_s": round(max(0.0, elapsed_s - llm_time_s), 2),
+        "llm_calls": int(b.get("llm_calls") or 0),
+        "step_latency_p50_ms": _pct_stat(b.get("step_latencies_ms") or [], 0.5),
+        "step_latency_p95_ms": _pct_stat(b.get("step_latencies_ms") or [], 0.95),
+        "effective_output_tps": round(ct / llm_time_s, 2) if (llm_time_s > 0.05 and ct > 0) else None,
+        "llama_pp_tps_avg": round(sum(pp_list) / len(pp_list), 1) if pp_list else None,
+        "llama_tg_tps_avg": round(sum(tg_list) / len(tg_list), 2) if tg_list else None,
+        "llama_tg_tps_p50": _pct_stat(tg_list, 0.5),
+        "llama_tg_tps_max": round(max(tg_list), 2) if tg_list else None,
+        "llama_ttft_ms_p50": _pct_stat(ttft_list, 0.5),
+        "llama_kv_hit_pct": round(cache_tok * 100.0 / (cache_tok + peval_tok), 1) if (cache_tok + peval_tok) > 0 else None,
+        "llama_draft_accept_pct": round(draft_acc * 100.0 / draft_n, 1) if draft_n > 0 else None,
+        "ssh_mux_calls": int(st.get("ssh_mux_calls") or 0),
+        "ssh_oneshot_calls": int(st.get("ssh_oneshot_calls") or 0),
+        "web_requests": int(st.get("web_requests") or 0),
+        "web_cdp_launches": int(st.get("web_cdp_launches") or 0),
+        "answer_chars": len(str(answer or "")),
+    })
+    try:
+        jsonl_path = os.path.join(metrics_dir, "agent_runs.jsonl")
+        with open(jsonl_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    if bool(m_cfg.get("export_csv", True)):
+        csv_path = os.path.join(metrics_dir, "agent_runs.csv")
+        write_hdr = not os.path.isfile(csv_path) or os.path.getsize(csv_path) == 0
+        try:
+            with open(csv_path, "a", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(_AGENT_RUN_CSV_COLS))
+                if write_hdr:
+                    w.writeheader()
+                w.writerow({col: rec.get(col, "") for col in _AGENT_RUN_CSV_COLS})
+        except OSError:
+            pass
+    try:
+        rebuild_model_comparison(metrics_dir)
+    except Exception:  # noqa: BLE001
+        pass
+    return rec
+
+
 # ---------- Main Agent Loop ----------
 def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
               context: str = "", harness: Harness | None = None, header: str = "",
@@ -7280,6 +7853,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     h._total_slots = int(budgets.get("total_slots", 1) or 1)
     h._n_ctx = int(budgets.get("n_ctx", DEFAULT_N_CTX) or DEFAULT_N_CTX)
     h._started = time.time()
+    h._bench = Harness._new_bench_acc()
     step_tier, segment_budget = resolve_step_budget(cfg, task, task_tier)
     steps_cfg = cfg.get("steps") if isinstance(cfg.get("steps"), dict) else {}
     try:
@@ -7553,6 +8127,16 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             _repair_dangling_tool_calls(messages)
         save_checkpoint(h, task_id, title, step, messages, runtime=_runtime(),
                         completed=(not is_cancelled), mirror_per_task=not explicit_ckpt)
+        if not is_subagent and not is_cancelled:
+            try:
+                record_agent_run_metrics(
+                    h, cfg, budgets, model, chosen_think, q_mode, task, task_id,
+                    step_tier, segment_budget, auto_resumes, is_adversarial,
+                    state_label, phase, reward, rl_tactic, rsi_gen, step,
+                    chars_per_tok, answer,
+                )
+            except Exception as e:  # noqa: BLE001
+                h.log(f"metrics record error: {e}")
         return answer, {
             "state": state_label, "phase": phase, "model": model,
             "n_ctx": budgets["n_ctx"], "steps": step,
@@ -7631,11 +8215,15 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 est_tokens = int(total_chars / chars_per_tok)
 
             h.set_status(step=step, phase="thinking", context_chars=ctx_chars, context_tokens=est_tokens)
+            t0_llm = time.monotonic()
             body = chat_completion(cfg, budgets, model, messages, tools=True, tool_schemas=tool_schemas)
+            _record_llm_call_bench(h, body, time.monotonic() - t0_llm)
             usage = body.get("usage") or {}
             pt = usage.get("prompt_tokens") or 0
             h.stats["prompt_tokens"] += pt
             h.stats["completion_tokens"] += usage.get("completion_tokens") or 0
+            if isinstance(getattr(h, "_bench", None), dict):
+                h._bench["peak_context_tokens"] = max(int(h._bench.get("peak_context_tokens") or 0), int(est_tokens or 0), int(pt or 0))
             if pt > 0:
                 last_prompt_tokens = pt
                 h._last_prompt_tokens = pt
@@ -8032,6 +8620,11 @@ def cmd_doctor(cfg: dict) -> int:
     ltm = _sync_memory_index(cfg["write_root"], st_dir)
     print(f"Learning:    rl_episodes={pol.get('total_episodes', 0)} episodic_cases={len(epi)} "
           f"ltm_entries={len(ltm)} rsi_gen={evr.get('generation', 0)} active_rules={len(evr.get('rules') or [])}")
+    m_dir = resolve_metrics_dir(cfg, st_dir)
+    m_ar = len(_read_jsonl_safe(os.path.join(m_dir, "agent_runs.jsonl")))
+    m_lc = len(_read_jsonl_safe(os.path.join(m_dir, "llm_calls.jsonl")))
+    m_comp = _load_json_safe(os.path.join(m_dir, "model_comparison.json"), {})
+    print(f"Metrics:     {m_dir} (runs={m_ar}, llm_calls={m_lc}, models={len(m_comp.get('models') or [])})")
     return 0 if info["healthy"] else 1
 
 
@@ -8129,6 +8722,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ui-port", type=int, default=0, help="Port for --gui local server (default: auto)")
     ap.add_argument("--no-open", action="store_true", help="Do not auto-open browser/app window on --gui")
     ap.add_argument("--doctor", action="store_true", help="Check llama.cpp connectivity, n_ctx, shells, MCP")
+    ap.add_argument("--report", action="store_true", help="Rebuild and print cross-model benchmark comparison report")
     ap.add_argument("--evolve", action="store_true",
                     help="Run LLM-driven recursive self-improvement over stored RL episodes and evolved rules")
     ap.add_argument("--init", action="store_true", help="Create default config in ~/.qwen-harness/config.json")
@@ -8148,6 +8742,15 @@ def main(argv: list[str] | None = None) -> int:
         cfg.setdefault("quality", {})["mode"] = args.mode
     if args.doctor:
         return cmd_doctor(cfg)
+    if args.report:
+        st_dir = os.path.join(cfg["write_root"], os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")))
+        m_dir = resolve_metrics_dir(cfg, st_dir)
+        comp = rebuild_model_comparison(m_dir)
+        if args.output_format == "json":
+            print(json.dumps(comp, ensure_ascii=False, indent=2))
+        else:
+            print(format_model_comparison_report(comp))
+        return 0
     if args.evolve:
         h_ev = Harness(cfg)
         try:

@@ -18,7 +18,7 @@
   "allow_all_commands": true,
   "extra_allowed_commands": [],
   "extra_git_subcommands": [],
-  "commit_trailer": "Agent: qwen-llama-harness/3.8.1\nVerified-By: harness tool run",
+  "commit_trailer": "Agent: qwen-llama-harness/3.9.0\nVerified-By: harness tool run",
   "system_prompt_append": "",
   "state_dir": ".qwen-harness",
   "status_file": "",
@@ -141,5 +141,11 @@
     "theme": "color",
     "log_file": "",
     "sensors_file": ""
+  },
+  "metrics": {
+    "enabled": true,
+    "dir": "",
+    "export_csv": true,
+    "log_llm_calls": true
   }
 }

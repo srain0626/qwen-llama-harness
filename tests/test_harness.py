@@ -372,7 +372,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.8.1", ver.stdout)
+        self.assertIn("3.9.0", ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -1974,6 +1974,171 @@ class PublicHarnessTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_persistent_model_benchmark_metrics_csv_comparison_and_multislot(self):
+        import csv
+        import harness_ui
+
+        m_dir = os.path.join(self.tmp.name, "bench-metrics")
+        base_cfg = harness._deep_merge(self.cfg, {
+            "quality": {"mode": "fast"},
+            "metrics": {"enabled": True, "dir": m_dir, "export_csv": True, "log_llm_calls": True},
+        })
+        task_prompt = "Compare model efficiency on read sample"
+        with open(os.path.join(self.tmp.name, "sample_m.txt"), "w", encoding="utf-8") as f:
+            f.write("data\n")
+
+        # Run 1: model-alpha (IQ4_XS)
+        cfg_a = harness._deep_merge(base_cfg, {"model": "model-alpha"})
+        h_a = harness.Harness(cfg_a)
+        a_replies = [
+            {
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 40},
+                "timings": {"prompt_per_second": 400.0, "predicted_per_second": 45.0, "prompt_ms": 250.0, "cache_n": 800, "prompt_n": 200, "draft_n": 20, "draft_n_accepted": 14},
+                "choices": [{"finish_reason": "tool_calls", "message": {
+                    "reasoning_content": "think" * 40,
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"sample_m.txt"}'}}],
+                }}],
+            },
+            {
+                "usage": {"prompt_tokens": 1100, "completion_tokens": 30},
+                "timings": {"prompt_per_second": 420.0, "predicted_per_second": 49.0, "prompt_ms": 120.0, "cache_n": 950, "prompt_n": 150, "draft_n": 10, "draft_n_accepted": 8},
+                "choices": [{"finish_reason": "stop", "message": {"reasoning_content": "ok", "content": "Alpha result done"}}],
+            },
+        ]
+        with mock.patch.object(harness, "probe_llama_server", return_value={
+            "api_base": "http://127.0.0.1:1/v1", "root": "http://127.0.0.1:1", "healthy": True,
+            "model": "model-alpha", "models": ["model-alpha"], "n_ctx": 65536, "total_slots": 2,
+            "model_ftype": "IQ4_XS", "model_file": "alpha.gguf", "n_params": 35000000000, "model_size": 18000000000, "build_info": "b1",
+        }):
+            with mock.patch.object(harness, "chat_completion", side_effect=a_replies):
+                harness.run_agent(task_prompt, cfg=cfg_a, harness=h_a, task_id="bm-1")
+        h_a.close()
+
+        # Run 2: model-beta (Q8_0) on identical prompt (matched task_hash!)
+        cfg_b = harness._deep_merge(base_cfg, {"model": "model-beta"})
+        h_b = harness.Harness(cfg_b)
+        b_replies = [
+            {
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 50},
+                "timings": {"prompt_per_second": 300.0, "predicted_per_second": 30.0, "prompt_ms": 330.0, "cache_n": 700, "prompt_n": 300},
+                "choices": [{"finish_reason": "stop", "message": {"reasoning_content": "r" * 20, "content": "Beta result done"}}],
+            },
+        ]
+        with mock.patch.object(harness, "probe_llama_server", return_value={
+            "api_base": "http://127.0.0.1:1/v1", "root": "http://127.0.0.1:1", "healthy": True,
+            "model": "model-beta", "models": ["model-beta"], "n_ctx": 65536, "total_slots": 2,
+            "model_ftype": "Q8_0", "model_file": "beta.gguf", "n_params": 32000000000, "model_size": 32000000000, "build_info": "b1",
+        }):
+            with mock.patch.object(harness, "chat_completion", side_effect=b_replies):
+                harness.run_agent(task_prompt, cfg=cfg_b, harness=h_b, task_id="bm-2")
+        h_b.close()
+
+        # Verify agent_runs.jsonl, agent_runs.csv, model_comparison.json
+        runs = harness._read_jsonl_safe(os.path.join(m_dir, "agent_runs.jsonl"))
+        self.assertEqual(len(runs), 2)
+        with open(os.path.join(m_dir, "agent_runs.csv"), encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 2)
+        self.assertIn("thinking_ratio_pct", rows[0])
+        comp = harness.rebuild_model_comparison(m_dir)
+        self.assertEqual(len(comp["models"]), 2)
+        self.assertEqual(len(comp["matched_tasks"]), 1)
+        keys = {m["model_key"] for m in comp["models"]}
+        self.assertIn("model-alpha [IQ4_XS]", keys)
+        self.assertIn("model-beta [Q8_0]", keys)
+        alpha_m = next(m for m in comp["models"] if m["model_key"] == "model-alpha [IQ4_XS]")
+        self.assertEqual(alpha_m["first_try_tool_pct"], 100.0)
+        self.assertGreater(alpha_m["thinking_ratio_pct"], 50.0)
+        self.assertAlmostEqual(alpha_m["tg_tps_avg"], 47.0, places=1)
+        self.assertAlmostEqual(alpha_m["kv_hit_avg_pct"], 83.3, places=0)
+        self.assertAlmostEqual(alpha_m["mtp_accept_avg_pct"], 73.3, places=0)
+
+        # CLI --report (text & json)
+        cfg_file = os.path.join(self.tmp.name, "rep.json")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in base_cfg.items() if not k.startswith("_")}, f)
+        rep_txt = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--config", cfg_file, "--report"],
+                                 capture_output=True, text=True, check=True)
+        self.assertIn("model-alpha [IQ4_XS]", rep_txt.stdout)
+        self.assertIn("Matched Head-to-Head", rep_txt.stdout)
+        rep_json = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--config", cfg_file, "--report", "--output-format", "json"],
+                                  capture_output=True, text=True, check=True)
+        self.assertEqual(len(json.loads(rep_json.stdout)["models"]), 2)
+
+        # Multi-slot /slots + post-seed llm_calls.jsonl + TUI S0/S1 rendering
+        ms_state = {"n": 0}
+
+        class MultiSlotHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, obj):
+                b = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if self.path == "/slots":
+                    ms_state["n"] += 1
+                    d0 = 10 if ms_state["n"] == 1 else 20
+                    d1 = 5 if ms_state["n"] == 1 else 15
+                    self._send([
+                        {"id": 0, "id_task": 100, "is_processing": True, "n_ctx": 65536, "n_prompt_tokens": 4000, "n_prompt_tokens_processed": 100, "n_prompt_tokens_cache": 3600, "next_token": [{"n_decoded": d0, "n_remain": 500}], "params": {}},
+                        {"id": 1, "id_task": 101, "is_processing": True, "n_ctx": 65536, "n_prompt_tokens": 2000, "n_prompt_tokens_processed": 200, "n_prompt_tokens_cache": 1500, "next_token": [{"n_decoded": d1, "n_remain": 300}], "params": {}},
+                    ])
+                elif self.path == "/props":
+                    self._send({"model_alias": "model-alpha", "model_ftype": "IQ4_XS", "total_slots": 2, "default_generation_settings": {"n_ctx": 65536}})
+                else:
+                    self._send({"data": [{"id": "model-alpha"}]})
+
+        ms_srv = ThreadingHTTPServer(("127.0.0.1", 0), MultiSlotHandler)
+        threading.Thread(target=ms_srv.serve_forever, daemon=True).start()
+        try:
+            log_p = os.path.join(self.tmp.name, "ms.err.log")
+            with open(log_p, "w", encoding="utf-8") as f:
+                f.write("")
+            ms_cfg = harness._deep_merge(base_cfg, {
+                "api_base": f"http://127.0.0.1:{ms_srv.server_address[1]}/v1",
+                "dashboard": {"interval_s": 0.2, "log_file": log_p},
+            })
+            ctrl = harness_ui.HarnessController(cfg=ms_cfg, auto_probe=True)
+            try:
+                ctrl.poll_telemetry(force=True)
+                # Append live post-seed task release to trigger llm_calls.jsonl persistence
+                with open(log_p, "a", encoding="utf-8") as f:
+                    f.write(
+                        "slot select: id 0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.912 (> 0.100 thold), f_keep = 0.950\n"
+                        "slot print_timing: task 100 | prompt eval time = 250.00 ms / 100 tokens (2.50 ms per token, 400.00 tokens per second)\n"
+                        "slot print_timing: task 100 | eval time = 1000.00 ms / 40 tokens (25.00 ms per token, 40.00 tokens per second)\n"
+                        "slot print_timing: task 100 | total time = 1250.00 ms / 140 tokens\n"
+                        "slot print_timing: task 100 | draft acceptance = 0.700 ( 28 accepted / 40 generated), mean len = 2.40\n"
+                        "slot release: task 100 | stop processing: n_tokens = 4140, truncated = 0\n"
+                    )
+                time.sleep(0.25)
+                snap = ctrl.poll_telemetry(force=True)
+                self.assertEqual(snap["total_slots"], 2)
+                self.assertEqual(snap["busy_slots"], 2)
+                self.assertEqual(len(snap["slots"]), 2)
+                llm_rows = harness._read_jsonl_safe(os.path.join(m_dir, "llm_calls.jsonl"))
+                self.assertEqual(len(llm_rows), 1)
+                self.assertAlmostEqual(llm_rows[0]["lcp_sim"], 0.912, places=3)
+                ts = harness_ui.TuiState(tab=0)
+                f0 = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
+                self.assertIn("slots 2", f0)
+                self.assertIn("S0", f0)
+                self.assertIn("S1", f0)
+                ts.tab = 2
+                f2 = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
+                self.assertIn("Model Benchmark", f2)
+            finally:
+                ctrl.close()
+        finally:
+            ms_srv.shutdown()
+            ms_srv.server_close()
 
 
 if __name__ == "__main__":

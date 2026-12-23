@@ -89,5 +89,11 @@
     "theme": "color",
     "log_file": "",
     "sensors_file": ""
+  },
+  "metrics": {
+    "enabled": true,
+    "dir": "",
+    "export_csv": true,
+    "log_llm_calls": true
   }
 }

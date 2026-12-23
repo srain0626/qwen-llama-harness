@@ -95,6 +95,10 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("dashboard.theme", "TUI Theme", "enum", ("color", "mono"), "Dashboard"),
     ("dashboard.log_file", "llama-server Log Path", "str", None, "Dashboard"),
     ("dashboard.sensors_file", "Sensors JSON Path", "str", None, "Dashboard"),
+    ("metrics.enabled", "Record Benchmark Metrics", "bool", None, "Metrics"),
+    ("metrics.export_csv", "Export agent_runs.csv", "bool", None, "Metrics"),
+    ("metrics.log_llm_calls", "Log Low-Level LLM Calls", "bool", None, "Metrics"),
+    ("metrics.dir", "Metrics Directory", "str", None, "Metrics"),
 ]
 
 _EVENT_HDR_RE = re.compile(r"^@@(think|cmd|result|say|peer|sys)(?:\s+(.*))?$")
@@ -110,6 +114,7 @@ _RE_LAUNCH = re.compile(r"task\s+(\d+)\s*\|\s+processing task")
 _RE_RELEASE = re.compile(r"task\s+(\d+)\s*\|\s+stop processing: n_tokens =\s+(\d+), truncated =\s+(\d+)")
 _RE_GRAPH = re.compile(r"graphs reused =\s+(\d+)")
 _RE_REALLOC = re.compile(r"graph reallocs =\s+(\d+)\s+/\s+(\d+)")
+_RE_LCP = re.compile(r"selected slot by LCP similarity, f_sim_best =\s+([\d.]+).*?f_keep =\s+([\d.]+)")
 
 _VRAM_BUCKETS_GIB = (16, 24, 32, 48, 64, 80, 96, 128, 192, 256, 512)
 _BLOCKS = " ▁▂▃▄▅▆▇█"
@@ -510,8 +515,9 @@ def _discover_log_path(cfg: dict) -> str:
 class LlamaLogTail:
     """Incremental tail parser for llama-server timing, MTP draft, and graph reuse logs."""
 
-    def __init__(self, path: str = ""):
+    def __init__(self, path: str = "", on_task_release=None):
         self.path = path
+        self.on_task_release = on_task_release
         self.offset = 0
         self.partial = ""
         self.seeded = False
@@ -522,6 +528,8 @@ class LlamaLogTail:
         self.live_tg3: float | None = None
         self.live_ngen: int | None = None
         self.live_task: int | None = None
+        self.last_lcp_sim: float | None = None
+        self.last_lcp_keep: float | None = None
         self.tasks_done = 0
         self.tokens_done = 0
         self.accept_sum = 0.0
@@ -598,6 +606,11 @@ class LlamaLogTail:
             self.last["reallocs"] = int(m.group(1))
             self.last["reallocs_total"] = int(m.group(2))
             return
+        m = _RE_LCP.search(line)
+        if m:
+            self.last_lcp_sim = float(m.group(1))
+            self.last_lcp_keep = float(m.group(2))
+            return
         m = _RE_RELEASE.search(line)
         if m:
             tid = int(m.group(1))
@@ -610,22 +623,38 @@ class LlamaLogTail:
                 rec["task"] = tid
             rec["release_tokens"] = rel_tok
             rec["truncated"] = trunc
+            snap_rec = None
             if rec.get("ev_tokens") is not None or rec.get("pp_tokens") is not None:
-                self.recent_tasks.append({
+                snap_rec = {
                     "task": tid,
                     "pp_tokens": rec.get("pp_tokens"),
                     "pp_tps": round(rec["pp_tps"], 1) if rec.get("pp_tps") is not None else None,
                     "pp_ms": round(rec["pp_ms"], 1) if rec.get("pp_ms") is not None else None,
                     "ev_tokens": rec.get("ev_tokens"),
                     "ev_tps": round(rec["ev_tps"], 1) if rec.get("ev_tps") is not None else None,
+                    "total_ms": round(rec["total_ms"], 1) if rec.get("total_ms") is not None else None,
                     "total_s": round(rec["total_ms"] / 1000.0, 2) if rec.get("total_ms") is not None else None,
+                    "total_tokens": rec.get("total_tokens"),
+                    "ctx_tokens_after": rel_tok,
                     "draft_pct": round(rec["draft_acc"] * 100.0, 1) if rec.get("draft_acc") is not None else None,
+                    "draft_ok": rec.get("draft_ok"),
+                    "draft_gen": rec.get("draft_gen"),
                     "draft_mean": round(rec["draft_mean"], 2) if rec.get("draft_mean") is not None else None,
+                    "graphs_reused": self.last.get("graphs_reused"),
+                    "reallocs": self.last.get("reallocs"),
+                    "lcp_sim": self.last_lcp_sim,
+                    "lcp_keep": self.last_lcp_keep,
                     "truncated": trunc,
-                })
+                }
+                self.recent_tasks.append(snap_rec)
             if count_session:
                 self.tasks_done += 1
                 self.tokens_done += int(rec.get("ev_tokens") or 0)
+                if snap_rec is not None and callable(self.on_task_release):
+                    try:
+                        self.on_task_release(snap_rec)
+                    except Exception:  # noqa: BLE001
+                        pass
             self.live_tg = self.live_tg3 = self.live_ngen = None
             if len(self._active) > 32:
                 oldest = sorted(self._active)[:16]
@@ -1182,18 +1211,24 @@ class LlamaTelemetry:
         self.probe_network = probe_network
         self.lock = threading.Lock()
         self.client: LlamaSocketClient | None = None
-        self.log = LlamaLogTail("")
+        self.log = LlamaLogTail("", on_task_release=self._on_task_release)
         self.sys = WindowsPdhSys() if IS_WIN else PosixProcSys()
         self.sysinfo = SysInfo()
         self.interval_s = 1.0
         self.vram_total = 16.0 * 1073741824.0
         self.sensor_paths: list[str] = []
+        self.metrics_dir = ""
+        self.metrics_enabled = True
+        self.log_llm_calls = True
+        self._last_comp_ts = 0.0
         self.paused = False
         self.started = time.time()
         self.last_poll_t = 0.0
         self.props_at = 0.0
         self.prev_t: float | None = None
         self.prev_slot: dict | None = None
+        self.prev_slots: dict[int, dict] = {}
+        self.slots_view: list[dict] = []
         self.task_since: float | None = None
         # server state
         self.online = False
@@ -1264,6 +1299,50 @@ class LlamaTelemetry:
                     if norm not in sensors:
                         sensors.append(norm)
             self.sensor_paths = sensors
+            wr = str(cfg.get("write_root") or os.getcwd())
+            sd = os.path.join(wr, os.path.normpath(os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness"))))
+            m_cfg = cfg.get("metrics") if isinstance(cfg.get("metrics"), dict) else {}
+            self.metrics_enabled = bool(m_cfg.get("enabled", True))
+            self.log_llm_calls = bool(m_cfg.get("log_llm_calls", True))
+            self.metrics_dir = harness.resolve_metrics_dir(cfg, sd)
+
+    def _on_task_release(self, snap_rec: dict) -> None:
+        if not self.metrics_enabled or not self.log_llm_calls or not self.metrics_dir:
+            return
+        try:
+            os.makedirs(self.metrics_dir, exist_ok=True)
+            si = self.sysinfo
+            ram_used_gb = round((si.ram_total - (si.ram_avail or 0.0)) / 1073741824.0, 2) if si.ram_total else None
+            row = {
+                "schema": 1,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "model": self.model or "unknown",
+                "model_ftype": self.ftype or "",
+                "n_params": self.n_params,
+                "model_size_gb": round(float(self.model_size) / 1073741824.0, 2) if self.model_size else None,
+                "n_ctx": self.n_ctx,
+                "total_slots": self.total_slots,
+                "busy_slots": self.busy_slots,
+                **snap_rec,
+                "kv_hit_pct": self.kv_hit_pct,
+                "gpu_util": round(si.gpu_util, 1) if si.gpu_util is not None else None,
+                "vram_ded_gb": round(si.vram_ded / 1073741824.0, 2) if si.vram_ded is not None else None,
+                "vram_shared_gb": round(si.vram_shared / 1073741824.0, 2) if si.vram_shared is not None else None,
+                "cpu_total": round(si.cpu_total, 1) if si.cpu_total is not None else None,
+                "llama_ws_gb": round(si.llama_ws / 1073741824.0, 2) if si.llama_ws is not None else None,
+                "ram_used_gb": ram_used_gb,
+                "gpu_temp": si.gpu_temp,
+                "gpu_power_w": si.gpu_power,
+            }
+            out_p = os.path.join(self.metrics_dir, "llm_calls.jsonl")
+            with open(out_p, "a", encoding="utf-8") as f:
+                f.write(json.dumps(harness._redact_obj(row), ensure_ascii=False) + "\n")
+            now = time.monotonic()
+            if (now - self._last_comp_ts) >= 15.0:
+                self._last_comp_ts = now
+                harness.rebuild_model_comparison(self.metrics_dir)
+        except OSError:
+            pass
 
     def reset_history(self) -> None:
         with self.lock:
@@ -1337,17 +1416,19 @@ class LlamaTelemetry:
                         break
             self.sysinfo.vram_total = self.vram_total
 
-            # Query /slots
+            # Query /slots (multi-slot aware)
+            raw_slots: list[dict] = []
             if self.client is not None:
                 try:
                     slots = self.client.get_json("/slots", timeout=0.9)
                     self.online = True
                     self.error = None
                     if isinstance(slots, list) and slots:
-                        self.total_slots = max(self.total_slots, len(slots))
-                        self.busy_slots = sum(1 for sl in slots if isinstance(sl, dict) and sl.get("is_processing"))
-                        picked = next((sl for sl in slots if isinstance(sl, dict) and sl.get("is_processing")), slots[0])
-                        self.slot = picked if isinstance(picked, dict) else {}
+                        raw_slots = [sl for sl in slots if isinstance(sl, dict)]
+                        self.total_slots = max(self.total_slots, len(raw_slots))
+                        self.busy_slots = sum(1 for sl in raw_slots if sl.get("is_processing"))
+                        picked = next((sl for sl in raw_slots if sl.get("is_processing")), raw_slots[0])
+                        self.slot = picked
                     else:
                         self.slot = {}
                         self.busy_slots = 0
@@ -1358,43 +1439,74 @@ class LlamaTelemetry:
                     self.slot = {}
                     self.busy_slots = 0
 
-            # Compute per-slot token deltas
-            cur: dict | None = None
-            if self.slot:
-                nt_list = self.slot.get("next_token") or [{}]
+            # Compute per-slot views and aggregate concurrent throughput
+            new_slots_view: list[dict] = []
+            new_prev_slots: dict[int, dict] = {}
+            raw_tg_sum = 0.0
+            raw_pp_sum = 0.0
+            has_tg_delta = False
+            has_pp_delta = False
+            any_proc = False
+            for idx_sl, sl in enumerate(raw_slots):
+                nt_list = sl.get("next_token") or [{}]
                 nt = nt_list[0] if (isinstance(nt_list, list) and nt_list and isinstance(nt_list[0], dict)) else {}
-                cur = {
-                    "id": self.slot.get("id", 0),
-                    "task": self.slot.get("id_task"),
-                    "processing": bool(self.slot.get("is_processing")),
-                    "decoded": int(nt.get("n_decoded") or 0),
+                sid = int(sl.get("id", idx_sl))
+                pr = int(sl.get("n_prompt_tokens") or 0)
+                ca = int(sl.get("n_prompt_tokens_cache") or 0)
+                dec = int(nt.get("n_decoded") or 0)
+                sl_ctx = int(sl.get("n_ctx") or self.n_ctx or 0)
+                used = pr + dec
+                sv_item = {
+                    "id": sid,
+                    "task": sl.get("id_task"),
+                    "processing": bool(sl.get("is_processing")),
+                    "decoded": dec,
                     "remain": nt.get("n_remain"),
-                    "prompt": int(self.slot.get("n_prompt_tokens") or 0),
-                    "processed": int(self.slot.get("n_prompt_tokens_processed") or 0),
-                    "cache": int(self.slot.get("n_prompt_tokens_cache") or 0),
-                    "params": self.slot.get("params") if isinstance(self.slot.get("params"), dict) else {},
+                    "prompt": pr,
+                    "processed": int(sl.get("n_prompt_tokens_processed") or 0),
+                    "cache": ca,
+                    "n_ctx": sl_ctx,
+                    "kv_hit_pct": round(min(100.0, ca * 100.0 / pr), 1) if pr > 0 else None,
+                    "ctx_pct": round(min(100.0, used * 100.0 / sl_ctx), 1) if sl_ctx > 0 else 0.0,
+                    "params": sl.get("params") if isinstance(sl.get("params"), dict) else {},
                 }
-                if self.slot.get("n_ctx"):
-                    self.n_ctx = int(self.slot["n_ctx"])
+                if sv_item["processing"]:
+                    any_proc = True
+                    ps = self.prev_slots.get(sid)
+                    if ps and dt and dt > 0.1 and ps.get("task") == sv_item["task"]:
+                        d_dec = sv_item["decoded"] - int(ps.get("decoded") or 0)
+                        d_pp = sv_item["processed"] - int(ps.get("processed") or 0)
+                        if d_dec > 0:
+                            raw_tg_sum += d_dec / dt
+                            has_tg_delta = True
+                        elif d_pp > 0:
+                            raw_pp_sum += d_pp / dt
+                            has_pp_delta = True
+                new_slots_view.append(sv_item)
+                new_prev_slots[sid] = sv_item
+            self.slots_view = new_slots_view
+            self.prev_slots = new_prev_slots
 
-            if cur and cur["processing"]:
+            cur: dict | None = None
+            if new_slots_view:
+                cur = next((x for x in new_slots_view if x["processing"]), new_slots_view[0])
+                if cur.get("n_ctx"):
+                    self.n_ctx = int(cur["n_ctx"])
+
+            if any_proc and cur:
                 if self.task_since is None or (self.prev_slot and self.prev_slot.get("task") != cur["task"]):
                     self.task_since = now
             else:
                 self.task_since = None
 
-            if cur and self.prev_slot and dt and dt > 0.1 and cur["task"] == self.prev_slot["task"] and cur["processing"]:
-                d_dec = cur["decoded"] - self.prev_slot["decoded"]
-                d_pp = cur["processed"] - self.prev_slot["processed"]
-                raw_tg = d_dec / dt if d_dec > 0 else None
-                raw_pp = d_pp / dt if d_pp > 0 and d_dec == 0 else None
-                if raw_tg is not None:
-                    self.tg_inst = raw_tg if self.tg_inst is None else (0.55 * raw_tg + 0.45 * self.tg_inst)
-                elif cur["decoded"] == 0:
+            if any_proc:
+                if has_tg_delta:
+                    self.tg_inst = raw_tg_sum if self.tg_inst is None else (0.55 * raw_tg_sum + 0.45 * self.tg_inst)
+                elif cur and cur["decoded"] == 0:
                     self.tg_inst = None
-                if raw_pp is not None:
-                    self.pp_inst = raw_pp if self.pp_inst is None else (0.55 * raw_pp + 0.45 * self.pp_inst)
-            if not cur or not cur["processing"]:
+                if has_pp_delta:
+                    self.pp_inst = raw_pp_sum if self.pp_inst is None else (0.55 * raw_pp_sum + 0.45 * self.pp_inst)
+            else:
                 self.tg_inst = None
                 self.pp_inst = None
 
@@ -1454,6 +1566,7 @@ class LlamaTelemetry:
             "n_params": self.n_params,
             "model_size": self.model_size,
             "slot": dict(self.cur) if self.cur else {},
+            "slots": [dict(x) for x in self.slots_view],
             "elapsed_s": round(elapsed_s, 1) if elapsed_s is not None else None,
             "tg_show": round(self.tg_show, 2) if self.tg_show is not None else None,
             "tg_inst": round(self.tg_inst, 2) if self.tg_inst is not None else None,
@@ -1567,6 +1680,7 @@ class HarnessController:
             or os.path.join(self.state_dir, "status.json")
         ))
         self.ckpt_path = os.path.join(self.state_dir, "checkpoint.json")
+        self.metrics_dir = harness.resolve_metrics_dir(self.cfg, self.state_dir)
 
     def _tail_live(self) -> None:
         if not os.path.isfile(self.live_path):
@@ -1995,6 +2109,23 @@ class HarnessController:
         finally:
             h.close()
 
+    def rebuild_benchmark(self) -> dict:
+        comp = harness.rebuild_model_comparison(self.metrics_dir)
+        self._events.append({"kind": "sys", "label": "benchmark", "body": f"models={len(comp.get('models') or [])} runs={comp.get('agent_runs_count',0)} llm_calls={comp.get('llm_calls_count',0)}"})
+        return comp
+
+    def _load_benchmark(self) -> dict:
+        comp_path = os.path.join(self.metrics_dir, "model_comparison.json")
+        data = harness._load_json_safe(comp_path, {})
+        if not isinstance(data, dict) or not data.get("models"):
+            ar_p = os.path.join(self.metrics_dir, "agent_runs.jsonl")
+            lc_p = os.path.join(self.metrics_dir, "llm_calls.jsonl")
+            if os.path.isfile(ar_p) or os.path.isfile(lc_p):
+                data = harness.rebuild_model_comparison(self.metrics_dir)
+            else:
+                data = {"metrics_dir": self.metrics_dir, "agent_runs_count": 0, "llm_calls_count": 0, "models": [], "matched_tasks": []}
+        return data
+
     def get_state(self, probe: bool = True) -> dict:
         with self._lock:
             self._tail_live()
@@ -2045,6 +2176,7 @@ class HarnessController:
                 "events": list(self._events)[-80:],
                 "live_age": self._live_age,
                 "learning": self._load_learning(),
+                "benchmark": self._load_benchmark(),
                 "last_answer": self.last_answer,
                 "last_error": self.last_error,
                 "doctor_text": self.doctor_text,
@@ -2213,6 +2345,10 @@ th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertic
         <div id="doc-out" class="pre" style="display:none"></div>
       </div>
     </div>
+    <div class="card" style="overflow:auto">
+      <h3><span>모델 비교 리더보드 Model Benchmark Comparison</span><span class="row"><span id="bench-meta" style="font-size:10.5px;color:var(--mut)"></span><button id="btn-bench" class="btn">집계 갱신</button></span></h3>
+      <div id="bench-tbl"></div>
+    </div>
   </section>
 
   <section id="tab-cf" class="tab">
@@ -2373,8 +2509,11 @@ function render(s){
   $('ch-cpu').innerHTML = svgDualArea(ser.cpu, ser.ram, {h:76, max:100, c1:'#3fb950', c2:'#58a6ff', l1:'CPU %', l2:'RAM %', unit:'%'});
   $('cores').innerHTML = (sys.cores||[]).map((c,i)=>`<div class="core">C${i} ${c.toFixed(0)}%<div class="cb"><i style="width:${Math.min(100,c)}%"></i></div></div>`).join('');
 
-  $('ld-slot-badge').textContent = `task ${slot.task??'-'} · ${tel.ctx_pct||0}% ctx`;
+  $('ld-slot-badge').textContent = `slots ${tel.busy_slots||0}/${tel.total_slots||1} · ${tel.ctx_pct||0}% ctx`;
+  const slotsArr = tel.slots || [];
+  const slotLines = slotsArr.length >= 2 ? slotsArr.map(sl => [`Slot ${sl.id}`, `${sl.processing?'BUSY':'IDLE'} #${sl.task??'-'} · ${sl.prompt||0}+${sl.decoded||0} tok · KV ${sl.kv_hit_pct??'-'}%`]) : [];
   const kvRows = [
+    ...slotLines,
     ['Slot Context', `${tel.ctx_used||0} / ${tel.n_ctx||'?'} tok (${tel.ctx_pct||0}%)`],
     ['Decoded / Rem', `${slot.decoded||0} / ${slot.remain??'-'} tok`],
     ['Last Eval', lt.ev_tps!=null?`${lt.ev_tps.toFixed(1)} t/s (${lt.ev_tokens||0} tok · ${((lt.ev_ms||0)/1000).toFixed(2)}s)`:'-'],
@@ -2453,6 +2592,12 @@ function render(s){
   $('rsi-rules').innerHTML = (lr.rules||[]).length ? `<table><tr><th>ID</th><th>Fit</th><th>Rule</th></tr>` +
     lr.rules.map(r=>`<tr><td>${esc(r.id)}</td><td>${r.fitness}</td><td>${esc(r.rule)}</td></tr>`).join('') + `</table>` : '<div style="color:var(--mut)">활성 진화 규칙 없음</div>';
   if (s.doctor_text){ $('doc-out').style.display='block'; $('doc-out').textContent=s.doctor_text; }
+  const bm = s.benchmark || {};
+  const bms = bm.models || [];
+  $('bench-meta').textContent = `${bm.agent_runs_count||0} runs · ${bm.llm_calls_count||0} llm · ${bm.metrics_dir||''}`;
+  $('bench-tbl').innerHTML = bms.length ? `<table><tr><th>Model [Quant]</th><th>Runs/Pass%</th><th>1st-Try%</th><th>CritRev</th><th>Gen p50/p95</th><th>PP t/s</th><th>KV / MTP</th><th>Ctx &lt;8k→32k+</th><th>VRAM</th><th>Reward</th></tr>` +
+    bms.map(m=>{const cs=m.ctx_scaling||{};return `<tr><td>${esc(m.model_key)}</td><td>${m.runs} / ${m.completion_rate_pct}%</td><td>${m.first_try_tool_pct}%</td><td>${m.critic_rev_per_run}</td><td>${m.tg_tps_p50??'-'}/${m.tg_tps_p95??'-'}</td><td>${m.pp_tps_avg??'-'}</td><td>${m.kv_hit_avg_pct??'-'}% / ${m.mtp_accept_avg_pct??'-'}%</td><td>${cs['<8k']??'-'}→${cs['32k-64k']??cs['16k-32k']??'-'}</td><td>${m.peak_vram_ded_gb??'-'}G</td><td>${m.avg_reward??'-'}</td></tr>`;}).join('') + `</table>`
+    : '<div style="color:var(--mut)">아직 누적된 모델 비교 기록이 없습니다.</div>';
   if (!settingsLoaded) renderSettings(s.settings||[], s.secret_status||{}, s.config_path||'');
 }
 
@@ -2478,6 +2623,7 @@ $('sel-int').onchange = async()=>{ try{ await api('/api/action/interval',{method
 $('btn-rst-tel').onclick = async()=>{ try{ await api('/api/action/reset_telemetry',{method:'POST'}); toast('그래프 초기화 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-doctor').onclick = async()=>{ try{ toast('진단 중…'); await api('/api/action/doctor',{method:'POST'}); toast('진단 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-evolve').onclick = async()=>{ try{ toast('자기개선 실행 중…'); const r=await api('/api/action/evolve',{method:'POST'}); $('doc-out').style.display='block'; $('doc-out').textContent=JSON.stringify(r,null,2); toast('자기개선 완료'); }catch(e){ toast(e.message,true);} };
+$('btn-bench').onclick = async()=>{ try{ const r=await api('/api/action/rebuild_benchmark',{method:'POST'}); toast('집계 갱신: '+(r.models||[]).length+' model(s)'); }catch(e){ toast(e.message,true);} };
 $('btn-mem').onclick = async()=>{
   const q=$('mem-q').value.trim(); if(!q) return;
   try{ const r=await api('/api/memory/search',{method:'POST',body:JSON.stringify({query:q})}); $('mem-out').style.display='block'; $('mem-out').textContent=r.result||''; }catch(e){ toast(e.message,true);}
@@ -2644,6 +2790,9 @@ class HarnessGuiServer:
                         return
                     if path == "/api/action/evolve":
                         self._json(parent.ctrl.run_evolve())
+                        return
+                    if path == "/api/action/rebuild_benchmark":
+                        self._json(parent.ctrl.rebuild_benchmark())
                         return
                     if path == "/api/memory/search":
                         q = str(data.get("query") or "").strip()
@@ -2956,6 +3105,14 @@ def _panel_slot(tel: dict, width: int, height: int, pal: dict) -> list[str]:
     p = _Panel("SLOT / KV CACHE", width, pal)
     if not tel.get("online"):
         p.text(f"오프라인 ({tel.get('error') or 'no connection'})", "mid")
+        return p.render(height)
+    slots_list = tel.get("slots") or []
+    if len(slots_list) >= 2:
+        for sl in slots_list[:3]:
+            st_l = "생성" if sl.get("processing") else "대기"
+            used_l = int(sl.get("prompt") or 0) + int(sl.get("decoded") or 0)
+            kv_l = f"{sl['kv_hit_pct']:.0f}%" if sl.get("kv_hit_pct") is not None else "-"
+            p.kv(f"S{sl.get('id', 0)}", f"{st_l} #{sl.get('task')} · {_fmt_int(used_l)}/{_fmt_int(sl.get('n_ctx') or tel.get('n_ctx'))} · KV {kv_l}", label_w=4)
         return p.render(height)
     slot = tel.get("slot") or {}
     params = slot.get("params") or {}
@@ -3338,8 +3495,14 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
             lp.text(f"  {a['context']:<12} {a['tactic']:<18} n={a['n']} Q={a['q']:+.2f}", "mid")
         if s.get("doctor_text"):
             lp.text("[Doctor] " + s["doctor_text"].splitlines()[0][:lp.inner - 9], "cyan")
-        for r in (lr.get("rules") or [])[:2]:
-            lp.text(f"  [{r['id']} {r['fitness']:+.2f}] {r['rule']}", "dim")
+        bm_models = ((s.get("benchmark") or {}).get("models") or [])
+        if bm_models:
+            lp.text("[Model Benchmark]", "cyan")
+            for bm in bm_models[:3]:
+                lp.text(f"  {bm['model_key'][:18]:<18} r={bm['runs']} ok={bm['completion_rate_pct']:.0f}% tg={bm['tg_tps_p50'] or '-'} mtp={bm['mtp_accept_avg_pct'] or '-'}%", "fg")
+        else:
+            for r in (lr.get("rules") or [])[:2]:
+                lp.text(f"  [{r['id']} {r['fitness']:+.2f}] {r['rule']}", "dim")
 
         left = ip.render(inf_h) + rp.render(rt_h)
         right = ep.render(ex_h) + tp.render(tb_h) + lp.render(rl_h)
@@ -3376,7 +3539,7 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
     elif ts.tab == 1:
         foot = "n:Task  /:Mem  x:Cancel  c:Clear  m:Mode  t:Think  j/k:Scroll  v:Theme  Tab/1-4:Tabs  q:Quit"
     elif ts.tab == 2:
-        foot = "d:Doctor  e:Evolve(RSI)  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4:Tabs  q:Quit"
+        foot = "d:Doctor  e:Evolve  b:Benchmark  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4:Tabs  q:Quit"
     else:
         foot = "j/k:Move  Enter/Space:Edit  s:Save  R:Reload  v:Theme  Tab/1-4:Tabs  q:Quit"
     if ts.notice and not ts.input_mode:
@@ -3492,6 +3655,9 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
         elif key == "e":
             res = ctrl.run_evolve()
             ts.notice = f"evolve gen={res.get('generation', '?')}"
+        elif key == "b":
+            comp = ctrl.rebuild_benchmark()
+            ts.notice = f"bench models={len(comp.get('models') or [])}"
     else:
         if key in ("UP", "k"):
             ts.sel_setting = max(0, ts.sel_setting - 1)
