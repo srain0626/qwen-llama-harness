@@ -83,7 +83,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.9.0"
+VERSION = "3.10.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -181,6 +181,7 @@ head: <git head SHA you verified, or n/a if no repo was touched>
 verify: <exact verification command or probe> => <observed result, e.g. exit=0 / 23 passed>
 Every blocking/non-blocking finding you report must carry a reproduction probe (command + observed output) or an exact file:line location; findings without either are rejected as unsubstantiated.
 
+Tool-argument size rule: keep every tool call's arguments short (inline command/script under ~4000 chars). Never inline a large script, heredoc, or base64 blob into run_command/remote_exec — generation can be truncated at the token cap and the server then fails to parse the tool-call JSON. Write scripts to a file with write_file (in chunks via edit_file if large), then run the file.
 If a tool fails repeatedly, do not repeat the same call. Record the root cause in `note` kind='reflect' and try a different approach.
 Safety rules: never force-push, commit directly to main/develop, bulk-add (`git add -A/.`), delete destructively, or print secrets/tokens/keys."""
 
@@ -851,7 +852,7 @@ class Harness:
         self._stats_lock = threading.Lock()
         self.stats = {
             "tool_calls": 0, "first_try_ok": 0, "retry_ok": 0, "failures": 0,
-            "parse_failures": 0, "compactions": 0, "mask_events": 0,
+            "parse_failures": 0, "tool_parse_http_retries": 0, "oversized_arg_blocks": 0, "compactions": 0, "mask_events": 0,
             "mask_saved_chars": 0, "dedup_hits": 0, "prompt_tokens": 0,
             "completion_tokens": 0, "gate_rejections": 0, "critic_rounds": 0,
             "critic_revisions": 0, "notes": 0, "resumes": 0, "auto_resumes": 0,
@@ -3004,6 +3005,44 @@ def chat_completion(cfg: dict, budgets: dict, model: str, messages: list[dict],
     )
     with urllib.request.urlopen(req, timeout=int(cfg.get("timeout_s", 600))) as r:
         return json.loads(r.read())
+
+
+_TOOL_PARSE_ERR_HINTS = (
+    "tool", "parse", "json", "unterminated", "unexpected end",
+    "invalid argument", "function call",
+)
+
+
+def _is_tool_parse_http_error(e: BaseException) -> bool:
+    """True when an HTTP error looks like the server failing to parse a
+    (usually token-cap-truncated) tool call, e.g. llama.cpp HTTP 500 with
+    an unterminated tool-arguments JSON string. Such failures are the
+    model's fault, not the server's: retrying with a short-arguments
+    instruction recovers instead of aborting the whole task."""
+    if not isinstance(e, urllib.error.HTTPError) or e.code not in (400, 500):
+        return False
+    detail = ""
+    try:
+        raw = e.read() if hasattr(e, "read") else b""
+        detail = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    except Exception:  # noqa: BLE001 - body may already be consumed
+        detail = ""
+    text = (detail + " " + str(getattr(e, "reason", "") or "")).lower()
+    return any(h in text for h in _TOOL_PARSE_ERR_HINTS)
+
+
+def _oversized_inline_command(name: str, args: dict, limit: int) -> int:
+    """Serialized size of an inline-command tool call when it exceeds the
+    limit, else 0. Only command-style tools are guarded: write_file content
+    is legitimately large, but a giant inline script in argv risks
+    token-cap truncation and unparseable tool-call JSON."""
+    if limit <= 0 or name not in ("run_command", "remote_exec", "git"):
+        return 0
+    try:
+        size = len(json.dumps(args, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return 0
+    return size if size > limit else 0
 
 
 # ---------- Tool-Call Normalization & Parsing ----------
@@ -7891,6 +7930,14 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     evidence_fields = _ef.strip().lower() not in ("false", "0", "no", "off") \
         if isinstance(_ef, str) else bool(_ef)
     gate_limit = int(quality.get("gate_retries", 6))
+    try:
+        tool_parse_retry_limit = max(0, min(5, int(quality.get("tool_parse_retries", 2))))
+    except (TypeError, ValueError):
+        tool_parse_retry_limit = 2
+    try:
+        max_inline_command_chars = max(0, min(100000, int(quality.get("max_inline_command_chars", 6000))))
+    except (TypeError, ValueError):
+        max_inline_command_chars = 6000
     critic_limit = 0 if q_mode == "fast" else int(quality.get("critic_rounds", 2))
     reflect_every = 0 if q_mode == "fast" else int(quality.get("reflect_every", 10))
     resume, base_step, start_step = "", 0, 0
@@ -8216,7 +8263,30 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
 
             h.set_status(step=step, phase="thinking", context_chars=ctx_chars, context_tokens=est_tokens)
             t0_llm = time.monotonic()
-            body = chat_completion(cfg, budgets, model, messages, tools=True, tool_schemas=tool_schemas)
+            parse_http_retries = 0
+            while True:
+                try:
+                    body = chat_completion(cfg, budgets, model, messages, tools=True, tool_schemas=tool_schemas)
+                    break
+                except urllib.error.HTTPError as e:
+                    if parse_http_retries >= tool_parse_retry_limit or not _is_tool_parse_http_error(e):
+                        raise
+                    parse_http_retries += 1
+                    h.stats["tool_parse_http_retries"] = int(h.stats.get("tool_parse_http_retries") or 0) + 1
+                    h.stats["parse_failures"] += 1
+                    h.event("sys", "tool-parse-http-retry",
+                            f"HTTP {e.code} tool-call parse failure (retry "
+                            f"{parse_http_retries}/{tool_parse_retry_limit})")
+                    messages.append({"role": "user", "content":
+                                     "[System] The server could not parse your previous tool call "
+                                     f"(HTTP {e.code}): the tool-arguments JSON was likely truncated "
+                                     "at the generation token cap because the arguments were too "
+                                     "large. Retry now with SHORT tool arguments: never inline a "
+                                     "large script, heredoc, or base64 blob into a command. Write "
+                                     "scripts to a file with write_file (in chunks if needed), then "
+                                     "run the file with a short command."})
+                    save_checkpoint(h, task_id, title, step, messages,
+                                    runtime=_runtime(), mirror_per_task=not explicit_ckpt)
             _record_llm_call_bench(h, body, time.monotonic() - t0_llm)
             usage = body.get("usage") or {}
             pt = usage.get("prompt_tokens") or 0
@@ -8352,6 +8422,21 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     if parse_retries >= 3:
                         return _finish("done", "parse-failed",
                                        "BLOCKED: tool-call argument parsing failed 3 consecutive times", step)
+                    continue
+                oversized = _oversized_inline_command(name, args, max_inline_command_chars)
+                if oversized:
+                    h.stats["oversized_arg_blocks"] = int(h.stats.get("oversized_arg_blocks") or 0) + 1
+                    consecutive_failures += 1
+                    result = (f"error: inline command arguments too large ({oversized} chars > "
+                              f"{max_inline_command_chars} limit). Do not inline large scripts, "
+                              "heredocs, or base64 blobs into a command — generation truncation "
+                              "makes the tool-call JSON unparseable. Write the script to a file "
+                              "with write_file (in chunks via edit_file if large), then run the "
+                              "file with a short command.")
+                    h.event("result", "ERR", result)
+                    messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+                    save_checkpoint(h, task_id, title, step, messages,
+                                    runtime=_runtime(), mirror_per_task=not explicit_ckpt)
                     continue
                 sig = name + json.dumps(args, sort_keys=True, ensure_ascii=False)
                 seen_calls[sig] = seen_calls.get(sig, 0) + 1

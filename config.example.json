@@ -16,6 +16,8 @@
     "gate_retries": 6,
     "reflect_every": 10,
     "evidence_fields": true,
+    "tool_parse_retries": 2,
+    "max_inline_command_chars": 6000,
     "adversarial_review": "auto"
   },
   "context": {

@@ -372,7 +372,7 @@ class PublicHarnessTests(unittest.TestCase):
         ver = subprocess.run([sys.executable, os.path.join(PKG_DIR, "harness.py"), "--version"],
                              capture_output=True, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("3.9.0", ver.stdout)
+        self.assertIn(harness.VERSION, ver.stdout)
 
     def test_adapter_hooks_extra_tools_aliases_and_write_guard(self):
         self.cfg["remote"] = {
@@ -733,6 +733,59 @@ class PublicHarnessTests(unittest.TestCase):
         self.h.todo("set", ["FIRST", "[x] second", "fourth"])
         self.assertEqual([t["done"] for t in self.h.todos], [True, True, False])
         self.assertEqual([t["text"] for t in self.h.todos], ["FIRST", "second", "fourth"])
+
+    def test_tool_parse_http_500_retry_and_oversized_guard(self):
+        import io
+        def http_err(code, body):
+            return urllib.error.HTTPError(
+                "http://x/v1/chat/completions", code, "err", {},
+                io.BytesIO(body.encode()))
+        # Classifier: parse-like 500/400 only
+        self.assertTrue(harness._is_tool_parse_http_error(
+            http_err(500, '{"error":"failed to parse tool call arguments: Unterminated string"}')))
+        self.assertTrue(harness._is_tool_parse_http_error(
+            http_err(400, "invalid JSON in function call")))
+        self.assertFalse(harness._is_tool_parse_http_error(
+            http_err(500, "cuda out of memory")))
+        self.assertFalse(harness._is_tool_parse_http_error(
+            http_err(401, "invalid api key json")))
+        # Oversized guard: command tools only, write_file exempt
+        big = {"argv": ["bash", "-lc", "x" * 7000]}
+        self.assertGreater(harness._oversized_inline_command("run_command", big, 6000), 6000)
+        self.assertEqual(harness._oversized_inline_command("write_file", {"content": "x" * 7000}, 6000), 0)
+        self.assertEqual(harness._oversized_inline_command("run_command", {"argv": ["ls"]}, 6000), 0)
+        self.assertEqual(harness._oversized_inline_command("run_command", big, 0), 0)
+        # End-to-end: 500 parse failure retried with guidance, then oversized
+        # inline command blocked, then normal completion
+        self.cfg["model"] = "mock-m"
+        self.cfg["context"]["n_ctx"] = 32768
+        self.cfg["quality"]["mode"] = "fast"
+        seen_messages = []
+        replies = [
+            http_err(500, '{"error":"tool call parse failed: Unterminated string"}'),
+            {"usage": {}, "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                {"id": "b1", "type": "function", "function": {
+                    "name": "run_command",
+                    "arguments": json.dumps({"argv": ["bash", "-lc", "y" * 7000]})}},
+            ]}}]},
+            {"usage": {}, "choices": [{"finish_reason": "stop", "message": {"content": "recovered"}}]},
+        ]
+        def fake_chat(cfg, budgets, model, messages, **kw):
+            seen_messages.append(json.dumps(messages))
+            r = replies.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        with mock.patch.object(harness, "chat_completion", side_effect=fake_chat):
+            ans, _ = harness.run_agent("truncation resilience", cfg=self.cfg)
+        self.assertEqual(ans, "recovered")
+        self.assertIn("SHORT tool arguments", seen_messages[1])
+        self.assertIn("inline command arguments too large", seen_messages[2])
+        # Non-parse 500 still aborts (no blind retry)
+        with mock.patch.object(harness, "chat_completion",
+                               side_effect=http_err(500, "cuda out of memory")):
+            with self.assertRaises(urllib.error.HTTPError):
+                harness.run_agent("server down", cfg=self.cfg)
 
     def test_expanded_git_safety_aci_hints_and_grep_hints(self):
         r_cfg = harness._deep_merge(self.cfg, {"allow_all_commands": False})
