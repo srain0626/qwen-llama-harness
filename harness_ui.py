@@ -1818,7 +1818,8 @@ class HarnessController:
         try:
             r = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=4, creationflags=0x08000000,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=4, creationflags=0x08000000,
             )
             for line in (r.stdout or "").splitlines():
                 if line.startswith('"'):
@@ -1837,7 +1838,8 @@ class HarnessController:
             try:
                 r = subprocess.run(
                     ["netstat", "-ano", "-p", "tcp"],
-                    capture_output=True, text=True, timeout=4, creationflags=0x08000000,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=4, creationflags=0x08000000,
                 )
                 for line in (r.stdout or "").splitlines():
                     parts = line.split()
@@ -1923,7 +1925,8 @@ class HarnessController:
         if stop_cmd:
             try:
                 r = subprocess.run(
-                    stop_cmd, shell=True, env=env, capture_output=True, text=True, timeout=30,
+                    stop_cmd, shell=True, env=env, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=30,
                     creationflags=(0x08000000 if IS_WIN else 0),
                 )
                 if r.returncode != 0:
@@ -3771,7 +3774,7 @@ def _panel_cpu_ram(tel: dict, width: int, height: int, pal: dict) -> list[str]:
         p.add(_sty(_fit_width("RAM", lw), pal, "dim") + _bar(pct, bw, pal, "err" if pct >= 92 else "cyan") + _sty(f" {pct:3.0f}%", pal, "fg"))
         p.kv("", f"{_fmt_gb(used)}/{_fmt_gb(sysi['ram_total'])} · 여유 {_fmt_gb(sysi.get('ram_avail'))}" + (f" · 커밋 {sysi['committed_pct']:.0f}%" if sysi.get("committed_pct") is not None else ""), label_w=lw)
     if sysi.get("llama_ws") is not None:
-        p.kv(f"{proc_lbl} 메모", f"WS {_fmt_gb(sysi['llama_ws'])}" + (f" · Priv {_fmt_gb(sysi['llama_private'])}" if sysi.get("llama_private") is not None else ""), label_w=lw)
+        p.kv("메모리", f"WS {_fmt_gb(sysi['llama_ws'])}" + (f" · Priv {_fmt_gb(sysi['llama_private'])}" if sysi.get("llama_private") is not None else ""), label_w=lw)
     io_parts = []
     if sysi.get("disk_r") is not None:
         io_parts.append(f"R {_fmt_rate(sysi['disk_r'])} W {_fmt_rate(sysi.get('disk_w'))}")
