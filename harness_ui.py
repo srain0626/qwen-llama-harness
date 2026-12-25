@@ -107,6 +107,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("finetune.dir", "Fine-Tuning Dataset Dir", "str", None, "Dataset & Backend"),
     ("harness_runtime", "Agent Harness Runtime", "enum", ("auto", "rust", "python"), "Dataset & Backend"),
     ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "ferrum", "openai-compat", "custom"), "Dataset & Backend"),
+    ("backend.ferrum_backend", "Ferrum GPU Backend", "enum", ("auto", "cuda", "rocm", "vulkan", "cpu"), "Dataset & Backend"),
     ("backend.model_path", "Server GGUF Model Path", "str", None, "Dataset & Backend"),
     ("backend.start_cmd", "Server Custom Start Cmd", "str", None, "Dataset & Backend"),
     ("backend.stop_cmd", "Server Custom Stop Cmd", "str", None, "Dataset & Backend"),
@@ -2189,7 +2190,10 @@ class HarnessController:
             if api_key:
                 args.extend(["--api-key", api_key])
             if prov == "ferrum":
-                args.extend(["--backend", "rocm", "--vram-reserve-mb", "128", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
+                fb = str(b_cfg.get("ferrum_backend") or "auto").strip().lower()
+                if fb not in ("auto", "cuda", "rocm", "vulkan", "cpu"):
+                    fb = "auto"
+                args.extend(["--backend", fb, "--vram-reserve-mb", "128", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
             else:
                 args.extend(["-ngl", "99", "-fa", "on", "--jinja"])
             extra = b_cfg.get("extra_args")

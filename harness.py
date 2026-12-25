@@ -1073,6 +1073,7 @@ def default_config() -> dict:
         },
         "backend": {
             "provider": "llama.cpp",       # llama.cpp | ferrum | openai-compat | custom
+            "ferrum_backend": "auto",      # auto | cuda | rocm | vulkan | cpu
             "api_base": "",                # optional override for top-level api_base
             "protocol": "openai-chat",     # reserved for future native/custom protocols
             "module_path": "",             # for provider=custom: path/to/backend.py[:factory]
@@ -3714,7 +3715,7 @@ def ensure_ferrum_binary(state_dir: str, cfg: dict | None = None, build: bool = 
 
 
 class FerrumBackend(LlamaCppBackend):
-    """Native pure-Rust `ferrum` ROCm/Vulkan/Hybrid CPU+GPU backend.
+    """Native pure-Rust `ferrum` CUDA/ROCm/Vulkan/Hybrid CPU+GPU backend.
 
     Supports sampler-level KV-invariant `reasoning_budget` so switching effort
     mid-task never mutates the system prompt or invalidates the KV prefix cache.

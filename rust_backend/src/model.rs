@@ -14,10 +14,10 @@ use std::sync::Arc;
 
 use crate::backend_cpu::{apply_rope_neox, gated_delta_net_step, grouped_rms_norm, rms_norm, rms_norm_unit, sigmoid, silu, softmax_inplace, softplus};
 use crate::gguf::{GgufModelFile, TensorInfo};
-use crate::hybrid::{GpuBackend, GpuBuffer, HybridEngine};
+use crate::hybrid::{GpuBuffer, HybridEngine};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
 use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
-use crate::rocm_qwen4::{LogitMode, RocmQwen4Plan, MAX_BATCH, MAX_GPU_TOPK};
+use crate::rocm_qwen4::{LogitMode, RocmQwen4Plan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,8 +406,9 @@ pub struct Model {
 
 impl Drop for Model {
     fn drop(&mut self) {
-        if let (Some(mut plan), Some(GpuBackend::Rocm(rocm))) = (self.rocm_qwen4.take(), self.engine.gpu.as_ref()) {
-            plan.free_all(rocm);
+        let dev_opt = self.engine.gpu.as_ref().and_then(|g| g.as_stream_device());
+        if let (Some(mut plan), Some(dev)) = (self.rocm_qwen4.take(), dev_opt) {
+            plan.free_all(dev);
         }
     }
 }
@@ -478,19 +479,20 @@ impl Model {
         let reserve = opts.vram_reserve_mb.saturating_mul(1024 * 1024);
         let mut rocm_qwen4: Option<RocmQwen4Plan> = None;
 
-        // Fast path: 100% GPU-resident single-stream ROCm/HIP engine for `qwen4exp`.
-        let use_rocm_fast = matches!(engine.gpu.as_ref(), Some(GpuBackend::Rocm(_)))
+        // Fast path: 100% GPU-resident single-stream CUDA / ROCm engine for `qwen4exp`.
+        let use_stream_fast = engine.gpu.as_ref().and_then(|g| g.as_stream_device()).is_some()
             && cfg.arch.is_qwen4()
-            && std::env::var("FERRUM_ROCM_LEGACY").ok().as_deref() != Some("1");
-        if use_rocm_fast {
-            if let Some(GpuBackend::Rocm(rocm)) = engine.gpu.as_ref() {
+            && std::env::var("FERRUM_ROCM_LEGACY").ok().as_deref() != Some("1")
+            && std::env::var("FERRUM_CUDA_LEGACY").ok().as_deref() != Some("1");
+        if use_stream_fast {
+            if let Some(dev) = engine.gpu.as_ref().and_then(|g| g.as_stream_device()) {
                 let slot_ctx = if opts.unified_kv {
                     opts.n_ctx
                 } else {
                     (opts.n_ctx / opts.n_slots.max(1)).max(64)
                 };
                 match RocmQwen4Plan::try_build(
-                    rocm,
+                    dev,
                     &gguf,
                     &cfg,
                     opts.n_slots.max(1),
@@ -510,7 +512,11 @@ impl Model {
                         rocm_qwen4 = Some(plan);
                     }
                     Err(e) => {
-                        eprintln!("ferrum: ROCm qwen4 single-stream plan skipped ({}), falling back", e);
+                        eprintln!(
+                            "ferrum: {} qwen4 single-stream plan skipped ({}), falling back",
+                            dev.backend_tag().to_ascii_uppercase(),
+                            e
+                        );
                     }
                 }
             }
@@ -667,6 +673,11 @@ impl Model {
         true
     }
 
+    #[inline]
+    fn stream_gpu(&self) -> Option<&dyn StreamGpuDevice> {
+        self.engine.gpu.as_ref().and_then(|g| g.as_stream_device())
+    }
+
     pub fn has_rocm_qwen4(&self) -> bool {
         self.rocm_qwen4.is_some()
     }
@@ -752,7 +763,7 @@ impl Model {
     }
 
     pub fn sync_gpu_slot_after_acquire(&self, slot: &Slot, reuse_n: usize) {
-        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
             if reuse_n == 0 {
                 plan.reset_slot_state(rocm, slot.id);
                 plan.on_slot_acquired(slot.id, 0);
@@ -763,7 +774,7 @@ impl Model {
     }
 
     pub fn save_slot_checkpoint_gpu(&self, slot: &mut Slot) {
-        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
             plan.save_slot_recurrent_to_host(rocm, slot);
         }
         slot.save_checkpoint();
@@ -801,7 +812,7 @@ impl Model {
         if tokens.is_empty() {
             return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
         }
-        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
             plan.clear_prefill_snap(slot.id);
             let d = self.cfg.n_embd;
             let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
@@ -987,7 +998,7 @@ impl Model {
         history: &[u32],
         params: &crate::sampler::SamplingParams,
     ) -> Result<(usize, usize, Vec<u32>), String> {
-        let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) else {
+        let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) else {
             return Err("rocm_qwen4 unavailable".to_string());
         };
         let d = self.cfg.n_embd;
@@ -1225,7 +1236,7 @@ impl Model {
         if pos >= slot.n_ctx {
             return None;
         }
-        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
             if params.can_use_gpu_topk(MAX_GPU_TOPK) {
                 let d = self.cfg.n_embd;
                 let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
@@ -1261,7 +1272,7 @@ impl Model {
     /// Evaluate a single token at `pos` inside `slot`, returning logits `[vocab_size]`.
     pub fn forward_token(&self, slot: &mut Slot, token: u32, pos: usize) -> Vec<f32> {
         let c = &self.cfg;
-        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
             let d = c.n_embd;
             let ple_in_dim = c.ple_n_heads * c.ple_head_dim;
             let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
@@ -1293,7 +1304,7 @@ impl Model {
 
     /// Evaluate a single token at `pos` and return greedy `argmax` token id (fast path).
     pub fn eval_single_argmax(&self, slot: &mut Slot, token: u32) -> (Option<u32>, Vec<f32>) {
-        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
             let pos = slot.n_past;
             if pos >= slot.n_ctx {
                 return (None, Vec::new());

@@ -1,9 +1,10 @@
-//! `ferrum` — zero-external-crate pure-Rust hybrid ROCm + Vulkan + CPU LLM engine,
+//! `ferrum` — zero-external-crate pure-Rust hybrid CUDA + ROCm + Vulkan + CPU LLM engine,
 //! `llama.cpp`-compatible HTTP/CLI server, and ultra-lightweight pure-Rust agent harness.
 
 mod agent;
 mod agent_tools;
 mod backend_cpu;
+mod backend_cuda;
 mod backend_rocm;
 mod backend_vulkan;
 mod chat;
@@ -30,18 +31,18 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.4.0";
+pub const FERRUM_VERSION: &str = "0.5.0";
 
 fn print_help() {
     println!(
-        "ferrum v{} — zero-dependency Rust ROCm / Vulkan / Hybrid CPU+GPU LLM backend\n\
+        "ferrum v{} — zero-dependency Rust CUDA / ROCm / Vulkan / Hybrid CPU+GPU LLM backend\n\
          \n\
          Usage:\n\
            ferrum --version\n\
            ferrum --list-devices\n\
            ferrum serve -m <model.gguf> [options]\n\
            ferrum agent \"<task>\" [-c qwen-harness.json] [--think auto|low|med|high|xhigh] [--doctor|--chat|--init]\n\
-           ferrum bench [--backend auto|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
+           ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
          Options:\n\
@@ -50,7 +51,7 @@ fn print_help() {
            --port PORT               Listen port (default: 8080)\n\
            --alias NAME              Model alias advertised on /v1/models and /props\n\
            --api-key KEY             Optional Bearer API key\n\
-           --backend MODE            auto | rocm | vulkan | cpu (default: auto)\n\
+           --backend MODE            auto | cuda | rocm | vulkan | cpu (default: auto)\n\
            --device N                GPU device index\n\
            --hybrid-auto             Live bandwidth benchmark to pick concurrent GPU/CPU split\n\
            --cpu-gpu-split F         Explicit GPU row/expert fraction in [0.0..1.0]\n\
@@ -99,7 +100,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--version" || a == "-v") {
         println!(
-            "ferrum {} (zero-crate pure Rust ROCm/Vulkan/CPU backend + agent harness v{})",
+            "ferrum {} (zero-crate pure Rust CUDA/ROCm/Vulkan/CPU backend + agent harness v{})",
             FERRUM_VERSION,
             agent::HARNESS_RS_VERSION
         );

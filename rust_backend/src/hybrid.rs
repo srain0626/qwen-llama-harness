@@ -1,19 +1,22 @@
 //! Simultaneous Hybrid GPU + CPU Co-Execution Engine (inspired by KTransformers / PowerInfer).
 //!
-//! - Auto-selects ROCm/HIP (`gfx*` native wave-shuffle kernels), Vulkan 1.3 (pure-Rust SPIR-V),
-//!   or CPU AVX2+FMA barrier pool.
+//! - Auto-selects CUDA (`sm_*` native NVRTC/dp4a kernels), ROCm/HIP (`gfx*` native wave-shuffle kernels),
+//!   Vulkan 1.3 (pure-Rust SPIR-V), or CPU AVX2+FMA barrier pool.
 //! - Runs intra-matrix **concurrent row-split** (`submit_gpu_async` -> `cpu_pool.matvec_range` ->
 //!   `wait_gpu_async`) and intra-layer **concurrent MoE expert-split** so GPU and CPU work in
 //!   true parallel without stalling each other.
 
 use crate::backend_cpu::{benchmark_cpu_gemv_gbps, CpuPool};
+use crate::backend_cuda::{enumerate_cuda_devices, CudaBackend, CudaBuffer};
 use crate::backend_rocm::{enumerate_rocm_devices, RocmBackend, RocmBuffer};
 use crate::backend_vulkan::{enumerate_vulkan_devices, VulkanBackend, VulkanBuffer};
 use crate::quant::{quantize_f32_to_q8_0, GgmlType};
+use crate::rocm_qwen4::StreamGpuDevice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendChoice {
     Auto,
+    Cuda,
     Rocm,
     Vulkan,
     Cpu,
@@ -22,6 +25,7 @@ pub enum BackendChoice {
 impl BackendChoice {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "cuda" | "nv" | "nvidia" => Self::Cuda,
             "rocm" | "hip" => Self::Rocm,
             "vulkan" | "vk" => Self::Vulkan,
             "cpu" => Self::Cpu,
@@ -31,11 +35,13 @@ impl BackendChoice {
 }
 
 pub enum GpuBuffer {
+    Cuda(CudaBuffer),
     Rocm(RocmBuffer),
     Vulkan(VulkanBuffer),
 }
 
 pub enum GpuBackend {
+    Cuda(CudaBackend),
     Rocm(RocmBackend),
     Vulkan(VulkanBackend),
 }
@@ -43,13 +49,23 @@ pub enum GpuBackend {
 impl GpuBackend {
     pub fn kind_name(&self) -> &'static str {
         match self {
+            Self::Cuda(_) => "cuda",
             Self::Rocm(_) => "rocm",
             Self::Vulkan(_) => "vulkan",
         }
     }
 
+    pub fn as_stream_device(&self) -> Option<&dyn StreamGpuDevice> {
+        match self {
+            Self::Cuda(c) => Some(c),
+            Self::Rocm(r) => Some(r),
+            Self::Vulkan(_) => None,
+        }
+    }
+
     pub fn device_name(&self) -> String {
         match self {
+            Self::Cuda(c) => format!("{} ({})", c.info.name, c.info.arch),
             Self::Rocm(r) => format!("{} ({})", r.info.name, r.info.arch),
             Self::Vulkan(v) => v.info.name.clone(),
         }
@@ -57,6 +73,7 @@ impl GpuBackend {
 
     pub fn total_vram(&self) -> u64 {
         match self {
+            Self::Cuda(c) => c.info.total_vram,
             Self::Rocm(r) => r.info.total_vram,
             Self::Vulkan(v) => v.info.total_vram,
         }
@@ -64,6 +81,7 @@ impl GpuBackend {
 
     pub fn free_vram(&self) -> u64 {
         match self {
+            Self::Cuda(c) => c.free_vram(),
             Self::Rocm(r) => r.free_vram(),
             Self::Vulkan(v) => v.info.total_vram,
         }
@@ -71,6 +89,7 @@ impl GpuBackend {
 
     pub fn upload(&self, bytes: &[u8]) -> Result<GpuBuffer, String> {
         match self {
+            Self::Cuda(c) => c.upload_buffer(bytes).map(GpuBuffer::Cuda),
             Self::Rocm(r) => r.upload_buffer(bytes).map(GpuBuffer::Rocm),
             Self::Vulkan(v) => v.upload_buffer(bytes).map(GpuBuffer::Vulkan),
         }
@@ -78,6 +97,7 @@ impl GpuBackend {
 
     pub fn free(&self, buf: GpuBuffer) {
         match (self, buf) {
+            (Self::Cuda(c), GpuBuffer::Cuda(b)) => c.free_buffer(b),
             (Self::Rocm(r), GpuBuffer::Rocm(b)) => r.free_buffer(b),
             (Self::Vulkan(v), GpuBuffer::Vulkan(b)) => v.free_buffer(b),
             _ => {}
@@ -94,6 +114,7 @@ impl GpuBackend {
         x: &[f32],
     ) -> Result<(), String> {
         match (self, buf) {
+            (Self::Cuda(c), GpuBuffer::Cuda(b)) => c.submit_gemv_async(qtype, b, cols, row_off, row_count, x),
             (Self::Rocm(r), GpuBuffer::Rocm(b)) => r.submit_gemv_async(qtype, b, cols, row_off, row_count, x),
             (Self::Vulkan(v), GpuBuffer::Vulkan(b)) => v.submit_gemv_async(qtype, b, cols, row_off, row_count, x),
             _ => Err("mismatched GPU backend buffer".to_string()),
@@ -109,6 +130,7 @@ impl GpuBackend {
         x: &[f32],
     ) -> Result<(), String> {
         match (self, buf) {
+            (Self::Cuda(c), GpuBuffer::Cuda(b)) => c.submit_gemv_batch_async(qtype, b, cols, batches, x),
             (Self::Rocm(r), GpuBuffer::Rocm(b)) => r.submit_gemv_batch_async(qtype, b, cols, batches, x),
             (Self::Vulkan(v), GpuBuffer::Vulkan(b)) => v.submit_gemv_batch_async(qtype, b, cols, batches, x),
             _ => Err("mismatched GPU backend buffer".to_string()),
@@ -117,6 +139,7 @@ impl GpuBackend {
 
     pub fn wait_gemv_async(&self, out: &mut [f32]) -> Result<(), String> {
         match self {
+            Self::Cuda(c) => c.wait_gemv_async(out),
             Self::Rocm(r) => r.wait_gemv_async(out),
             Self::Vulkan(v) => v.wait_gemv_async(out),
         }
@@ -124,6 +147,7 @@ impl GpuBackend {
 
     pub fn benchmark_gbps(&self, qtype: GgmlType, rows: usize, cols: usize, iters: usize) -> Result<f64, String> {
         match self {
+            Self::Cuda(c) => c.benchmark_gbps(qtype, rows, cols, iters),
             Self::Rocm(r) => r.benchmark_gbps(qtype, rows, cols, iters),
             Self::Vulkan(v) => v.benchmark_gbps(qtype, rows, cols, iters),
         }
@@ -144,6 +168,10 @@ impl HybridEngine {
         let cpu = CpuPool::new(n_threads);
         let gpu = match choice {
             BackendChoice::Cpu => None,
+            BackendChoice::Cuda => CudaBackend::new(device_idx.unwrap_or(0) as i32)
+                .map(GpuBackend::Cuda)
+                .map_err(|e| eprintln!("ferrum: CUDA init skipped: {}", e))
+                .ok(),
             BackendChoice::Rocm => RocmBackend::new(device_idx.unwrap_or(0) as i32)
                 .map(GpuBackend::Rocm)
                 .map_err(|e| eprintln!("ferrum: ROCm init skipped: {}", e))
@@ -153,25 +181,30 @@ impl HybridEngine {
                 .map_err(|e| eprintln!("ferrum: Vulkan init skipped: {}", e))
                 .ok(),
             BackendChoice::Auto => {
-                // Probe both ROCm & Vulkan when present and keep whichever measures faster on IQ4_XS!
+                // Prefer native compute backends (CUDA / ROCm — which also unlock the 100%
+                // GPU-resident single-stream `dp4a`/`sudot4` engine), conducting a live shootout
+                // if both exist, and falling back cleanly to Vulkan 1.3 SPIR-V then CPU!
+                let c_opt = CudaBackend::new(device_idx.unwrap_or(0) as i32).ok();
                 let r_opt = RocmBackend::new(device_idx.unwrap_or(0) as i32).ok();
-                let v_opt = VulkanBackend::new(device_idx).ok();
-                match (r_opt, v_opt) {
-                    (Some(r), Some(v)) => {
+                match (c_opt, r_opt) {
+                    (Some(c), Some(r)) => {
+                        let c_gb = c.benchmark_gbps(GgmlType::IQ4XS, 1024, 4096, 5).unwrap_or(0.0);
                         let r_gb = r.benchmark_gbps(GgmlType::IQ4XS, 1024, 4096, 5).unwrap_or(0.0);
-                        let v_gb = v.benchmark_gbps(GgmlType::IQ4XS, 1024, 4096, 5).unwrap_or(0.0);
-                        eprintln!("ferrum: auto-backend shootout IQ4_XS 1024x4096 -> ROCm={:.2} GB/s, Vulkan={:.2} GB/s", r_gb, v_gb);
-                        if v_gb > r_gb {
-                            drop(r);
-                            Some(GpuBackend::Vulkan(v))
-                        } else {
-                            drop(v);
+                        eprintln!(
+                            "ferrum: auto-backend shootout IQ4_XS 1024x4096 -> CUDA={:.2} GB/s, ROCm={:.2} GB/s",
+                            c_gb, r_gb
+                        );
+                        if r_gb > c_gb {
+                            drop(c);
                             Some(GpuBackend::Rocm(r))
+                        } else {
+                            drop(r);
+                            Some(GpuBackend::Cuda(c))
                         }
                     }
-                    (Some(r), None) => Some(GpuBackend::Rocm(r)),
-                    (None, Some(v)) => Some(GpuBackend::Vulkan(v)),
-                    (None, None) => None,
+                    (Some(c), None) => Some(GpuBackend::Cuda(c)),
+                    (None, Some(r)) => Some(GpuBackend::Rocm(r)),
+                    (None, None) => VulkanBackend::new(device_idx).ok().map(GpuBackend::Vulkan),
                 }
             }
         };
@@ -346,6 +379,17 @@ impl HybridEngine {
 
 pub fn print_all_devices() {
     println!("Available devices:");
+    let cuda = enumerate_cuda_devices();
+    for d in &cuda {
+        println!(
+            "  CUDA{}: {} [{}] ({} MiB, {} MiB free)",
+            d.index,
+            d.name,
+            d.arch,
+            d.total_vram / (1024 * 1024),
+            d.free_vram / (1024 * 1024)
+        );
+    }
     let rocm = enumerate_rocm_devices();
     for d in &rocm {
         println!(

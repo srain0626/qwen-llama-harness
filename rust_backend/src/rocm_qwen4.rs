@@ -18,11 +18,59 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::backend_rocm::{RocmBackend, RocmBuffer};
 use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::kv_cache::KvQuant;
 use crate::model::ModelConfig;
 use crate::quant::GgmlType;
+
+#[allow(dead_code)]
+pub struct StreamWeightBuf {
+    pub ptr: *mut core::ffi::c_void,
+    pub host_ptr: *mut core::ffi::c_void,
+    pub is_mapped: bool,
+    pub len: usize,
+}
+
+unsafe impl Send for StreamWeightBuf {}
+unsafe impl Sync for StreamWeightBuf {}
+
+pub trait StreamGpuDevice: Send + Sync {
+    fn backend_tag(&self) -> &'static str;
+    fn set_device_active(&self);
+    fn free_vram(&self) -> u64;
+    fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String>;
+    fn module_get_fn(&self, module: *mut core::ffi::c_void, fn_name: &str) -> Result<*mut core::ffi::c_void, String>;
+    fn module_unload(&self, module: *mut core::ffi::c_void);
+    fn upload_weight_auto(
+        &self,
+        bytes: &[u8],
+        prefer_vram: bool,
+        vram_remaining: &mut u64,
+    ) -> Result<StreamWeightBuf, String>;
+    fn free_weight_buf(&self, buf: StreamWeightBuf);
+    fn raw_alloc_dev(&self, bytes: usize) -> Result<*mut core::ffi::c_void, String>;
+    fn raw_free_dev(&self, ptr: *mut core::ffi::c_void);
+    fn raw_alloc_mapped(&self, bytes: usize) -> Result<(*mut core::ffi::c_void, *mut core::ffi::c_void), String>;
+    fn raw_free_host(&self, ptr: *mut core::ffi::c_void);
+    unsafe fn raw_h2d_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32;
+    unsafe fn raw_d2h_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32;
+    unsafe fn raw_d2d_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32;
+    unsafe fn raw_memset_async(&self, dst: *mut core::ffi::c_void, val: i32, bytes: usize) -> i32;
+    fn raw_stream_sync(&self) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn raw_launch(
+        &self,
+        func: *mut core::ffi::c_void,
+        gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32,
+        smem: u32,
+        params: &mut [*mut core::ffi::c_void],
+    ) -> i32;
+    fn raw_event_create(&self) -> Option<*mut core::ffi::c_void>;
+    fn raw_event_record(&self, ev: *mut core::ffi::c_void);
+    fn raw_event_elapsed_ms(&self, start: *mut core::ffi::c_void, end: *mut core::ffi::c_void) -> f32;
+    fn raw_event_destroy(&self, ev: *mut core::ffi::c_void);
+}
 
 pub const MAX_BATCH: usize = 256;
 pub const MAX_LOGIT_B: usize = 4;
@@ -54,20 +102,32 @@ typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 typedef signed char int8_t;
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+typedef unsigned long long size_t;
+#define FERRUM_ALIGN(n) __align__(n)
+#define FERRUM_SHFL_DOWN(v, off) __shfl_down_sync(0xffffffffu, (v), (off))
+#define FERRUM_SHFL_XOR(v, off)  __shfl_xor_sync(0xffffffffu, (v), (off))
+#define FERRUM_SHFL(v, src)      __shfl_sync(0xffffffffu, (v), (src))
+#else
 typedef __SIZE_TYPE__ size_t;
+#define FERRUM_ALIGN(n) __attribute__((aligned(n)))
+#define FERRUM_SHFL_DOWN(v, off) __shfl_down((v), (off), 32)
+#define FERRUM_SHFL_XOR(v, off)  __shfl_xor((v), (off), 32)
+#define FERRUM_SHFL(v, src)      __shfl((v), (src), 32)
+#endif
 
-struct __attribute__((aligned(8))) block_q8_1 {
+struct FERRUM_ALIGN(8) block_q8_1 {
     float d;
     float s;
     int qs[8];
 };
 
-struct __attribute__((aligned(8))) u32x2 {
+struct FERRUM_ALIGN(8) u32x2 {
     uint32_t x;
     uint32_t y;
 };
 
-struct __attribute__((aligned(16))) f32x4 {
+struct FERRUM_ALIGN(16) f32x4 {
     float x, y, z, w;
 };
 
@@ -81,6 +141,10 @@ struct __attribute__((aligned(16))) f32x4 {
 __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
 #if FERRUM_HAS_SUDOT4
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    int res;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
+    return res;
 #else
     return c
         + (int)(int8_t)(a)       * (int)(int8_t)(b)
@@ -93,6 +157,10 @@ __device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
 __device__ __forceinline__ int dp4a_u8s8(int u, int s, int c) {
 #if FERRUM_HAS_SUDOT4
     return __builtin_amdgcn_sudot4(false, u, true, s, c, false);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+    int res;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(u), "r"(s), "r"(c));
+    return res;
 #else
     return c
         + (int)(uint8_t)(u)       * (int)(int8_t)(s)
@@ -140,20 +208,20 @@ __device__ __forceinline__ uint32_t rd_u32_align2(const uint8_t* p) {
 
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down(v, off, 32);
+    for (int off = 16; off > 0; off >>= 1) v += FERRUM_SHFL_DOWN(v, off);
     return v;
 }
 
 __device__ __forceinline__ float warp_sum_all(float v) {
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    for (int off = 16; off > 0; off >>= 1) v += FERRUM_SHFL_XOR(v, off);
     return v;
 }
 
 __device__ __forceinline__ float warp_max_all(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        float o = __shfl_xor(v, off, 32);
+        float o = FERRUM_SHFL_XOR(v, off);
         v = (o > v) ? o : v;
     }
     return v;
@@ -161,7 +229,7 @@ __device__ __forceinline__ float warp_max_all(float v) {
 
 __device__ __forceinline__ int warp_sum_i_all(int v) {
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+    for (int off = 16; off > 0; off >>= 1) v += FERRUM_SHFL_XOR(v, off);
     return v;
 }
 
@@ -225,10 +293,10 @@ extern "C" __global__ void quantize_q8_1(const float* __restrict__ x, block_q8_1
     if (q < -127) q = -127;
     int qsum = warp_sum_i_all(q);
     int g0 = (lane & ~3);
-    int q0 = __shfl(q, g0 + 0, 32);
-    int q1 = __shfl(q, g0 + 1, 32);
-    int q2 = __shfl(q, g0 + 2, 32);
-    int q3 = __shfl(q, g0 + 3, 32);
+    int q0 = FERRUM_SHFL(q, g0 + 0);
+    int q1 = FERRUM_SHFL(q, g0 + 1);
+    int q2 = FERRUM_SHFL(q, g0 + 2);
+    int q3 = FERRUM_SHFL(q, g0 + 3);
     if ((lane & 3) == 0) {
         int packed = (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
         out[bi].qs[lane >> 2] = packed;
@@ -1017,8 +1085,8 @@ extern "C" __global__ void moe_topk_softmax(
         // Warp argmax (break ties by lower index)
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor(bv, off, 32);
-            int oi = __shfl_xor(bi, off, 32);
+            float ov = FERRUM_SHFL_XOR(bv, off);
+            int oi = FERRUM_SHFL_XOR(bi, off);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == (bi & 31)) used_mask[bi >> 5] |= (1u << (bi & 31));
@@ -1270,10 +1338,10 @@ extern "C" __global__ void grouped_rms_norm_q8_1_k(
         if (q < -127) q = -127;
         int qsum = warp_sum_i_all(q);
         int g0 = (lane & ~3);
-        int q0 = __shfl(q, g0 + 0, 32);
-        int q1 = __shfl(q, g0 + 1, 32);
-        int q2 = __shfl(q, g0 + 2, 32);
-        int q3 = __shfl(q, g0 + 3, 32);
+        int q0 = FERRUM_SHFL(q, g0 + 0);
+        int q1 = FERRUM_SHFL(q, g0 + 1);
+        int q2 = FERRUM_SHFL(q, g0 + 2);
+        int q3 = FERRUM_SHFL(q, g0 + 3);
         if ((lane & 3) == 0) {
             out_q[q_base + bi].qs[lane >> 2] =
                 (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
@@ -1307,10 +1375,10 @@ extern "C" __global__ void hc_post_down_q8_1_k(
     if (q < -127) q = -127;
     int qsum = warp_sum_i_all(q);
     int g0 = (lane & ~3);
-    int q0 = __shfl(q, g0 + 0, 32);
-    int q1 = __shfl(q, g0 + 1, 32);
-    int q2 = __shfl(q, g0 + 2, 32);
-    int q3 = __shfl(q, g0 + 3, 32);
+    int q0 = FERRUM_SHFL(q, g0 + 0);
+    int q1 = FERRUM_SHFL(q, g0 + 1);
+    int q2 = FERRUM_SHFL(q, g0 + 2);
+    int q3 = FERRUM_SHFL(q, g0 + 3);
     int qb = b * nb_lr + bi;
     if ((lane & 3) == 0) {
         lo_act_q[qb].qs[lane >> 2] =
@@ -1353,10 +1421,10 @@ extern "C" __global__ void hc_apply_gate_q8_1_k(
     if (q < -127) q = -127;
     int qsum = warp_sum_i_all(q);
     int g0 = (lane & ~3);
-    int q0 = __shfl(q, g0 + 0, 32);
-    int q1 = __shfl(q, g0 + 1, 32);
-    int q2 = __shfl(q, g0 + 2, 32);
-    int q3 = __shfl(q, g0 + 3, 32);
+    int q0 = FERRUM_SHFL(q, g0 + 0);
+    int q1 = FERRUM_SHFL(q, g0 + 1);
+    int q2 = FERRUM_SHFL(q, g0 + 2);
+    int q3 = FERRUM_SHFL(q, g0 + 3);
     int qb = b * nb_d + bi;
     if ((lane & 3) == 0) {
         out_q[qb].qs[lane >> 2] =
@@ -2265,8 +2333,8 @@ extern "C" __global__ void argmax_stage1_k(
     int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_xor(bv, off, 32);
-        uint32_t oi = __shfl_xor(bi, off, 32);
+        float ov = FERRUM_SHFL_XOR(bv, off);
+        uint32_t oi = FERRUM_SHFL_XOR(bi, off);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     if (lane == 0) { smv[wid] = bv; smi[wid] = bi; }
@@ -2276,8 +2344,8 @@ extern "C" __global__ void argmax_stage1_k(
         bi = (lane < 8) ? smi[lane] : 0u;
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
-            float ov = __shfl_xor(bv, off, 32);
-            uint32_t oi = __shfl_xor(bi, off, 32);
+            float ov = FERRUM_SHFL_XOR(bv, off);
+            uint32_t oi = FERRUM_SHFL_XOR(bi, off);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == 0) {
@@ -2305,15 +2373,15 @@ extern "C" __global__ void argmax_stage2_k(
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_xor(bv, off, 32);
-        uint32_t oi = __shfl_xor(bi, off, 32);
+        float ov = FERRUM_SHFL_XOR(bv, off);
+        uint32_t oi = FERRUM_SHFL_XOR(bi, off);
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     if (lane == 0) out_ids[b] = bi;
 }
 
 // ---- Two-Stage On-GPU Exact Top-K (K <= 64 -> transfers 480 B instead of 3 MB logits!) ----
-struct __attribute__((aligned(8))) topk_pair_t {
+struct FERRUM_ALIGN(8) topk_pair_t {
     uint32_t id;
     float val;
 };
@@ -2370,8 +2438,8 @@ extern "C" __global__ void topk_stage1_k(
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor(bv, off, 32);
-            int oj = __shfl_xor(bj, off, 32);
+            float ov = FERRUM_SHFL_XOR(bv, off);
+            int oj = FERRUM_SHFL_XOR(bj, off);
             if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oj < bj))) {
                 bv = ov;
                 bj = oj;
@@ -2384,8 +2452,8 @@ extern "C" __global__ void topk_stage1_k(
             bj = (lane < 8) ? wi[lane] : -1;
             #pragma unroll
             for (int off = 4; off > 0; off >>= 1) {
-                float ov = __shfl_xor(bv, off, 32);
-                int oj = __shfl_xor(bj, off, 32);
+                float ov = FERRUM_SHFL_XOR(bv, off);
+                int oj = FERRUM_SHFL_XOR(bj, off);
                 if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oj < bj))) {
                     bv = ov;
                     bj = oj;
@@ -2449,9 +2517,9 @@ extern "C" __global__ void topk_stage2_k(
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor(bv, off, 32);
-            uint32_t oid = __shfl_xor(bid, off, 32);
-            int oj = __shfl_xor(bj, off, 32);
+            float ov = FERRUM_SHFL_XOR(bv, off);
+            uint32_t oid = FERRUM_SHFL_XOR(bid, off);
+            int oj = FERRUM_SHFL_XOR(bj, off);
             if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oid < bid))) {
                 bv = ov;
                 bid = oid;
@@ -2466,9 +2534,9 @@ extern "C" __global__ void topk_stage2_k(
             bj = (lane < 8) ? wpos[lane] : -1;
             #pragma unroll
             for (int off = 4; off > 0; off >>= 1) {
-                float ov = __shfl_xor(bv, off, 32);
-                uint32_t oid = __shfl_xor(bid, off, 32);
-                int oj = __shfl_xor(bj, off, 32);
+                float ov = FERRUM_SHFL_XOR(bv, off);
+                uint32_t oid = FERRUM_SHFL_XOR(bid, off);
+                int oj = FERRUM_SHFL_XOR(bj, off);
                 if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oid < bid))) {
                     bv = ov;
                     bid = oid;
@@ -2867,7 +2935,7 @@ pub struct RocmQwen4Plan {
     module: *mut core::ffi::c_void,
     k: Kernels,
     weights: HashMap<String, GpuWeight>,
-    owned_bufs: Vec<RocmBuffer>,
+    owned_bufs: Vec<StreamWeightBuf>,
     shared_layers: Vec<SharedLayerPool>,
     slots: Vec<GpuSlot>,
     page_alloc: Mutex<PageAllocState>,
@@ -2894,7 +2962,7 @@ unsafe impl Sync for RocmQwen4Plan {}
 impl RocmQwen4Plan {
     #[allow(clippy::too_many_arguments)]
     pub fn try_build(
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         gguf: &GgufModelFile,
         cfg: &ModelConfig,
         n_slots: usize,
@@ -3361,7 +3429,8 @@ impl RocmQwen4Plan {
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(0.0);
         eprintln!(
-            "ferrum-rocm-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
+            "ferrum-{}-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
+            rocm.backend_tag(),
             vram_used_bytes as f64 / (1024.0 * 1024.0),
             mapped_used_bytes as f64 / (1024.0 * 1024.0),
             vram_moe_set.len(),
@@ -3406,7 +3475,7 @@ impl RocmQwen4Plan {
         self.page_alloc.lock().unwrap().on_slot_released(sid);
     }
 
-    unsafe fn ensure_and_sync_slot_pt(&self, rocm: &RocmBackend, sid: usize, needed_tokens: usize) -> Result<(), String> {
+    unsafe fn ensure_and_sync_slot_pt(&self, rocm: &dyn StreamGpuDevice, sid: usize, needed_tokens: usize) -> Result<(), String> {
         let sl = &self.slots[sid];
         let mut pa = self.page_alloc.lock().unwrap();
         let dirty = pa.ensure_pages(sid, needed_tokens)?;
@@ -3419,7 +3488,7 @@ impl RocmQwen4Plan {
         Ok(())
     }
 
-    pub fn reset_slot_state(&self, rocm: &RocmBackend, sid: usize) {
+    pub fn reset_slot_state(&self, rocm: &dyn StreamGpuDevice, sid: usize) {
         let Some(sl) = self.slots.get(sid) else { return };
         let _g = self.mu.lock().unwrap();
         self.page_alloc.lock().unwrap().release_all_slot_pages(sid);
@@ -3434,7 +3503,7 @@ impl RocmQwen4Plan {
         let _ = rocm.raw_stream_sync();
     }
 
-    pub fn save_slot_recurrent_to_host(&self, rocm: &RocmBackend, slot: &mut crate::kv_cache::Slot) {
+    pub fn save_slot_recurrent_to_host(&self, rocm: &dyn StreamGpuDevice, slot: &mut crate::kv_cache::Slot) {
         let Some(sl) = self.slots.get(slot.id) else { return };
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
@@ -3457,7 +3526,7 @@ impl RocmQwen4Plan {
         let _ = rocm.raw_stream_sync();
     }
 
-    pub fn restore_slot_recurrent_from_host(&self, rocm: &RocmBackend, slot: &crate::kv_cache::Slot) {
+    pub fn restore_slot_recurrent_from_host(&self, rocm: &dyn StreamGpuDevice, slot: &crate::kv_cache::Slot) {
         let Some(sl) = self.slots.get(slot.id) else { return };
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
@@ -3480,7 +3549,7 @@ impl RocmQwen4Plan {
         let _ = rocm.raw_stream_sync();
     }
 
-    pub fn restore_gpu_snap(&self, rocm: &RocmBackend, sid: usize, snap_idx: usize) {
+    pub fn restore_gpu_snap(&self, rocm: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
         let Some(sl) = self.slots.get(sid) else { return };
         if snap_idx >= 2 || self.snap_total_bytes == 0 { return; }
         let snap = self.snap_bufs[snap_idx];
@@ -3501,7 +3570,7 @@ impl RocmQwen4Plan {
         }
     }
 
-    pub fn set_last_h_from_batch(&self, rocm: &RocmBackend, sid: usize, batch_idx: usize) {
+    pub fn set_last_h_from_batch(&self, rocm: &dyn StreamGpuDevice, sid: usize, batch_idx: usize) {
         let Some(sl) = self.slots.get(sid) else { return };
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
@@ -3576,7 +3645,7 @@ impl RocmQwen4Plan {
     }
 
     #[inline]
-    fn prof_start(&self, rocm: &RocmBackend) -> bool {
+    fn prof_start(&self, rocm: &dyn StreamGpuDevice) -> bool {
         let en = self.prof.lock().unwrap().enabled;
         if en {
             if let Some(a) = self.ev_a { rocm.raw_event_record(a); return true; }
@@ -3585,7 +3654,7 @@ impl RocmQwen4Plan {
     }
 
     #[inline]
-    fn prof_end(&self, rocm: &RocmBackend, started: bool, slot: u8) {
+    fn prof_end(&self, rocm: &dyn StreamGpuDevice, started: bool, slot: u8) {
         if !started { return; }
         if let (Some(a), Some(b)) = (self.ev_a, self.ev_b) {
             rocm.raw_event_record(b);
@@ -3606,7 +3675,7 @@ impl RocmQwen4Plan {
     }
 
     #[inline]
-    unsafe fn launch_quant(&self, rocm: &RocmBackend, x_dev: *mut core::ffi::c_void, xq_dev: *mut core::ffi::c_void, total_elems: usize) {
+    unsafe fn launch_quant(&self, rocm: &dyn StreamGpuDevice, x_dev: *mut core::ffi::c_void, xq_dev: *mut core::ffi::c_void, total_elems: usize) {
         let tb = (total_elems / 32) as i32;
         if tb <= 0 { return; }
         let mut x_a = x_dev;
@@ -3623,7 +3692,7 @@ impl RocmQwen4Plan {
     #[inline]
     unsafe fn launch_gemm(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         w: GpuWeight,
         x_f32: *mut core::ffi::c_void,
         x_q8: *mut core::ffi::c_void,
@@ -3701,7 +3770,7 @@ impl RocmQwen4Plan {
     #[inline]
     unsafe fn launch_grouped_norm(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         x: *mut core::ffi::c_void,
         w_ptr: *mut core::ffi::c_void,
         out: *mut core::ffi::c_void,
@@ -3732,7 +3801,7 @@ impl RocmQwen4Plan {
     #[inline]
     unsafe fn launch_hc_mix(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         norm_name: &str,
         di_name: &str,
@@ -3837,7 +3906,7 @@ impl RocmQwen4Plan {
     }
 
     #[inline]
-    unsafe fn launch_hc_combine(&self, rocm: &RocmBackend, cfg: &ModelConfig, res_hc: *mut core::ffi::c_void, block_out: *mut core::ffi::c_void, b_cnt: usize) {
+    unsafe fn launch_hc_combine(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, res_hc: *mut core::ffi::c_void, block_out: *mut core::ffi::c_void, b_cnt: usize) {
         let mut rp = res_hc;
         let mut bp = block_out;
         let mut ip = self.sc.inject;
@@ -3858,7 +3927,7 @@ impl RocmQwen4Plan {
     #[allow(clippy::too_many_arguments)]
     unsafe fn launch_full_attn_layer(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         layer_idx: usize,
         pre: &str,
@@ -4140,7 +4209,7 @@ impl RocmQwen4Plan {
 
     unsafe fn launch_deltanet_layer(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         pre: &str,
         lkv: &LayerKvGpu,
@@ -4269,7 +4338,7 @@ impl RocmQwen4Plan {
         self.launch_gemm(rocm, wout, self.sc.dn_norm, self.sc.dn_norm_q, self.sc.block_out, b_cnt, cfg.n_embd);
     }
 
-    unsafe fn launch_moe_layer(&self, rocm: &RocmBackend, cfg: &ModelConfig, pre: &str, b_cnt: usize) -> bool {
+    unsafe fn launch_moe_layer(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) -> bool {
         let Some(&wrouter) = self.weights.get(&format!("{}.ffn_gate_inp.weight", pre)) else { return false };
         let Some(&wg) = self.weights.get(&format!("{}.ffn_gate_exps.weight", pre)) else { return false };
         let Some(&wu) = self.weights.get(&format!("{}.ffn_up_exps.weight", pre)) else { return false };
@@ -4474,7 +4543,7 @@ impl RocmQwen4Plan {
         wg.is_mapped
     }
 
-    unsafe fn launch_argmax(&self, rocm: &RocmBackend, vocab: usize, b_cnt: usize, out_dev: *mut core::ffi::c_void) {
+    unsafe fn launch_argmax(&self, rocm: &dyn StreamGpuDevice, vocab: usize, b_cnt: usize, out_dev: *mut core::ffi::c_void) {
         let n_blk = 256u32;
         {
             let mut lp = self.sc.logits;
@@ -4505,7 +4574,7 @@ impl RocmQwen4Plan {
 
     unsafe fn launch_topk(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         vocab: usize,
         b_cnt: usize,
         k: usize,
@@ -4555,7 +4624,7 @@ impl RocmQwen4Plan {
     #[allow(clippy::too_many_arguments)]
     pub fn forward_trunk_batch(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         slot_id: usize,
         pos0: usize,
@@ -4800,7 +4869,7 @@ impl RocmQwen4Plan {
     #[allow(clippy::too_many_arguments)]
     pub fn mtp_refresh_and_draft(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         slot_id: usize,
         refresh_embs: &[f32],    // [r_cnt * d]
@@ -4909,7 +4978,7 @@ impl RocmQwen4Plan {
     /// Populate `blk.40` KV + QSA cache over prefill positions `pos0 .. pos0 + b_cnt`.
     pub fn mtp_prefill_kv(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         slot_id: usize,
         embs: &[f32], // [b_cnt * d], already shifted (`prompt[p+1]`)
@@ -4941,7 +5010,7 @@ impl RocmQwen4Plan {
     #[allow(clippy::too_many_arguments)]
     unsafe fn launch_mtp_block(
         &self,
-        rocm: &RocmBackend,
+        rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         layer_idx: usize,
         pre: &str,
@@ -5019,10 +5088,10 @@ impl RocmQwen4Plan {
         }
     }
 
-    pub fn free_all(&mut self, rocm: &RocmBackend) {
+    pub fn free_all(&mut self, rocm: &dyn StreamGpuDevice) {
         rocm.set_device_active();
         for b in self.owned_bufs.drain(..) {
-            rocm.free_buffer(b);
+            rocm.free_weight_buf(b);
         }
         for lp in &self.shared_layers {
             rocm.raw_free_dev(lp.k_pool_ptr);
@@ -5099,5 +5168,129 @@ mod tests {
         pa.on_slot_acquired(1, 200);
         assert_eq!(pa.slot_pages[1].len(), 1);
         assert_eq!(pa.free_pages.len(), 2);
+    }
+
+    #[test]
+    fn gpu_qwen4_full_60_kernel_suite_compiles_and_runs_dp4a_on_cuda_or_rocm() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = dev
+            .compile_module_from_src(HIP_QWEN4_SRC, "ferrum_qwen4")
+            .expect("compile full 60-kernel Qwen4 GPU suite");
+
+        for kname in [
+            "quantize_q8_1", "embed_tok_q5_k", "embed_tok_f32",
+            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b8",
+            "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
+            "q4_lm_head_q6_k_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
+            "q4_gemm_bf16", "q4_gemm_bf16_b8", "q4_gemm_f16", "q4_gemm_f32", "q4_gemm_f32_row1",
+            "moe_topk_softmax", "moe_build_unique_k",
+            "moe_gu_iq4_xs", "moe_gu_q4_k", "moe_gu_q5_k", "moe_gu_f32",
+            "moe_gu_grp_iq4_xs", "moe_gu_grp_q4_k", "moe_gu_grp_q5_k",
+            "moe_down_q4_k", "moe_down_q5_k", "moe_down_f32",
+            "moe_down_grp_q4_k", "moe_down_grp_q5_k",
+            "shexp_swiglu_dot", "moe_combine_shexp",
+            "grouped_rms_norm_k", "grouped_rms_norm_q8_1_k",
+            "hc_post_down_k", "hc_post_down_q8_1_k",
+            "hc_apply_gate_k", "hc_apply_gate_q8_1_k",
+            "hc_combine_k", "hc_broadcast_emb_k",
+            "ple_gate_k", "ple_conv_add_k",
+            "deltanet_conv_silu_k", "deltanet_l2norm_qk_k", "deltanet_ba_prep_k",
+            "gated_deltanet_step_vgpr", "ssm_norm_gate_k",
+            "qkv_prep_imrope_kv_k",
+            "qsa_write_raw_k", "qsa_pool_blocks_k", "qsa_q_norm_rope_k",
+            "qsa_score_pools_tiled_k", "qsa_select_topk_k",
+            "gqa_paged_shared_decode_k", "gqa_splitk_reduce_gate_k",
+            "mtp_concat_eh_k",
+            "argmax_stage1_k", "argmax_stage2_k",
+            "topk_stage1_k", "topk_stage2_k",
+        ] {
+            let f = dev.module_get_fn(module, kname).unwrap_or_else(|e| panic!("missing kernel {}: {}", kname, e));
+            assert!(!f.is_null(), "null kernel {}", kname);
+        }
+
+        // Execute live On-GPU Q8_1 quantizer + hardware `dp4a`/`sudot4` Q8_0 GEMV on the real GPU!
+        let fn_q = dev.module_get_fn(module, "quantize_q8_1").unwrap();
+        let fn_gemm = dev.module_get_fn(module, "q4_gemm_q8_0").unwrap();
+        let cols = 256usize;
+        let rows = 16usize;
+        let nb = cols / 32;
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.11).sin() * 0.8).collect();
+        let mut w_raw = vec![0u8; rows * nb * 34];
+        let d_bits = crate::quant::f32_to_f16(0.05);
+        for r in 0..rows {
+            for b in 0..nb {
+                let off = (r * nb + b) * 34;
+                w_raw[off] = d_bits as u8;
+                w_raw[off + 1] = (d_bits >> 8) as u8;
+                for j in 0..32 {
+                    w_raw[off + 2 + j] = (((r * 13 + b * 7 + j * 3) % 100) as i32 - 50) as i8 as u8;
+                }
+            }
+        }
+        let mut xq_ref = Vec::new();
+        crate::quant::quantize_f32_to_q8_0(&x, &mut xq_ref);
+        let mut x_qdeq = Vec::with_capacity(cols);
+        for blk in &xq_ref {
+            for &q in &blk.qs {
+                x_qdeq.push((q as f32) * blk.d);
+            }
+        }
+        let mut y_ref = vec![0.0f32; rows];
+        let mut row_f = vec![0.0f32; cols];
+        for r in 0..rows {
+            crate::quant::dequantize_row(GgmlType::Q8_0, &w_raw[r * nb * 34..(r + 1) * nb * 34], &mut row_f);
+            y_ref[r] = row_f.iter().zip(x_qdeq.iter()).map(|(a, b)| a * b).sum();
+        }
+
+        unsafe {
+            let x_dev = dev.raw_alloc_dev(cols * 4).unwrap();
+            let xq_dev = dev.raw_alloc_dev(nb * 40).unwrap();
+            let mut vram_rem = u64::MAX;
+            let w_buf = dev.upload_weight_auto(&w_raw, true, &mut vram_rem).unwrap();
+            let (y_host, y_dev) = dev.raw_alloc_mapped(rows * 4).unwrap();
+
+            assert_eq!(dev.raw_h2d_async(x_dev, x.as_ptr() as *const _, cols * 4), 0);
+            let mut p_x = x_dev;
+            let mut p_xq = xq_dev;
+            let mut p_nb = nb as i32;
+            let mut q_params = [
+                &mut p_x as *mut _ as *mut core::ffi::c_void,
+                &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                &mut p_nb as *mut _ as *mut core::ffi::c_void,
+            ];
+            assert_eq!(dev.raw_launch(fn_q, ((nb as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut q_params), 0);
+
+            let mut p_w = w_buf.ptr;
+            let mut p_y = y_dev;
+            let mut p_c = cols as i32;
+            let mut p_r = rows as i32;
+            let mut p_b = 1i32;
+            let mut g_params = [
+                &mut p_w as *mut _ as *mut core::ffi::c_void,
+                &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                &mut p_y as *mut _ as *mut core::ffi::c_void,
+                &mut p_c as *mut _ as *mut core::ffi::c_void,
+                &mut p_r as *mut _ as *mut core::ffi::c_void,
+                &mut p_b as *mut _ as *mut core::ffi::c_void,
+            ];
+            assert_eq!(dev.raw_launch(fn_gemm, ((rows as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut g_params), 0);
+            dev.raw_stream_sync().unwrap();
+
+            let y_gpu = std::slice::from_raw_parts(y_host as *const f32, rows);
+            for r in 0..rows {
+                let err = (y_gpu[r] - y_ref[r]).abs();
+                assert!(err < 1e-3, "dp4a row {} gpu={} ref={} err={}", r, y_gpu[r], y_ref[r], err);
+            }
+
+            dev.raw_free_host(y_host);
+            dev.free_weight_buf(w_buf);
+            dev.raw_free_dev(xq_dev);
+            dev.raw_free_dev(x_dev);
+        }
+        dev.module_unload(module);
     }
 }

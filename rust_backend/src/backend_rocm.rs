@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 use crate::os::{cache_dir, DynLib};
 use crate::quant::GgmlType;
+use crate::rocm_qwen4::{StreamGpuDevice, StreamWeightBuf};
 
 #[derive(Clone, Debug)]
 pub struct RocmDeviceInfo {
@@ -480,6 +481,35 @@ extern "C" __global__ void gemv_q4_0(const uint8_t* w, const float* x, float* y,
     if (lane == 0) y[local_r] = sum;
 }
 
+extern "C" __global__ void gemv_q4_1(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
+    int r = row_off + local_r;
+    int nb = cols / 32;
+    const uint8_t* row = w + (size_t)r * nb * 20;
+    int sub = lane & 3;
+    int j0 = sub * 4;
+    float sum = 0.0f;
+    for (int bi = (lane >> 2); bi < nb; bi += 8) {
+        const uint8_t* blk = row + bi * 20;
+        float d = ferrum_f16(rd_u16(blk));
+        float m = ferrum_f16(rd_u16(blk + 2));
+        const float* xb = x + bi * 32;
+        float acc = 0.0f;
+        float xsum = 0.0f;
+        #pragma unroll
+        for (int j = j0; j < j0 + 4; ++j) {
+            uint8_t q = blk[4 + j];
+            acc += (float)(q & 0x0f) * xb[j] + (float)(q >> 4) * xb[j + 16];
+            xsum += xb[j] + xb[j + 16];
+        }
+        sum += d * acc + m * xsum;
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
+}
+
 extern "C" __global__ void gemv_q4_k(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
     int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
     if (local_r >= row_count) return;
@@ -717,6 +747,7 @@ impl RocmBackend {
             (GgmlType::BF16, "gemv_bf16"),
             (GgmlType::Q8_0, "gemv_q8_0"),
             (GgmlType::Q4_0, "gemv_q4_0"),
+            (GgmlType::Q4_1, "gemv_q4_1"),
             (GgmlType::Q4K, "gemv_q4_k"),
             (GgmlType::Q5K, "gemv_q5_k"),
             (GgmlType::Q6K, "gemv_q6_k"),
@@ -1280,6 +1311,101 @@ impl Drop for RocmBackend {
             if !self.stream.is_null() { let _ = (self.api.stream_destroy)(self.stream); }
             if !self.module.is_null() { let _ = (self.api.module_unload)(self.module); }
         }
+    }
+}
+
+impl StreamGpuDevice for RocmBackend {
+    fn backend_tag(&self) -> &'static str {
+        "rocm"
+    }
+    fn set_device_active(&self) {
+        RocmBackend::set_device_active(self);
+    }
+    fn free_vram(&self) -> u64 {
+        RocmBackend::free_vram(self)
+    }
+    fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String> {
+        RocmBackend::compile_module_from_src(self, src, name)
+    }
+    fn module_get_fn(&self, module: *mut core::ffi::c_void, fn_name: &str) -> Result<*mut core::ffi::c_void, String> {
+        RocmBackend::module_get_fn(self, module, fn_name)
+    }
+    fn module_unload(&self, module: *mut core::ffi::c_void) {
+        RocmBackend::module_unload(self, module);
+    }
+    fn upload_weight_auto(
+        &self,
+        bytes: &[u8],
+        prefer_vram: bool,
+        vram_remaining: &mut u64,
+    ) -> Result<StreamWeightBuf, String> {
+        let b = RocmBackend::upload_weight_auto(self, bytes, prefer_vram, vram_remaining)?;
+        Ok(StreamWeightBuf {
+            ptr: b.ptr,
+            host_ptr: b.host_ptr,
+            is_mapped: b.is_mapped,
+            len: b.len,
+        })
+    }
+    fn free_weight_buf(&self, buf: StreamWeightBuf) {
+        RocmBackend::free_buffer(
+            self,
+            RocmBuffer {
+                ptr: buf.ptr,
+                host_ptr: buf.host_ptr,
+                is_mapped: buf.is_mapped,
+                len: buf.len,
+            },
+        );
+    }
+    fn raw_alloc_dev(&self, bytes: usize) -> Result<*mut core::ffi::c_void, String> {
+        RocmBackend::raw_alloc_dev(self, bytes)
+    }
+    fn raw_free_dev(&self, ptr: *mut core::ffi::c_void) {
+        RocmBackend::raw_free_dev(self, ptr);
+    }
+    fn raw_alloc_mapped(&self, bytes: usize) -> Result<(*mut core::ffi::c_void, *mut core::ffi::c_void), String> {
+        RocmBackend::raw_alloc_mapped(self, bytes)
+    }
+    fn raw_free_host(&self, ptr: *mut core::ffi::c_void) {
+        RocmBackend::raw_free_host(self, ptr);
+    }
+    unsafe fn raw_h2d_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32 {
+        RocmBackend::raw_h2d_async(self, dst, src, bytes)
+    }
+    unsafe fn raw_d2h_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32 {
+        RocmBackend::raw_d2h_async(self, dst, src, bytes)
+    }
+    unsafe fn raw_d2d_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32 {
+        RocmBackend::raw_d2d_async(self, dst, src, bytes)
+    }
+    unsafe fn raw_memset_async(&self, dst: *mut core::ffi::c_void, val: i32, bytes: usize) -> i32 {
+        RocmBackend::raw_memset_async(self, dst, val, bytes)
+    }
+    fn raw_stream_sync(&self) -> Result<(), String> {
+        RocmBackend::raw_stream_sync(self)
+    }
+    unsafe fn raw_launch(
+        &self,
+        func: *mut core::ffi::c_void,
+        gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32,
+        smem: u32,
+        params: &mut [*mut core::ffi::c_void],
+    ) -> i32 {
+        RocmBackend::raw_launch(self, func, gx, gy, gz, bx, by, bz, smem, params)
+    }
+    fn raw_event_create(&self) -> Option<*mut core::ffi::c_void> {
+        RocmBackend::raw_event_create(self)
+    }
+    fn raw_event_record(&self, ev: *mut core::ffi::c_void) {
+        RocmBackend::raw_event_record(self, ev);
+    }
+    fn raw_event_elapsed_ms(&self, start: *mut core::ffi::c_void, end: *mut core::ffi::c_void) -> f32 {
+        RocmBackend::raw_event_elapsed_ms(self, start, end)
+    }
+    fn raw_event_destroy(&self, ev: *mut core::ffi::c_void) {
+        RocmBackend::raw_event_destroy(self, ev);
     }
 }
 
