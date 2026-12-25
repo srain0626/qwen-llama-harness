@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qwen-llama-harness"
-version = "3.10.0"
+version = "3.11.0"
 description = "Ultra-lightweight stdlib-only agent harness & unified llama.cpp telemetry dashboard/GUI/TUI for Qwen & llama.cpp."
 readme = "README.md"
 license = {text = "MIT"}

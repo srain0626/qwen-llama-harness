@@ -60,6 +60,7 @@ import hmac
 import html
 from html.parser import HTMLParser
 import http.cookiejar
+import importlib.util
 import ipaddress
 import json
 import math
@@ -83,16 +84,416 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.10.0"
+VERSION = "3.11.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
+# Floor max_tokens >= 4096/6144/12288/16384 prevents premature <think> truncation
+# on backends that ignore per-request reasoning_budget.
 THINK_PRESETS = {
-    "off": (False, 0, 2048),
-    "low": (True, 1024, 3072),
-    "med": (True, 4096, 6144),
+    "off": (False, 0, 4096),
+    "low": (True, 1024, 4096),
+    "med": (True, 3072, 6144),
     "high": (True, 8192, 12288),
+    "xhigh": (True, 16384, 16384),
 }
+THINK_LEVELS = ["off", "low", "med", "high", "xhigh"]
+
+_THINK_ALIASES = {
+    "none": "off",
+    "medium": "med",
+    "max": "xhigh",
+}
+
+PACING_HINTS = {
+    "concise": "[Cognitive Pace: sprint — next action is routine; keep reasoning to 1-2 short sentences and emit the tool call immediately.]",
+    "focused": "[Cognitive Pace: focused — keep reasoning tight and concrete, avoid repeating settled facts, then act.]",
+    "deep": "[Cognitive Pace: deep — high-stakes or failing step; verify edge cases, check assumptions, and test disconfirming hypotheses before acting.]",
+}
+
+_COMPLEX_DEEP_RE = re.compile(
+    r"\b(lean4?|theorem|proof|deadlock|race\s+condition|security|cve|ssrf|xss|"
+    r"injection|root\s+cause|architect\w*|formal|adversarial|disconfirm\w*|"
+    r"regression|migration)\b|적대|증명|원인|설계|보안|취약|회귀|교착|경합",
+    re.I,
+)
+_COMPLEX_TRACE_RE = re.compile(r"(Traceback \(most recent|@@\s+-\d+|AssertionError|panic:)")
+_DIRECTIVE_RANGE_RE = re.compile(
+    r"\bthink(?:_range)?\s*[:=]\s*(off|none|low|med|medium|high|xhigh|max)\s*(?:\.\.|~|-)\s*(off|none|low|med|medium|high|xhigh|max)\b",
+    re.I,
+)
+_DIRECTIVE_BOUND_RE = re.compile(
+    r"\bthink_(floor|ceiling)\s*[:=]\s*(off|none|low|med|medium|high|xhigh|max)\b",
+    re.I,
+)
+_DIRECTIVE_LEVEL_RE = re.compile(
+    r"\bthink\s*[:=]\s*(auto|off|none|low|med|medium|high|xhigh|max)\b(?!\s*(?:\.\.|~|-))",
+    re.I,
+)
+_DIRECTIVE_BUDGET_RE = re.compile(r"\bthink_budget\s*[:=]\s*(\d+)\b", re.I)
+
+
+def normalize_think(value: object, default: str = "auto") -> str:
+    """Normalize think mode/level strings including aliases (none/medium/max)."""
+    v = str(value or "").strip().lower()
+    v = _THINK_ALIASES.get(v, v)
+    if v in THINK_PRESETS or v == "auto":
+        return v
+    return default
+
+
+def _think_idx(level: str) -> int:
+    lv = normalize_think(level, "high")
+    return THINK_LEVELS.index(lv) if lv in THINK_LEVELS else THINK_LEVELS.index("high")
+
+
+def parse_think_directive(task: str) -> dict:
+    """Parse upper-agent think directives in the first 16 lines of a task.
+
+    Supports standalone lines and inline header fields (e.g. PL2 task headers):
+      think:auto|off|low|med|high|xhigh  (or think=<level>)
+      think:low..high / think=med-high / think_range:low~high
+      think_floor:<level>  think_ceiling:<level>  think_budget:<tokens>
+    Returns {} when absent so the harness routes on its own judgement.
+    """
+    out: dict = {}
+    for line in str(task or "").splitlines()[:16]:
+        s = line.strip()
+        if not s:
+            continue
+        m_rng = _DIRECTIVE_RANGE_RE.search(s)
+        if m_rng:
+            lo = normalize_think(m_rng.group(1), "low")
+            hi = normalize_think(m_rng.group(2), "high")
+            if _think_idx(lo) > _think_idx(hi):
+                lo, hi = hi, lo
+            out["think"] = "auto"
+            out["think_floor"] = lo
+            out["think_ceiling"] = hi
+        for m_b in _DIRECTIVE_BOUND_RE.finditer(s):
+            out["think_" + m_b.group(1).lower()] = normalize_think(m_b.group(2), "high")
+            out.setdefault("think", "auto")
+        m_lv = _DIRECTIVE_LEVEL_RE.search(s)
+        if m_lv and not m_rng:
+            out["think"] = normalize_think(m_lv.group(1), "auto")
+        m_bg = _DIRECTIVE_BUDGET_RE.search(s)
+        if m_bg:
+            out["think_budget"] = int(m_bg.group(1))
+    return out
+
+
+def estimate_task_complexity(task: str, step_tier: str, adversarial: bool) -> tuple[str, str]:
+    """Zero-overhead (<0.05ms) heuristic complexity estimator for initial routing."""
+    txt = str(task or "")
+    deep_hits = len(_COMPLEX_DEEP_RE.findall(txt)) + len(_COMPLEX_TRACE_RE.findall(txt))
+    if adversarial:
+        if deep_hits >= 2 and len(txt) > 1600:
+            return "xhigh", "complex:adversarial-deep"
+        return "high", "complex:adversarial"
+    if deep_hits >= 2 or step_tier in ("verify", "fix"):
+        return "high", f"plan:{step_tier}"
+    if step_tier == "scan" and len(txt) < 450 and deep_hits == 0:
+        return "low", "plan:scan-fast"
+    return "med", f"plan:{step_tier}"
+
+
+class ThinkRouter:
+    """Zero-overhead, KV-cache-invariant adaptive think router + reward logger.
+
+    Layer 1 (Task-Entry Native Effort Anchor):
+      Backends whose Jinja chat templates render reasoning effort inside the
+      system prompt (e.g. llama.cpp Qwen4) invalidate 100% of the KV prefix
+      cache when effort changes mid-conversation. When prompt tokens exceed
+      `kv_switch_max_tokens`, the router locks the wire effort at `anchor_level`
+      so KV hits stay high.
+    Layer 2 (Transient Ephemeral Suffix Pacing):
+      While the wire prefix stays anchored, routine turns receive a compact
+      non-persisted trailing `[Cognitive Pace: ...]` hint on the outgoing copy
+      of the last tool/user message — trimming thinking latency without hurting
+      future KV prefixes or polluting fine-tuning logs.
+    """
+
+    ROUTINE_READ_TOOLS = {
+        "list_dir", "read_file", "grep", "remote_read", "remote_grep",
+        "repo_map", "symbol_impact", "memory_search", "web_search",
+        "web_browse", "note", "todo",
+    }
+    MUTATION_TOOLS = {
+        "write_file", "edit_file", "remote_write", "remote_edit",
+        "git_commit", "worktree",
+    }
+
+    def __init__(self, cfg: dict, mode: str, *, floor: str = "",
+                 ceiling: str = "", budget: int = 0,
+                 state_dir: str = "", learn: bool = True,
+                 explore_rate: float = 0.0, task_id=None,
+                 backend_caps: dict | None = None):
+        pol = cfg.get("think_policy") if isinstance(cfg.get("think_policy"), dict) else {}
+        self.mode = normalize_think(mode)
+        self.floor = normalize_think(floor or pol.get("floor") or "low", "low")
+        self.ceiling = normalize_think(ceiling or pol.get("ceiling") or "high", "high")
+        if self.floor == "auto":
+            self.floor = "low"
+        if self.ceiling == "auto":
+            self.ceiling = "high"
+        if _think_idx(self.floor) > _think_idx(self.ceiling):
+            self.floor, self.ceiling = self.ceiling, self.floor
+        self.budget = int(budget or pol.get("task_reasoning_budget") or 0)
+        self.kv_switch_max_tokens = max(0, int(pol.get("kv_switch_max_tokens", 1800) or 0))
+        self.explore_rate = max(0.0, min(0.5, float(
+            explore_rate if explore_rate else pol.get("explore_rate") or 0.0)))
+        self.learn = bool(learn and pol.get("learn", True))
+        self.state_dir = state_dir
+        self.task_id = task_id
+        self.backend_caps = dict(backend_caps or {})
+        self.anchor_level = ""
+        self.used_reasoning_tokens = 0
+        self.counts: dict[str, int] = {lv: 0 for lv in THINK_LEVELS}
+        self.last_level = ""
+        self.last_wire_level = ""
+        self.last_pace = ""
+        self.last_reason = ""
+        self._learned: dict = {}
+        if self.learn and state_dir:
+            try:
+                with open(os.path.join(state_dir, "think-stats.json"),
+                          encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self._learned = data
+            except (OSError, ValueError):
+                pass
+
+    def _clamp(self, level: str) -> str:
+        i = max(_think_idx(self.floor), min(_think_idx(self.ceiling), _think_idx(level)))
+        return THINK_LEVELS[i]
+
+    def _clamp_high(self, target: str) -> str:
+        # Escalation tries to reach `target` (e.g. high) while still respecting
+        # an explicit upper-agent ceiling.
+        return THINK_LEVELS[min(_think_idx(self.ceiling), _think_idx(target))]
+
+    def _learned_shift(self, tier: str, level: str) -> str:
+        """Shift routine calls only when neighbour has >=8 samples, clearly
+        better reward (+0.04, +0.015 cheaper tie-break), AND does not degrade
+        completion rate beyond 2%."""
+        ctx = self._learned.get(tier) if isinstance(self._learned, dict) else None
+        if not isinstance(ctx, dict):
+            return level
+        cur = ctx.get(level) or {}
+        cur_n = int(cur.get("n") or 0)
+        if cur_n < 8:
+            return level
+        cur_mean = float(cur.get("reward") or 0.0) / cur_n
+        cur_comp = float(cur.get("completed") or 0.0) / max(1.0, float(cur.get("episodes") or cur_n))
+        best, best_mean = level, cur_mean
+        for lv in THINK_LEVELS:
+            if abs(_think_idx(lv) - _think_idx(level)) != 1:
+                continue
+            rec = ctx.get(lv) or {}
+            n = int(rec.get("n") or 0)
+            if n < 8:
+                continue
+            mean = float(rec.get("reward") or 0.0) / n
+            comp = float(rec.get("completed") or 0.0) / max(1.0, float(rec.get("episodes") or n))
+            if comp < cur_comp - 0.02:
+                continue
+            bonus = 0.015 if _think_idx(lv) < _think_idx(level) else 0.0
+            if mean + bonus > best_mean + 0.04:
+                best, best_mean = lv, mean
+        return best
+
+    def _ensure_anchor(self, init_level: str, tier: str, adversarial: bool) -> None:
+        if self.anchor_level:
+            return
+        if self.mode != "auto":
+            self.anchor_level = self.mode
+            return
+        if self.ceiling == "off":
+            self.anchor_level = "off"
+        elif self.ceiling == "low" or (tier == "scan" and init_level == "low" and not adversarial):
+            self.anchor_level = "low"
+        elif init_level == "xhigh" and _think_idx(self.ceiling) >= _think_idx("xhigh"):
+            self.anchor_level = "xhigh"
+        else:
+            self.anchor_level = self._clamp("high")
+
+    def decide(self, *, step: int, tier: str, adversarial: bool,
+               task: str = "", reflect: bool = False, boost: str = "",
+               consecutive_failures: int = 0, success_streak: int = 0,
+               last_tools: list[str] | None = None,
+               synthesis_ready: bool = False) -> tuple[str, str]:
+        if self.mode != "auto":
+            level, reason = self.mode, "fixed"
+        elif adversarial:
+            level, reason = self._clamp_high("high"), "adversarial"
+            if task and _think_idx(self.ceiling) >= _think_idx("xhigh") and len(_COMPLEX_DEEP_RE.findall(task)) >= 2 and len(task) > 1600:
+                level, reason = "xhigh", "adversarial-deep"
+        elif boost:
+            level, reason = self._clamp_high("high"), f"boost:{boost}"
+        elif consecutive_failures >= 2:
+            level, reason = self._clamp_high("high"), "failures>=2"
+        elif reflect:
+            level, reason = self._clamp_high("high"), "reflect"
+        elif synthesis_ready:
+            level, reason = self._clamp_high("high"), "final-synthesis"
+        elif step <= 1:
+            est_lv, est_rs = estimate_task_complexity(task, tier, adversarial)
+            level, reason = self._clamp(est_lv), est_rs
+        elif consecutive_failures == 1:
+            level, reason = self._clamp("med"), "failure=1"
+        elif last_tools and all(t in self.ROUTINE_READ_TOOLS for t in last_tools) and success_streak >= 1:
+            level, reason = self._clamp("low"), "routine-read"
+        elif last_tools and any(t in self.MUTATION_TOOLS for t in last_tools):
+            level, reason = self._clamp("med"), "mutation"
+        elif tier == "scan":
+            level, reason = self._clamp("low"), "scan"
+        else:
+            level, reason = self._clamp("med"), "default"
+            if self.learn:
+                shifted = self._learned_shift(tier, level)
+                if shifted != level:
+                    level, reason = self._clamp(shifted), f"learned:{tier}"
+            if self.explore_rate > 0 and tier in ("scan", "standard"):
+                hv = int(hashlib.sha1(f"{self.task_id}:{step}".encode()).hexdigest()[:8], 16)
+                if (hv % 1000) / 1000.0 < self.explore_rate:
+                    idx = _think_idx(level)
+                    cand = THINK_LEVELS[max(0, idx - 1)] if hv % 2 else THINK_LEVELS[min(len(THINK_LEVELS) - 1, idx + 1)]
+                    level, reason = self._clamp(cand), "explore"
+        if self.mode == "auto" and not (adversarial or boost or consecutive_failures >= 2 or synthesis_ready):
+            level = self._clamp(level)
+            if self.budget > 0 and self.used_reasoning_tokens >= self.budget:
+                level, reason = self.floor, "budget-exhausted"
+        self._ensure_anchor(level, tier, adversarial)
+        self.last_level, self.last_reason = level, reason
+        self.counts[level] = self.counts.get(level, 0) + 1
+        return level, reason
+
+    def effective_wire_level(self, call_level: str, est_prompt_tokens: int) -> tuple[str, str]:
+        """Return (wire_level, pace_mode) while protecting KV prefix cache."""
+        if self.mode != "auto":
+            self.last_wire_level, self.last_pace = self.mode, ""
+            return self.mode, ""
+        kv_mutates = bool(self.backend_caps.get("kv_prefix_mutates_on_effort_change", True))
+        if not kv_mutates or est_prompt_tokens <= self.kv_switch_max_tokens:
+            if est_prompt_tokens <= 0 or not self.anchor_level:
+                self.anchor_level = call_level
+            pace = "focused" if call_level == "med" else ("concise" if call_level == "off" else "")
+            self.last_wire_level, self.last_pace = call_level, pace
+            return call_level, pace
+        wire = self.anchor_level or call_level
+        c_i, w_i = _think_idx(call_level), _think_idx(wire)
+        if c_i <= _think_idx("low") and w_i >= _think_idx("med"):
+            pace = "concise"
+        elif call_level == "med" and w_i >= _think_idx("high"):
+            pace = "focused"
+        elif call_level == "xhigh" and wire != "xhigh":
+            pace = "deep"
+        else:
+            pace = ""
+        self.last_wire_level, self.last_pace = wire, pace
+        return wire, pace
+
+    @staticmethod
+    def apply_ephemeral_pacing(messages: list[dict], pace: str) -> list[dict]:
+        """Return a shallow copy of messages with a transient 1-line pacing hint
+        appended to the final tool/user message — never mutating input history."""
+        hint = PACING_HINTS.get(pace or "")
+        if not hint or not messages:
+            return messages
+        last = messages[-1]
+        if last.get("role") in ("tool", "user") and isinstance(last.get("content"), str):
+            return [*messages[:-1], {**last, "content": last["content"] + "\n" + hint}]
+        return messages
+
+    def record_call(self, *, step: int, tier: str, level: str, reason: str,
+                    reasoning_chars: int, completion_tokens: int,
+                    prompt_tokens: int, latency_s: float,
+                    tool_calls: int, finish_reason: str,
+                    wire_level: str = "", pace: str = "") -> None:
+        est = round(reasoning_chars / 2.2) if reasoning_chars else 0
+        self.used_reasoning_tokens += est
+        if not (self.learn and self.state_dir):
+            return
+        rec = _redact_obj({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "task_id": self.task_id,
+            "step": step, "tier": tier, "mode": self.mode, "level": level,
+            "wire_level": wire_level or level, "pace": pace,
+            "reason": reason, "reasoning_chars": reasoning_chars,
+            "reasoning_tokens_est": est,
+            "completion_tokens": completion_tokens,
+            "prompt_tokens": prompt_tokens,
+            "latency_s": round(latency_s, 2), "tool_calls": tool_calls,
+            "finish_reason": finish_reason,
+            "budget_used": self.used_reasoning_tokens,
+        })
+        try:
+            os.makedirs(self.state_dir, exist_ok=True)
+            with open(os.path.join(self.state_dir, "think-policy.jsonl"),
+                      "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def finish_episode(self, *, tier: str, reward: float, phase: str) -> None:
+        if not (self.learn and self.state_dir) or not any(self.counts.values()):
+            return
+        try:
+            path = os.path.join(self.state_dir, "think-stats.json")
+            data: dict = {}
+            try:
+                with open(path, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                pass
+            ctx = data.setdefault(tier, {})
+            total = max(1, sum(self.counts.values()))
+            done_inc = 1.0 if phase == "completed" else 0.0
+            for lv, n in self.counts.items():
+                if not n:
+                    continue
+                w = n / total
+                rec = ctx.setdefault(lv, {"n": 0, "reward": 0.0, "completed": 0.0, "episodes": 0.0})
+                rec["n"] = int(rec.get("n") or 0) + n
+                rec["reward"] = float(rec.get("reward") or 0.0) + reward * w
+                rec["completed"] = float(rec.get("completed") or 0.0) + done_inc * w
+                rec["episodes"] = float(rec.get("episodes") or 0.0) + w
+            os.makedirs(self.state_dir, exist_ok=True)
+            atomic_write(path, json.dumps(data, ensure_ascii=False))
+            with open(os.path.join(self.state_dir, "think-policy.jsonl"),
+                      "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "task_id": self.task_id, "episode": True, "tier": tier,
+                    "phase": phase, "reward": round(reward, 3),
+                    "anchor_level": self.anchor_level,
+                    "counts": dict(self.counts),
+                    "used_reasoning_tokens": self.used_reasoning_tokens,
+                }, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def state(self) -> dict:
+        return {
+            "mode": self.mode, "floor": self.floor, "ceiling": self.ceiling,
+            "budget": self.budget, "anchor_level": self.anchor_level,
+            "used_reasoning_tokens": self.used_reasoning_tokens,
+            "counts": dict(self.counts), "last_level": self.last_level,
+            "last_wire_level": self.last_wire_level, "last_pace": self.last_pace,
+            "last_reason": self.last_reason,
+        }
+
+    def restore(self, saved: dict | None) -> None:
+        if not isinstance(saved, dict):
+            return
+        self.used_reasoning_tokens = int(saved.get("used_reasoning_tokens") or 0)
+        if saved.get("anchor_level") in THINK_PRESETS:
+            self.anchor_level = str(saved["anchor_level"])
+        if isinstance(saved.get("counts"), dict):
+            for lv in THINK_LEVELS:
+                self.counts[lv] = int(saved["counts"].get(lv) or 0)
 
 DEFAULT_API = "http://127.0.0.1:8080/v1"
 DEFAULT_N_CTX = 65536
@@ -378,14 +779,92 @@ def _resolve_api_key(cfg: dict) -> str:
     return ""
 
 
-def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0) -> dict:
-    """Probe llama.cpp (or OpenAI-compatible) server for health, model, and n_ctx."""
+def normalize_backend_capabilities(provider: str, chat_template_caps: dict | None = None,
+                                   overrides: dict | None = None) -> dict:
+    """Build normalized capability flags across llama.cpp, OpenAI-compat, and custom backends."""
+    prov = str(provider or "llama.cpp").strip().lower() or "llama.cpp"
+    ct = chat_template_caps if isinstance(chat_template_caps, dict) else {}
+    if prov in ("openai-compat", "openai", "vllm", "sglang"):
+        caps = {
+            "provider": prov,
+            "supports_thinking_toggle": False,
+            "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", False)),
+            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or ["low", "medium", "high"]),
+            "supports_per_request_thinking_budget": False,
+            "kv_prefix_mutates_on_effort_change": False,
+            "supports_slots_endpoint": False,
+            "supports_top_k": False,
+            "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
+        }
+    else:
+        # llama.cpp (default) or custom starting from llama.cpp defaults unless overridden
+        caps = {
+            "provider": prov,
+            "supports_thinking_toggle": True,
+            "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", False)),
+            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or []),
+            "supports_per_request_thinking_budget": bool(ct.get("supports_per_request_thinking_budget", False)),
+            "kv_prefix_mutates_on_effort_change": True,
+            "supports_slots_endpoint": prov == "llama.cpp",
+            "supports_top_k": prov == "llama.cpp",
+            "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
+        }
+    if isinstance(overrides, dict):
+        for k, v in overrides.items():
+            caps[k] = v
+    return caps
+
+
+def map_level_to_backend_effort(level: str, caps: dict) -> tuple[bool, str | None]:
+    """Map harness think level to (enable_thinking, backend_reasoning_effort).
+
+    Avoids Jinja exceptions on templates that reject e.g. 'medium' or 'minimal'
+    (Qwen4 accepts only ['low', 'high', 'xhigh']).
+    """
+    lv = normalize_think(level, "high")
+    if lv == "off":
+        return False, None
+    if not caps.get("supports_reasoning_effort"):
+        return True, None
+    allowed = [str(x).strip().lower() for x in (caps.get("reasoning_effort_levels") or []) if x]
+    if not allowed:
+        return True, None
+    candidates = {
+        "low": ("low", allowed[0]),
+        "med": ("medium", "med", "high", allowed[0]),
+        "high": ("high", "xhigh", "medium", allowed[-1]),
+        "xhigh": ("xhigh", "max", "high", allowed[-1]),
+    }.get(lv, ("high", allowed[-1]))
+    for c in candidates:
+        if c in allowed:
+            return True, c
+    return True, None
+
+
+def normalize_chat_response(raw: dict) -> dict:
+    """Normalize backend chat completion payloads into OpenAI Chat shape."""
+    if not isinstance(raw, dict):
+        raise ValueError("backend response must be a JSON object")
+    choices = raw.get("choices") or []
+    if not choices and isinstance(raw.get("message"), dict):
+        out = dict(raw)
+        out["choices"] = [{"finish_reason": raw.get("finish_reason") or "stop", "message": raw["message"]}]
+        return out
+    return raw
+
+
+def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0,
+                       backend_cfg: dict | None = None) -> dict:
+    """Probe llama.cpp (or OpenAI-compatible) server for health, model, n_ctx, and capabilities."""
     v1_base, root = _normalize_api(api_url)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    b_cfg = backend_cfg if isinstance(backend_cfg, dict) else {}
+    provider = str(b_cfg.get("provider") or "llama.cpp")
     info: dict = {"api_base": v1_base, "root": root, "healthy": None,
                   "model": None, "models": [], "n_ctx": None, "total_slots": 1,
                   "model_ftype": "", "model_file": "", "n_params": None,
-                  "model_size": None, "build_info": ""}
+                  "model_size": None, "build_info": "", "chat_template_caps": {},
+                  "backend_capabilities": normalize_backend_capabilities(provider, None, b_cfg.get("capabilities"))}
     # /health
     try:
         req = urllib.request.Request(root + "/health", headers=headers)
@@ -428,6 +907,12 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0) ->
             mp = str(props.get("model_path") or "").replace("\\", "/")
             info["model_file"] = os.path.basename(mp) if mp else ""
             info["build_info"] = str(props.get("build_info") or "")[:120]
+            ct_caps = props.get("chat_template_caps")
+            if isinstance(ct_caps, dict):
+                info["chat_template_caps"] = dict(ct_caps)
+                info["backend_capabilities"] = normalize_backend_capabilities(
+                    provider, ct_caps, b_cfg.get("capabilities")
+                )
     except Exception:  # noqa: BLE001
         pass
     return info
@@ -454,8 +939,16 @@ def default_config() -> dict:
             "auto_resume_rounds": 3,
             "max_total_steps": 0,  # 0 = tier budget * (1 + auto_resume_rounds)
         },
-        "think": "high",
+        "think": "auto",
         "allow_think_override": True,
+        "think_policy": {
+            "floor": "low",                # auto routing never drops below this
+            "ceiling": "high",             # ... nor climbs above this (unless directive pins)
+            "task_reasoning_budget": 0,    # est. reasoning tokens/task, 0 = unlimited
+            "kv_switch_max_tokens": 1800,  # lock native effort above this prompt size to preserve KV cache
+            "explore_rate": 0.0,           # optional low-risk exploration rate for learning
+            "learn": True,                 # log think decisions & adapt from episode rewards
+        },
         "temperature": 0.6,
         "top_p": 0.95,
         "top_k": 20,
@@ -549,6 +1042,21 @@ def default_config() -> dict:
             "export_csv": True,
             "log_llm_calls": True,
         },
+        "finetune": {
+            "enabled": True,
+            "dir": "",                     # empty = <metrics_dir>/finetune
+            "collect_sft": True,
+            "collect_dpo": True,
+            "collect_grpo": True,
+            "max_obs_chars": 8000,
+        },
+        "backend": {
+            "provider": "llama.cpp",       # llama.cpp | openai-compat | custom
+            "api_base": "",                # optional override for top-level api_base
+            "protocol": "openai-chat",     # reserved for future native/custom protocols
+            "module_path": "",             # for provider=custom: path/to/backend.py[:factory]
+            "capabilities": {},            # optional explicit capability overrides
+        },
         "remote": {},
         "mcp_servers": {},
         "a2a": {},
@@ -609,6 +1117,15 @@ def load_config(config_path: str | None = None, workspace: str | None = None,
             cfg[key] = os.path.normpath(os.path.expanduser(str(cfg[key])))
     if isinstance(cfg.get("metrics"), dict) and cfg["metrics"].get("dir"):
         cfg["metrics"]["dir"] = os.path.normpath(os.path.expanduser(str(cfg["metrics"]["dir"])))
+    if isinstance(cfg.get("finetune"), dict) and cfg["finetune"].get("dir"):
+        cfg["finetune"]["dir"] = os.path.normpath(os.path.expanduser(str(cfg["finetune"]["dir"])))
+    if isinstance(cfg.get("backend"), dict) and cfg["backend"].get("module_path"):
+        mp = str(cfg["backend"]["module_path"])
+        if ":" in mp and not (len(mp) >= 2 and mp[1] == ":" and mp.count(":") == 1):
+            p_part, attr = mp.rsplit(":", 1)
+            cfg["backend"]["module_path"] = os.path.normpath(os.path.expanduser(p_part)) + ":" + attr
+        else:
+            cfg["backend"]["module_path"] = os.path.normpath(os.path.expanduser(mp))
     os.makedirs(cfg["write_root"], exist_ok=True)
     return cfg
 
@@ -758,7 +1275,10 @@ def compute_context_budgets(cfg: dict, think: str, detected_n_ctx: int | None = 
     """Scale masking/compaction/output budgets safely to the actual n_ctx."""
     ctx_cfg = cfg.get("context") or {}
     n_ctx = int(ctx_cfg.get("n_ctx") or 0) or detected_n_ctx or DEFAULT_N_CTX
-    preset_enable, preset_budget, preset_max = THINK_PRESETS.get(think, THINK_PRESETS["high"])
+    eff_think = normalize_think(think, "high")
+    if eff_think == "auto":
+        eff_think = "high"
+    preset_enable, preset_budget, preset_max = THINK_PRESETS.get(eff_think, THINK_PRESETS["high"])
     # Never let max_tokens consume more than 25% of smaller context windows.
     max_tokens = min(preset_max, max(1024, n_ctx // 4)) if n_ctx < 49152 else preset_max
     reasoning_budget = min(preset_budget, max(512, int(max_tokens * 0.7))) if preset_enable else 0
@@ -2976,35 +3496,183 @@ SUBAGENT_DELEGATE_TOOL = _tool(
 )
 
 
+# ---------- Pluggable Inference Backends ----------
+class InferenceBackend:
+    """Abstract adapter interface decoupling the harness loop from llama.cpp.
+
+    Custom backends only need to subclass this and implement `chat_completion`
+    (and optionally `probe` / `capabilities`).
+    """
+
+    provider = "custom"
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+
+    def capabilities(self) -> dict:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        return normalize_backend_capabilities(self.provider, None, b_cfg.get("capabilities"))
+
+    def probe(self, timeout: float = 4.0) -> dict:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        api_url = str(b_cfg.get("api_base") or self.cfg.get("api_base") or DEFAULT_API)
+        return probe_llama_server(api_url, _resolve_api_key(self.cfg), timeout=timeout, backend_cfg=b_cfg)
+
+    def chat_completion(self, budgets: dict, model: str, messages: list[dict],
+                        tools: bool = True, tool_schemas: list[dict] | None = None,
+                        temperature: float | None = None) -> dict:
+        raise NotImplementedError
+
+
+class LlamaCppBackend(InferenceBackend):
+    """Default OpenAI-compatible HTTP backend tailored for llama.cpp / Qwen4."""
+
+    provider = "llama.cpp"
+
+    def capabilities(self) -> dict:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        return normalize_backend_capabilities("llama.cpp", None, b_cfg.get("capabilities"))
+
+    def chat_completion(self, budgets: dict, model: str, messages: list[dict],
+                        tools: bool = True, tool_schemas: list[dict] | None = None,
+                        temperature: float | None = None) -> dict:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        v1_base, _ = _normalize_api(str(b_cfg.get("api_base") or self.cfg.get("api_base") or DEFAULT_API))
+        api_key = _resolve_api_key(self.cfg)
+        caps = budgets.get("backend_capabilities") if isinstance(budgets.get("backend_capabilities"), dict) else self.capabilities()
+        payload: dict = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": budgets["max_tokens"],
+            "temperature": float(self.cfg.get("temperature", 0.6) if temperature is None else temperature),
+            "top_p": float(self.cfg.get("top_p", 0.95)),
+        }
+        if caps.get("supports_top_k", True):
+            payload["top_k"] = int(self.cfg.get("top_k", 20))
+        if caps.get("supports_thinking_toggle", True):
+            ct_kw: dict = {"enable_thinking": bool(budgets.get("enable_thinking", True))}
+            eff = budgets.get("reasoning_effort")
+            if ct_kw["enable_thinking"] and eff and caps.get("supports_reasoning_effort"):
+                allowed = [str(x).lower() for x in (caps.get("reasoning_effort_levels") or [])]
+                if not allowed or str(eff).lower() in allowed:
+                    ct_kw["reasoning_effort"] = eff
+            payload["chat_template_kwargs"] = ct_kw
+        if (budgets.get("enable_thinking")
+                and int(budgets.get("reasoning_budget") or 0) > 0
+                and caps.get("supports_per_request_thinking_budget", False)):
+            payload["reasoning_budget"] = int(budgets["reasoning_budget"])
+        if tools and tool_schemas:
+            payload["tools"] = tool_schemas
+            payload["tool_choice"] = "auto"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            v1_base + "/chat/completions", data=json.dumps(payload).encode(),
+            method="POST", headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=int(self.cfg.get("timeout_s", 600))) as r:
+            return normalize_chat_response(json.loads(r.read()))
+
+
+class OpenAICompatBackend(InferenceBackend):
+    """Generic OpenAI-compatible backend (vLLM / SGLang / custom API gateway)."""
+
+    provider = "openai-compat"
+
+    def capabilities(self) -> dict:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        return normalize_backend_capabilities("openai-compat", None, b_cfg.get("capabilities"))
+
+    def chat_completion(self, budgets: dict, model: str, messages: list[dict],
+                        tools: bool = True, tool_schemas: list[dict] | None = None,
+                        temperature: float | None = None) -> dict:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        v1_base, _ = _normalize_api(str(b_cfg.get("api_base") or self.cfg.get("api_base") or DEFAULT_API))
+        api_key = _resolve_api_key(self.cfg)
+        caps = budgets.get("backend_capabilities") if isinstance(budgets.get("backend_capabilities"), dict) else self.capabilities()
+        payload: dict = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": budgets["max_tokens"],
+            "temperature": float(self.cfg.get("temperature", 0.6) if temperature is None else temperature),
+            "top_p": float(self.cfg.get("top_p", 0.95)),
+        }
+        if caps.get("supports_top_k", False):
+            payload["top_k"] = int(self.cfg.get("top_k", 20))
+        eff = budgets.get("reasoning_effort")
+        if budgets.get("enable_thinking") and eff and caps.get("supports_reasoning_effort"):
+            payload["reasoning_effort"] = eff
+        if tools and tool_schemas:
+            payload["tools"] = tool_schemas
+            payload["tool_choice"] = "auto"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            v1_base + "/chat/completions", data=json.dumps(payload).encode(),
+            method="POST", headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=int(self.cfg.get("timeout_s", 600))) as r:
+            return normalize_chat_response(json.loads(r.read()))
+
+
+_BACKEND_REGISTRY: dict[str, type[InferenceBackend] | object] = {
+    "llama.cpp": LlamaCppBackend,
+    "openai-compat": OpenAICompatBackend,
+    "openai": OpenAICompatBackend,
+}
+
+
+def register_backend(name: str, backend_cls_or_factory) -> None:
+    """Register an in-process custom InferenceBackend implementation."""
+    _BACKEND_REGISTRY[str(name or "").strip().lower()] = backend_cls_or_factory
+
+
+def load_custom_backend(module_path: str, cfg: dict) -> InferenceBackend:
+    """Load a custom backend from `path/to/file.py` or `path/to/file.py:factory`."""
+    raw = str(module_path or "").strip()
+    if not raw:
+        raise ValueError("backend.module_path is required when backend.provider='custom'")
+    attr = "create_backend"
+    if ":" in raw and not (len(raw) >= 2 and raw[1] == ":" and raw.count(":") == 1):
+        path_part, attr = raw.rsplit(":", 1)
+    else:
+        path_part = raw
+    full_path = os.path.abspath(os.path.expanduser(path_part))
+    if not os.path.isfile(full_path):
+        raise FileNotFoundError(f"custom backend module not found: {full_path}")
+    mod_name = "qh_custom_backend_" + hashlib.sha1(full_path.encode("utf-8", "replace")).hexdigest()[:10]
+    spec = importlib.util.spec_from_file_location(mod_name, full_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load custom backend module: {full_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    target = getattr(mod, attr, None)
+    if target is None:
+        raise AttributeError(f"custom backend {full_path} missing '{attr}' factory/class")
+    return target(cfg)
+
+
+def get_inference_backend(cfg: dict) -> InferenceBackend:
+    b_cfg = cfg.get("backend") if isinstance(cfg.get("backend"), dict) else {}
+    provider = str(b_cfg.get("provider") or "llama.cpp").strip().lower() or "llama.cpp"
+    if provider == "custom":
+        return load_custom_backend(str(b_cfg.get("module_path") or ""), cfg)
+    cls = _BACKEND_REGISTRY.get(provider)
+    if cls is None:
+        raise ValueError(f"unknown backend provider: {provider}")
+    return cls(cfg)
+
+
 # ---------- LLM API ----------
 def chat_completion(cfg: dict, budgets: dict, model: str, messages: list[dict],
                     tools: bool = True, tool_schemas: list[dict] | None = None,
                     temperature: float | None = None) -> dict:
-    v1_base, _ = _normalize_api(cfg.get("api_base") or DEFAULT_API)
-    api_key = _resolve_api_key(cfg)
-    payload: dict = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": budgets["max_tokens"],
-        "temperature": float(cfg.get("temperature", 0.6) if temperature is None else temperature),
-        "top_p": float(cfg.get("top_p", 0.95)),
-        "top_k": int(cfg.get("top_k", 20)),
-        "chat_template_kwargs": {"enable_thinking": budgets["enable_thinking"]},
-    }
-    if budgets["enable_thinking"] and budgets["reasoning_budget"] > 0:
-        payload["reasoning_budget"] = budgets["reasoning_budget"]
-    if tools and tool_schemas:
-        payload["tools"] = tool_schemas
-        payload["tool_choice"] = "auto"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(
-        v1_base + "/chat/completions", data=json.dumps(payload).encode(),
-        method="POST", headers=headers,
+    return get_inference_backend(cfg).chat_completion(
+        budgets, model, messages, tools=tools, tool_schemas=tool_schemas,
+        temperature=temperature,
     )
-    with urllib.request.urlopen(req, timeout=int(cfg.get("timeout_s", 600))) as r:
-        return json.loads(r.read())
 
 
 _TOOL_PARSE_ERR_HINTS = (
@@ -3443,6 +4111,7 @@ def save_checkpoint(h: Harness, task_id, title: str, step: int,
         "last_prompt_tokens": int(rt.get("last_prompt_tokens") or 0),
         "last_sent_chars": int(rt.get("last_sent_chars") or 0),
         "chars_per_tok": float(rt.get("chars_per_tok") or CHARS_PER_TOKEN),
+        "think_router": rt.get("think_router") or {},
         "summary": _redact(str(messages[-1].get("content") or "")[:1000]) if messages else "",
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
@@ -3633,12 +4302,24 @@ def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
     configured_model = (cfg.get("model") or "auto").strip()
     configured_ctx = int((cfg.get("context") or {}).get("n_ctx") or 0)
     sub_cfg = cfg.get("subagents") if isinstance(cfg.get("subagents"), dict) else {}
+    b_cfg = cfg.get("backend") if isinstance(cfg.get("backend"), dict) else {}
+    provider = str(b_cfg.get("provider") or "llama.cpp")
     detected_ctx = None
     detected_slots = 1
     model_meta = {"model_ftype": "", "model_file": "", "n_params": None,
                   "model_size": None, "build_info": ""}
+    backend_caps = normalize_backend_capabilities(provider, None, b_cfg.get("capabilities"))
     if configured_model == "auto" or configured_ctx == 0:
-        info = probe_llama_server(cfg.get("api_base") or DEFAULT_API, _resolve_api_key(cfg))
+        if provider == "custom":
+            try:
+                info = get_inference_backend(cfg).probe()
+            except Exception:  # noqa: BLE001
+                info = {}
+        else:
+            info = probe_llama_server(
+                str(b_cfg.get("api_base") or cfg.get("api_base") or DEFAULT_API),
+                _resolve_api_key(cfg),
+            )
         if configured_model == "auto":
             configured_model = info.get("model") or "qwen"
         detected_ctx = info.get("n_ctx")
@@ -3650,12 +4331,17 @@ def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
             "model_size": info.get("model_size"),
             "build_info": str(info.get("build_info") or ""),
         }
+        if isinstance(info.get("backend_capabilities"), dict):
+            backend_caps = dict(info["backend_capabilities"])
+        elif isinstance(info.get("chat_template_caps"), dict):
+            backend_caps = normalize_backend_capabilities(provider, info["chat_template_caps"], b_cfg.get("capabilities"))
     if not cfg.get("allow_think_override", True):
-        think = str(cfg.get("think") or "high")
+        think = normalize_think(cfg.get("think") or "auto")
     budgets = compute_context_budgets(cfg, think, detected_n_ctx=detected_ctx)
     cfg_slots = int(sub_cfg.get("total_slots") or 0)
     budgets["total_slots"] = cfg_slots if cfg_slots > 0 else detected_slots
     budgets["model_meta"] = model_meta
+    budgets["backend_capabilities"] = backend_caps
     return configured_model, budgets
 
 
@@ -7709,6 +8395,7 @@ def record_agent_run_metrics(
     auto_resumes: int, is_adversarial: bool, state_label: str, phase: str,
     reward: float, rl_tactic: str, rsi_gen: int, step: int,
     chars_per_tok: float, answer: str,
+    think_state: dict | None = None,
 ) -> dict | None:
     if getattr(h, "_is_subagent", False) or getattr(h, "_quiet_io", False) or phase == "cancelled":
         return None
@@ -7758,7 +8445,10 @@ def record_agent_run_metrics(
         "build_info": str(meta.get("build_info") or ""),
         "n_ctx": n_ctx,
         "total_slots": int(budgets.get("total_slots") or 1),
+        "backend": str(((cfg.get("backend") or {}).get("provider") if isinstance(cfg.get("backend"), dict) else "") or "llama.cpp"),
         "think": chosen_think,
+        "think_anchor": str((think_state or {}).get("anchor_level") or ""),
+        "think_counts": dict((think_state or {}).get("counts") or {}),
         "temperature": float(cfg.get("temperature", 0.6)),
         "top_p": float(cfg.get("top_p", 0.95)),
         "top_k": int(cfg.get("top_k", 20)),
@@ -7853,6 +8543,358 @@ def record_agent_run_metrics(
     return rec
 
 
+# ---------- Fine-Tuning Dataset Collector & Exporter ----------
+def resolve_finetune_dir(cfg: dict, state_dir: str) -> str:
+    ft_cfg = cfg.get("finetune") if isinstance(cfg.get("finetune"), dict) else {}
+    raw = str(ft_cfg.get("dir") or "").strip()
+    if raw:
+        exp = os.path.expanduser(raw)
+        if not os.path.isabs(exp):
+            exp = os.path.join(cfg.get("write_root") or os.getcwd(), exp)
+        return os.path.normpath(exp)
+    return os.path.join(resolve_metrics_dir(cfg, state_dir), "finetune")
+
+
+def _clean_ft_messages(msgs: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for m in msgs or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        item: dict = {"role": role}
+        if m.get("content") is not None:
+            item["content"] = m.get("content")
+        elif role == "assistant":
+            item["content"] = ""
+        if role == "assistant":
+            if m.get("reasoning_content"):
+                item["reasoning_content"] = str(m["reasoning_content"])
+            if m.get("tool_calls"):
+                item["tool_calls"] = m["tool_calls"]
+        elif role == "tool":
+            if m.get("tool_call_id"):
+                item["tool_call_id"] = str(m["tool_call_id"])
+            if m.get("name"):
+                item["name"] = str(m["name"])
+        out.append(item)
+    return out
+
+
+def _classify_finetune_tier(phase: str, reward: float, h: Harness) -> str:
+    st = h.stats or {}
+    if phase == "completed" and reward >= 0.45 and int(st.get("parse_failures") or 0) == 0:
+        return "gold"
+    if phase == "completed" and reward >= 0.15:
+        return "silver"
+    return "rejected"
+
+
+def _infer_skill_tags(step_tier: str, is_adversarial: bool, h: Harness,
+                      dpo_pairs: list[dict]) -> list[str]:
+    tags: set[str] = {str(step_tier or "standard")}
+    if is_adversarial:
+        tags.add("adversarial")
+    tc = (h.stats or {}).get("tool_counts") or {}
+    for name in tc:
+        if name in ("edit_file", "write_file", "remote_edit", "remote_write"):
+            tags.add("code_edit")
+        elif name in ("git", "git_commit"):
+            tags.add("git")
+        elif name in ("web_search", "web_browse"):
+            tags.add("web")
+        elif name == "delegate_subtasks":
+            tags.add("subagents")
+        elif name == "memory_search":
+            tags.add("memory")
+    if int((h.stats or {}).get("gate_rejections") or 0) > 0:
+        tags.add("gate_recovery")
+    if int((h.stats or {}).get("critic_revisions") or 0) > 0:
+        tags.add("critic_recovery")
+    if dpo_pairs:
+        tags.add("has_dpo")
+    return sorted(tags)
+
+
+def _openai_to_sharegpt(rec: dict, include_reasoning: bool = True) -> dict:
+    """Convert an OpenAI-format trajectory record to LLaMA-Factory ShareGPT format."""
+    convs: list[dict] = []
+    system_txt = ""
+    for m in rec.get("messages") or []:
+        role = m.get("role")
+        if role == "system":
+            system_txt = str(m.get("content") or "") if not system_txt else (system_txt + "\n" + str(m.get("content") or ""))
+            continue
+        if role == "user":
+            convs.append({"from": "human", "value": str(m.get("content") or "")})
+        elif role == "assistant":
+            rc = str(m.get("reasoning_content") or "").strip()
+            ct = str(m.get("content") or "")
+            tcs = m.get("tool_calls") or []
+            if tcs:
+                if include_reasoning and rc:
+                    convs.append({"from": "gpt", "value": f"<think>\n{rc}\n</think>\n{ct}".strip()})
+                elif ct:
+                    convs.append({"from": "gpt", "value": ct})
+                for tc in tcs:
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            args_obj = json.loads(raw_args)
+                        except ValueError:
+                            args_obj = raw_args
+                    else:
+                        args_obj = raw_args
+                    convs.append({
+                        "from": "function_call",
+                        "value": json.dumps({"name": fn.get("name", ""), "arguments": args_obj}, ensure_ascii=False),
+                    })
+            else:
+                val = f"<think>\n{rc}\n</think>\n{ct}".strip() if (include_reasoning and rc) else ct
+                convs.append({"from": "gpt", "value": val})
+        elif role == "tool":
+            convs.append({"from": "observation", "value": str(m.get("content") or "")})
+    return {
+        "system": system_txt,
+        "tools": json.dumps(rec.get("tools") or [], ensure_ascii=False),
+        "conversations": convs,
+    }
+
+
+def record_finetune_dataset(
+    h: Harness, cfg: dict, model: str, budgets: dict, task: str, task_id,
+    step_tier: str, is_adversarial: bool, q_mode: str, phase: str, reward: float,
+    think_state: dict, tool_schemas: list[dict], ft_turns: list[dict],
+    ft_dpo_pairs: list[dict], ft_step_meta: list[dict],
+    resumed: bool = False,
+) -> dict | None:
+    if getattr(h, "_is_subagent", False) or getattr(h, "_quiet_io", False) or phase == "cancelled":
+        return None
+    ft_cfg = cfg.get("finetune") if isinstance(cfg.get("finetune"), dict) else {}
+    if not bool(ft_cfg.get("enabled", True)):
+        return None
+    ft_dir = resolve_finetune_dir(cfg, h.state_dir)
+    os.makedirs(ft_dir, exist_ok=True)
+    meta = budgets.get("model_meta") if isinstance(budgets.get("model_meta"), dict) else {}
+    norm_task = re.sub(r"\s+", " ", str(task or "").strip().lower())
+    task_hash = hashlib.sha1(norm_task.encode("utf-8", "replace")).hexdigest()[:12]
+    ts_str = time.strftime("%Y-%m-%dT%H:%M:%S")
+    run_id = f"{int(time.time() * 1000)}-{task_hash}"
+    q_tier = _classify_finetune_tier(phase, reward, h)
+    tags = _infer_skill_tags(step_tier, is_adversarial, h, ft_dpo_pairs)
+    clean_msgs = _redact_obj(_clean_ft_messages(ft_turns))
+    clean_tools = _redact_obj(tool_schemas or [])
+    written = {"sft": 0, "dpo": 0, "grpo": 0, "quality_tier": q_tier, "dir": ft_dir}
+
+    if bool(ft_cfg.get("collect_sft", True)) and len(clean_msgs) >= 3:
+        sft_rec = {
+            "schema": 1,
+            "run_id": run_id,
+            "ts": ts_str,
+            "task_id": task_id,
+            "task_hash": task_hash,
+            "model": str(model or ""),
+            "model_ftype": str(meta.get("model_ftype") or ""),
+            "backend": str(((cfg.get("backend") or {}).get("provider") if isinstance(cfg.get("backend"), dict) else "") or "llama.cpp"),
+            "step_tier": step_tier,
+            "adversarial": bool(is_adversarial),
+            "quality_mode": q_mode,
+            "phase": phase,
+            "completed": phase == "completed",
+            "resumed": bool(resumed),
+            "reward": round(float(reward), 4),
+            "quality_tier": q_tier,
+            "skill_tags": tags,
+            "think": dict(think_state or {}),
+            "tools": clean_tools,
+            "messages": clean_msgs,
+            "step_meta": ft_step_meta,
+        }
+        try:
+            with open(os.path.join(ft_dir, "trajectories_sft.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(sft_rec, ensure_ascii=False) + "\n")
+            written["sft"] = 1
+        except OSError:
+            pass
+
+    if bool(ft_cfg.get("collect_dpo", True)) and ft_dpo_pairs:
+        dpo_path = os.path.join(ft_dir, "preference_dpo.jsonl")
+        try:
+            with open(dpo_path, "a", encoding="utf-8") as f:
+                for p in ft_dpo_pairs:
+                    rec = _redact_obj({
+                        "schema": 1,
+                        "run_id": run_id,
+                        "ts": ts_str,
+                        "task_hash": task_hash,
+                        "model": str(model or ""),
+                        "pair_kind": str(p.get("pair_kind") or "recovery"),
+                        "tools": clean_tools,
+                        "prompt": _clean_ft_messages(p.get("prompt") or []),
+                        "chosen": _clean_ft_messages([p.get("chosen") or {}])[0],
+                        "rejected": _clean_ft_messages([p.get("rejected") or {}])[0],
+                        "reward": round(float(reward), 4),
+                    })
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    written["dpo"] += 1
+        except OSError:
+            pass
+
+    if bool(ft_cfg.get("collect_grpo", True)) and len(clean_msgs) >= 2:
+        grpo_path = os.path.join(ft_dir, "grpo_prompts.jsonl")
+        existing = _read_jsonl_safe(grpo_path)
+        by_hash = {str(r.get("task_hash") or ""): r for r in existing if r.get("task_hash")}
+        verifs = [str(v)[:240] for v in (h.scratch.get("verifications") or [])[:12]]
+        if task_hash in by_hash:
+            row = by_hash[task_hash]
+            row["runs_seen"] = int(row.get("runs_seen") or 1) + 1
+            if float(reward) > float(row.get("best_reward") if row.get("best_reward") is not None else -9.0):
+                row["best_reward"] = round(float(reward), 4)
+                if verifs:
+                    row["reference_verifications"] = _redact_obj(verifs)
+            row["updated_at"] = ts_str
+        else:
+            init_prompt = [m for m in clean_msgs[:2] if m.get("role") in ("system", "user")]
+            by_hash[task_hash] = _redact_obj({
+                "schema": 1,
+                "task_hash": task_hash,
+                "ts": ts_str,
+                "updated_at": ts_str,
+                "step_tier": step_tier,
+                "adversarial": bool(is_adversarial),
+                "prompt": init_prompt,
+                "tools": clean_tools,
+                "reference_verifications": verifs,
+                "best_reward": round(float(reward), 4),
+                "runs_seen": 1,
+            })
+        try:
+            atomic_write(grpo_path, "\n".join(json.dumps(v, ensure_ascii=False) for v in by_hash.values()) + "\n")
+            written["grpo"] = 1
+        except OSError:
+            pass
+    return written
+
+
+def dataset_summary(ft_dir: str) -> dict:
+    sft_rows = _read_jsonl_safe(os.path.join(ft_dir, "trajectories_sft.jsonl"))
+    dpo_rows = _read_jsonl_safe(os.path.join(ft_dir, "preference_dpo.jsonl"))
+    grpo_rows = _read_jsonl_safe(os.path.join(ft_dir, "grpo_prompts.jsonl"))
+    gold = sum(1 for r in sft_rows if r.get("quality_tier") == "gold")
+    silver = sum(1 for r in sft_rows if r.get("quality_tier") == "silver")
+    rej = sum(1 for r in sft_rows if r.get("quality_tier") == "rejected")
+    return {
+        "dir": ft_dir,
+        "sft_total": len(sft_rows),
+        "sft_gold": gold,
+        "sft_silver": silver,
+        "sft_rejected": rej,
+        "dpo_pairs": len(dpo_rows),
+        "grpo_prompts": len(grpo_rows),
+    }
+
+
+def export_finetune_dataset(
+    ft_dir: str, out_dir: str, fmt: str = "all", min_reward: float = 0.35,
+    only_completed: bool = True, only_gold: bool = False,
+    include_reasoning: bool = True,
+) -> dict:
+    """Export collected trajectories into Unsloth/TRL OpenAI, LLaMA-Factory
+    ShareGPT (+ dataset_info.json), DPO, and GRPO training files."""
+    os.makedirs(out_dir, exist_ok=True)
+    sft_rows = _read_jsonl_safe(os.path.join(ft_dir, "trajectories_sft.jsonl"))
+    dpo_rows = _read_jsonl_safe(os.path.join(ft_dir, "preference_dpo.jsonl"))
+    grpo_rows = _read_jsonl_safe(os.path.join(ft_dir, "grpo_prompts.jsonl"))
+    kept_sft = []
+    for r in sft_rows:
+        if only_completed and not r.get("completed"):
+            continue
+        if only_gold and r.get("quality_tier") != "gold":
+            continue
+        if float(r.get("reward") or 0.0) < float(min_reward):
+            continue
+        kept_sft.append(r)
+
+    manifest: dict = {"source_dir": ft_dir, "out_dir": out_dir, "format": fmt,
+                      "min_reward": float(min_reward), "only_gold": bool(only_gold),
+                      "include_reasoning": bool(include_reasoning), "files": {}, "counts": {}}
+    ds_info: dict = {}
+
+    if fmt in ("all", "openai-sft"):
+        p = os.path.join(out_dir, "sft_openai.jsonl")
+        with open(p, "w", encoding="utf-8") as f:
+            for r in kept_sft:
+                msgs = r.get("messages") or []
+                if not include_reasoning:
+                    msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in msgs]
+                f.write(json.dumps({"messages": msgs, "tools": r.get("tools") or []}, ensure_ascii=False) + "\n")
+        manifest["files"]["sft_openai"] = p
+        manifest["counts"]["sft_openai"] = len(kept_sft)
+
+    if fmt in ("all", "sharegpt"):
+        p = os.path.join(out_dir, "sft_sharegpt.jsonl")
+        with open(p, "w", encoding="utf-8") as f:
+            for r in kept_sft:
+                f.write(json.dumps(_openai_to_sharegpt(r, include_reasoning=include_reasoning), ensure_ascii=False) + "\n")
+        manifest["files"]["sft_sharegpt"] = p
+        manifest["counts"]["sft_sharegpt"] = len(kept_sft)
+        ds_info["qwen_harness_sft"] = {
+            "file_name": "sft_sharegpt.jsonl",
+            "formatting": "sharegpt",
+            "columns": {"messages": "conversations", "system": "system", "tools": "tools"},
+            "tags": {
+                "role_tag": "from",
+                "content_tag": "value",
+                "user_tag": "human",
+                "assistant_tag": "gpt",
+                "function_tag": "function_call",
+                "observation_tag": "observation",
+            },
+        }
+
+    if fmt in ("all", "dpo"):
+        p = os.path.join(out_dir, "dpo_preferences.jsonl")
+        with open(p, "w", encoding="utf-8") as f:
+            for r in dpo_rows:
+                ch = dict(r.get("chosen") or {})
+                rj = dict(r.get("rejected") or {})
+                if not include_reasoning:
+                    ch.pop("reasoning_content", None)
+                    rj.pop("reasoning_content", None)
+                f.write(json.dumps({
+                    "pair_kind": r.get("pair_kind"),
+                    "prompt": r.get("prompt") or [],
+                    "chosen": [ch],
+                    "rejected": [rj],
+                    "tools": r.get("tools") or [],
+                    "reward": r.get("reward"),
+                }, ensure_ascii=False) + "\n")
+        manifest["files"]["dpo"] = p
+        manifest["counts"]["dpo"] = len(dpo_rows)
+        ds_info["qwen_harness_dpo"] = {
+            "file_name": "dpo_preferences.jsonl",
+            "ranking": True,
+            "formatting": "sharegpt",
+            "columns": {"messages": "prompt", "chosen": "chosen", "rejected": "rejected"},
+        }
+
+    if fmt in ("all", "grpo"):
+        p = os.path.join(out_dir, "grpo_prompts.jsonl")
+        with open(p, "w", encoding="utf-8") as f:
+            for r in grpo_rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        manifest["files"]["grpo"] = p
+        manifest["counts"]["grpo"] = len(grpo_rows)
+
+    if ds_info:
+        info_p = os.path.join(out_dir, "dataset_info.json")
+        atomic_write(info_p, json.dumps(ds_info, ensure_ascii=False, indent=2))
+        manifest["files"]["dataset_info"] = info_p
+
+    atomic_write(os.path.join(out_dir, "manifest.json"), json.dumps(manifest, ensure_ascii=False, indent=2))
+    return manifest
+
+
 # ---------- Main Agent Loop ----------
 def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
               context: str = "", harness: Harness | None = None, header: str = "",
@@ -7881,14 +8923,22 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         h._is_subagent = True
         h._quiet_io = True
     is_adversarial = False if is_subagent else is_adversarial_task(task, cfg, override=adversarial)
-    chosen_think = str(think or cfg.get("think") or "high")
+    # Think precedence: config lock > upper-agent directive in task body >
+    # caller argument > config default ("auto" enables KV-safe ThinkRouter).
+    directive = {} if is_subagent else parse_think_directive(task)
+    chosen_think = normalize_think(
+        directive.get("think") or think or cfg.get("think") or "auto")
     if not cfg.get("allow_think_override", True):
-        chosen_think = str(cfg.get("think") or "high")
+        chosen_think = normalize_think(cfg.get("think") or "auto")
+        directive = {}
     if _subagent_override and _subagent_override.get("budgets"):
         model = str(_subagent_override.get("model") or cfg.get("model") or "qwen")
         budgets = dict(_subagent_override["budgets"])
     else:
-        model, budgets = _select_model_and_budgets(cfg, chosen_think)
+        # Compute context thresholds at "high" so per-call routing never shrinks
+        # the usable prompt window mid-task.
+        model, budgets = _select_model_and_budgets(
+            cfg, "high" if chosen_think == "auto" else chosen_think)
     h._total_slots = int(budgets.get("total_slots", 1) or 1)
     h._n_ctx = int(budgets.get("n_ctx", DEFAULT_N_CTX) or DEFAULT_N_CTX)
     h._started = time.time()
@@ -7950,6 +9000,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     resumed_mode = None
     restored_segment_end = 0
     restored_baseline: tuple[int, int, int] | None = None
+    restored_think_state: dict | None = None
     load_ckpt_path = None
     if task_id:
         candidates = [h.checkpoint_path]
@@ -7995,6 +9046,8 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 # trajectory and legacy summary alike) so restarts cannot
                 # reset the round counter and extend forever.
                 auto_resumes = int(old.get("auto_resumes") or 0)
+                if isinstance(old.get("think_router"), dict):
+                    restored_think_state = old["think_router"]
                 restored_segment_end = int(old.get("segment_end") or 0)
                 _bl = old.get("segment_baseline")
                 if isinstance(_bl, list) and len(_bl) == 3:
@@ -8049,6 +9102,29 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     h.stats["auto_resumes"] = auto_resumes
     segment_baseline = restored_baseline or progress_snapshot(h)
     executed_step = start_step
+    backend_caps = budgets.get("backend_capabilities") if isinstance(budgets.get("backend_capabilities"), dict) else {}
+    think_router = ThinkRouter(
+        cfg, "med" if is_subagent else chosen_think,
+        floor=str(directive.get("think_floor") or ""),
+        ceiling=str(directive.get("think_ceiling") or ""),
+        budget=int(directive.get("think_budget") or 0),
+        state_dir=h.state_dir, learn=not is_subagent, task_id=task_id,
+        backend_caps=backend_caps,
+    )
+    think_router.restore(restored_think_state)
+    boost_next = ""
+    success_streak = 0
+    last_tool_names: list[str] = []
+    ft_cfg = cfg.get("finetune") if isinstance(cfg.get("finetune"), dict) else {}
+    ft_on = (not is_subagent) and bool(ft_cfg.get("enabled", True))
+    ft_max_obs = max(500, int(ft_cfg.get("max_obs_chars", 8000) or 8000))
+    ft_turns: list[dict] = []
+    ft_dpo_pairs: list[dict] = []
+    ft_step_meta: list[dict] = []
+    _ft_pending_parse: dict | None = None
+    _ft_pending_error: dict | None = None
+    _ft_pending_gate: dict | None = None
+    _ft_pending_critic: dict | None = None
 
     roots_str = ", ".join(f"{k}={v}" for k, v in h.roots.items())
     extra_sys = (cfg.get("system_prompt_append") or "").strip()
@@ -8106,6 +9182,8 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             {"role": "system", "content": sys_content},
             {"role": "user", "content": (f"[Context]\n{context}\n\n" if context else "") + task + resume},
         ]
+    if ft_on:
+        ft_turns = _clean_ft_messages(messages)
     if not getattr(h, "_quiet_io", False):
         try:
             atomic_write(h.live_path, header or f"# qwen-llama-harness v{VERSION} model={model} think={chosen_think} n_ctx={budgets['n_ctx']}\n")
@@ -8118,6 +9196,9 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         phase="resumed" if resumed_mode else "thinking",
         step=start_step, max_steps=max_steps, model=model,
         step_tier=step_tier, segment_budget=segment_budget,
+        think_mode=think_router.mode, think_level=think_router.last_level,
+        think_anchor=think_router.anchor_level, think_pace=think_router.last_pace,
+        think_reason=think_router.last_reason,
         auto_resumes=auto_resumes, auto_resume_limit=auto_resume_limit,
         n_ctx=budgets["n_ctx"], started_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
         recent_tools=[], error=None,
@@ -8133,12 +9214,15 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             "evidence_total": h._evidence_total, "work_total": h._work_total,
             "empty_retries": empty_retries, "last_prompt_tokens": last_prompt_tokens,
             "last_sent_chars": last_sent_chars, "chars_per_tok": chars_per_tok,
+            "think_router": think_router.state(),
         }
 
     def _finish(state_label: str, phase: str, answer: str, step: int) -> tuple[str, dict]:
         nonlocal rsi_gen
         is_cancelled = phase == "cancelled"
         reward = 0.0 if is_cancelled else compute_episode_reward(phase, state_label, h.stats, step, max_total_steps)
+        if not is_subagent and not is_cancelled:
+            think_router.finish_episode(tier=step_tier, reward=reward, phase=phase)
         if learning_on and not is_cancelled:
             try:
                 update_rl_policy(h.state_dir, rl_ctx, rl_tactic, reward)
@@ -8180,10 +9264,20 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     h, cfg, budgets, model, chosen_think, q_mode, task, task_id,
                     step_tier, segment_budget, auto_resumes, is_adversarial,
                     state_label, phase, reward, rl_tactic, rsi_gen, step,
-                    chars_per_tok, answer,
+                    chars_per_tok, answer, think_state=think_router.state(),
                 )
             except Exception as e:  # noqa: BLE001
                 h.log(f"metrics record error: {e}")
+            if ft_on:
+                try:
+                    record_finetune_dataset(
+                        h, cfg, model, budgets, task, task_id, step_tier,
+                        is_adversarial, q_mode, phase, reward,
+                        think_router.state(), tool_schemas, ft_turns,
+                        ft_dpo_pairs, ft_step_meta, resumed=bool(resumed_mode),
+                    )
+                except Exception as e:  # noqa: BLE001
+                    h.log(f"finetune record error: {e}")
         return answer, {
             "state": state_label, "phase": phase, "model": model,
             "n_ctx": budgets["n_ctx"], "steps": step,
@@ -8191,7 +9285,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             "auto_resumes": auto_resumes, "adversarial": is_adversarial,
             "reward": reward, "rl_tactic": rl_tactic, "rsi_generation": rsi_gen,
             "elapsed_s": h.status.get("elapsed_s", 0), "stats": dict(h.stats),
-            "todos": list(h.todos),
+            "todos": list(h.todos), "think": think_router.state(),
         }
 
     try:
@@ -8230,7 +9324,8 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                 runtime=_runtime(), mirror_per_task=not explicit_ckpt)
             executed_step = step
             h.current_step = base_step + step
-            if reflect_every and step > 1 and step % reflect_every == 0:
+            is_reflect_step = bool(reflect_every and step > 1 and step % reflect_every == 0)
+            if is_reflect_step:
                 messages.append({"role": "user", "content":
                                  "[Periodic Reflection] Review your plan, hypotheses, and evidence. "
                                  f"Record updates in `note` kind='reflect' or 'plan'. {h.ledger_badge()}"})
@@ -8261,17 +9356,58 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 last_prompt_tokens = last_sent_chars = 0
                 est_tokens = int(total_chars / chars_per_tok)
 
-            h.set_status(step=step, phase="thinking", context_chars=ctx_chars, context_tokens=est_tokens)
+            synthesis_ready = (
+                bool(h.todos and all(t.get("done") for t in h.todos))
+                or (
+                    len(h.scratch.get("evidence") or []) >= 1
+                    and len(h.scratch.get("verifications") or []) >= 1
+                    and step > 2 and consecutive_failures == 0
+                    and bool(last_tool_names)
+                    and all(t in ("note", "todo") for t in last_tool_names)
+                )
+            )
+            call_level, call_reason = think_router.decide(
+                step=step, tier=step_tier, adversarial=is_adversarial,
+                task=task, reflect=is_reflect_step, boost=boost_next,
+                consecutive_failures=consecutive_failures,
+                success_streak=success_streak, last_tools=last_tool_names,
+                synthesis_ready=synthesis_ready,
+            )
+            boost_next = ""
+            wire_level, pace_mode = think_router.effective_wire_level(call_level, est_tokens)
+            if is_subagent:
+                call_budgets = dict(budgets)
+            else:
+                call_budgets = dict(budgets)
+                lvl_budgets = compute_context_budgets(cfg, wire_level, detected_n_ctx=budgets["n_ctx"])
+                n_ctx_cap = max(1024, budgets["n_ctx"] // 4) if budgets["n_ctx"] < 49152 else 16384
+                floor_max = 6144 if wire_level == "high" else (16384 if wire_level == "xhigh" else lvl_budgets["max_tokens"])
+                call_budgets["enable_thinking"] = lvl_budgets["enable_thinking"]
+                call_budgets["reasoning_budget"] = lvl_budgets["reasoning_budget"]
+                call_budgets["max_tokens"] = min(n_ctx_cap, max(int(lvl_budgets["max_tokens"]), int(floor_max)))
+            eff_on, eff_str = map_level_to_backend_effort(wire_level, backend_caps)
+            call_budgets["enable_thinking"] = eff_on if not is_subagent else bool(call_budgets.get("enable_thinking", True))
+            if eff_str:
+                call_budgets["reasoning_effort"] = eff_str
+            else:
+                call_budgets.pop("reasoning_effort", None)
+            call_budgets["backend_capabilities"] = backend_caps
+            send_messages = ThinkRouter.apply_ephemeral_pacing(messages, pace_mode)
+            h.set_status(step=step, phase="thinking", context_chars=ctx_chars,
+                         context_tokens=est_tokens, think_mode=think_router.mode,
+                         think_level=call_level, think_anchor=think_router.anchor_level,
+                         think_pace=pace_mode, think_reason=call_reason)
             t0_llm = time.monotonic()
             parse_http_retries = 0
             while True:
                 try:
-                    body = chat_completion(cfg, budgets, model, messages, tools=True, tool_schemas=tool_schemas)
+                    body = chat_completion(cfg, call_budgets, model, send_messages, tools=True, tool_schemas=tool_schemas)
                     break
                 except urllib.error.HTTPError as e:
                     if parse_http_retries >= tool_parse_retry_limit or not _is_tool_parse_http_error(e):
                         raise
                     parse_http_retries += 1
+                    boost_next = "tool-parse-http-retry"
                     h.stats["tool_parse_http_retries"] = int(h.stats.get("tool_parse_http_retries") or 0) + 1
                     h.stats["parse_failures"] += 1
                     h.event("sys", "tool-parse-http-retry",
@@ -8285,9 +9421,11 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                      "large script, heredoc, or base64 blob into a command. Write "
                                      "scripts to a file with write_file (in chunks if needed), then "
                                      "run the file with a short command."})
+                    send_messages = messages
                     save_checkpoint(h, task_id, title, step, messages,
                                     runtime=_runtime(), mirror_per_task=not explicit_ckpt)
-            _record_llm_call_bench(h, body, time.monotonic() - t0_llm)
+            llm_dt = time.monotonic() - t0_llm
+            _record_llm_call_bench(h, body, llm_dt)
             usage = body.get("usage") or {}
             pt = usage.get("prompt_tokens") or 0
             h.stats["prompt_tokens"] += pt
@@ -8305,6 +9443,21 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             content = (msg.get("content") or "").strip()
             calls = msg.get("tool_calls") or []
             reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+            think_router.record_call(
+                step=step, tier=step_tier, level=call_level, reason=call_reason,
+                reasoning_chars=len(reasoning),
+                completion_tokens=int(usage.get("completion_tokens") or 0),
+                prompt_tokens=int(pt or 0),
+                latency_s=llm_dt, tool_calls=len(calls),
+                finish_reason=finish_reason, wire_level=wire_level, pace=pace_mode,
+            )
+            if ft_on:
+                ft_step_meta.append({
+                    "step": step, "think_level": call_level, "wire_level": wire_level,
+                    "pace": pace_mode, "think_reason": call_reason,
+                    "latency_s": round(llm_dt, 2), "tool_calls": len(calls),
+                    "finish_reason": finish_reason,
+                })
             if reasoning:
                 h.event("think", f"step {step}", reasoning[:1200])
             if content:
@@ -8313,6 +9466,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             if not calls:
                 if not content and finish_reason == "length" and empty_retries < 2:
                     empty_retries += 1
+                    boost_next = "empty-length"
                     h.event("sys", "empty-length", f"max_tokens exhausted (retry #{empty_retries})")
                     messages.append({"role": "user", "content":
                                      "[System] Your previous response spent all max_tokens inside reasoning "
@@ -8334,13 +9488,22 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     if gaps and gate_retries < gate_limit:
                         last_gate_gaps = list(gaps)
                         gate_retries += 1
+                        boost_next = "quality-gate"
                         h.stats["gate_rejections"] += 1
                         h.event("sys", "quality-gate", "; ".join(gaps))
+                        if ft_on and _ft_pending_gate is None:
+                            _ft_pending_gate = {
+                                "prompt": list(ft_turns),
+                                "rejected": {"role": "assistant", "reasoning_content": reasoning, "content": draft},
+                            }
                         messages.append({"role": "assistant", "content": draft})
                         messages.append({"role": "user", "content":
                                          "[Quality Gate] Cannot accept final answer yet. Missing:\n- "
                                          + "\n- ".join(gaps)
                                          + "\nVerify with tools, update your ledger, then answer again."})
+                        if ft_on:
+                            ft_turns.append({"role": "assistant", "reasoning_content": reasoning, "content": draft})
+                            ft_turns.append({"role": "user", "content": messages[-1]["content"]})
                         save_checkpoint(h, task_id, title, step, messages,
                                         runtime=_runtime(), mirror_per_task=not explicit_ckpt)
                         continue
@@ -8366,12 +9529,21 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                         )
                         if not ok_p:
                             last_critique = probe_critique
+                            boost_next = "adversarial-probe"
                             h.stats["critic_revisions"] += 1
+                            if ft_on and _ft_pending_critic is None:
+                                _ft_pending_critic = {
+                                    "prompt": list(ft_turns),
+                                    "rejected": {"role": "assistant", "reasoning_content": reasoning, "content": draft},
+                                }
                             messages.append({"role": "assistant", "content": draft})
                             messages.append({"role": "user", "content":
                                              "[Adversarial Probe Subagent Critique]\n"
                                              + probe_critique
                                              + "\nVerify and fix these counter-findings with tools, update your ledger, and revise."})
+                            if ft_on:
+                                ft_turns.append({"role": "assistant", "reasoning_content": reasoning, "content": draft})
+                                ft_turns.append({"role": "user", "content": messages[-1]["content"]})
                             save_checkpoint(h, task_id, title, step, messages,
                                             runtime=_runtime(), mirror_per_task=not explicit_ckpt)
                             continue
@@ -8381,14 +9553,42 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                         )
                         if not ok:
                             last_critique = critique
+                            boost_next = "critic"
                             h.stats["critic_revisions"] += 1
+                            if ft_on and _ft_pending_critic is None:
+                                _ft_pending_critic = {
+                                    "prompt": list(ft_turns),
+                                    "rejected": {"role": "assistant", "reasoning_content": reasoning, "content": draft},
+                                }
                             messages.append({"role": "assistant", "content": draft})
                             messages.append({"role": "user", "content":
                                              "[Evaluator Critique]\n" + critique
                                              + "\nAddress these points with tools, update your ledger, and revise."})
+                            if ft_on:
+                                ft_turns.append({"role": "assistant", "reasoning_content": reasoning, "content": draft})
+                                ft_turns.append({"role": "user", "content": messages[-1]["content"]})
                             save_checkpoint(h, task_id, title, step, messages,
                                             runtime=_runtime(), mirror_per_task=not explicit_ckpt)
                             continue
+                    final_asst = {"role": "assistant", "reasoning_content": reasoning, "content": draft}
+                    if ft_on:
+                        if _ft_pending_gate is not None:
+                            ft_dpo_pairs.append({
+                                "pair_kind": "quality_gate_repair",
+                                "prompt": _ft_pending_gate["prompt"],
+                                "chosen": final_asst,
+                                "rejected": _ft_pending_gate["rejected"],
+                            })
+                            _ft_pending_gate = None
+                        if _ft_pending_critic is not None:
+                            ft_dpo_pairs.append({
+                                "pair_kind": "critic_revision_repair",
+                                "prompt": _ft_pending_critic["prompt"],
+                                "chosen": final_asst,
+                                "rejected": _ft_pending_critic["rejected"],
+                            })
+                            _ft_pending_critic = None
+                        ft_turns.append(final_asst)
                     if conversation_messages is not None:
                         messages.append({"role": "assistant", "content": draft})
                     return _finish("done", "completed", draft, step)
@@ -8397,7 +9597,16 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 s["function"]["name"]: list(((s["function"].get("parameters") or {}).get("properties") or {}).keys())
                 for s in tool_schemas if isinstance(s.get("function"), dict)
             }
+            ft_prompt_before_asst = list(ft_turns) if ft_on else []
+            ft_asst_turn = {"role": "assistant", "content": content or "", "tool_calls": calls}
+            if reasoning:
+                ft_asst_turn["reasoning_content"] = reasoning
+            step_had_parse_err = False
+            step_had_tool_err = False
+            step_had_tool_ok = False
             messages.append({"role": "assistant", "content": content or None, "tool_calls": calls})
+            if ft_on:
+                ft_turns.append(ft_asst_turn)
             for call in calls:
                 if cancel_event is not None and cancel_event.is_set():
                     h.event("sys", "cancel", "cancelled by user")
@@ -8414,11 +9623,15 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     h.stats["parse_failures"] += 1
                     parse_retries += 1
                     consecutive_failures += 1
+                    boost_next = "parse-error"
+                    step_had_parse_err = True
                     expected = schema_props.get(name)
                     exp_hint = f" Expected keys: {expected}." if expected else ""
                     result = f"error: invalid tool arguments JSON ({e}). Retry with a valid JSON object.{exp_hint}"
                     h.event("result", "ERR", result)
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+                    if ft_on:
+                        ft_turns.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": name, "content": _redact(result)[:ft_max_obs]})
                     if parse_retries >= 3:
                         return _finish("done", "parse-failed",
                                        "BLOCKED: tool-call argument parsing failed 3 consecutive times", step)
@@ -8427,6 +9640,8 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 if oversized:
                     h.stats["oversized_arg_blocks"] = int(h.stats.get("oversized_arg_blocks") or 0) + 1
                     consecutive_failures += 1
+                    boost_next = "parse-error"
+                    step_had_parse_err = True
                     result = (f"error: inline command arguments too large ({oversized} chars > "
                               f"{max_inline_command_chars} limit). Do not inline large scripts, "
                               "heredocs, or base64 blobs into a command — generation truncation "
@@ -8435,6 +9650,8 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                               "file with a short command.")
                     h.event("result", "ERR", result)
                     messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+                    if ft_on:
+                        ft_turns.append({"role": "tool", "tool_call_id": call.get("id", ""), "name": name, "content": _redact(result)[:ft_max_obs]})
                     save_checkpoint(h, task_id, title, step, messages,
                                     runtime=_runtime(), mirror_per_task=not explicit_ckpt)
                     continue
@@ -8445,7 +9662,12 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                     return _finish("done", "no-progress",
                                    f"BLOCKED: no progress ({name} repeated 5 times)", step)
                 result = h.call(name, args, attempt=attempt)
+                raw_unmasked_result = result
                 is_err = result.startswith("error")
+                if is_err:
+                    step_had_tool_err = True
+                else:
+                    step_had_tool_ok = True
                 consecutive_failures = consecutive_failures + 1 if is_err else 0
                 norm_key = None
                 if not is_err:
@@ -8504,8 +9726,39 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                "flags/paths — record the root cause in note(kind='reflect') "
                                "and switch tools or inspect configuration/help.")
                 messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+                if ft_on:
+                    # Capture unmasked raw output before read dedup or future observe_mask()
+                    ft_turns.append({
+                        "role": "tool",
+                        "tool_call_id": call.get("id", ""),
+                        "name": name,
+                        "content": _redact(raw_unmasked_result)[:ft_max_obs],
+                    })
                 save_checkpoint(h, task_id, title, step, messages,
                                 runtime=_runtime(), mirror_per_task=not explicit_ckpt)
+            if ft_on:
+                if step_had_parse_err and _ft_pending_parse is None:
+                    _ft_pending_parse = {"prompt": ft_prompt_before_asst, "rejected": ft_asst_turn}
+                elif not step_had_parse_err and step_had_tool_ok and _ft_pending_parse is not None:
+                    ft_dpo_pairs.append({
+                        "pair_kind": "tool_parse_repair",
+                        "prompt": _ft_pending_parse["prompt"],
+                        "chosen": ft_asst_turn,
+                        "rejected": _ft_pending_parse["rejected"],
+                    })
+                    _ft_pending_parse = None
+                if step_had_tool_err and _ft_pending_error is None:
+                    _ft_pending_error = {"prompt": ft_prompt_before_asst, "rejected": ft_asst_turn}
+                elif not step_had_tool_err and step_had_tool_ok and _ft_pending_error is not None:
+                    ft_dpo_pairs.append({
+                        "pair_kind": "tool_error_recovery",
+                        "prompt": _ft_pending_error["prompt"],
+                        "chosen": ft_asst_turn,
+                        "rejected": _ft_pending_error["rejected"],
+                    })
+                    _ft_pending_error = None
+            last_tool_names = [str((c.get("function") or {}).get("name") or "") for c in calls]
+            success_streak = success_streak + 1 if consecutive_failures == 0 else 0
             save_checkpoint(h, task_id, title, step, messages,
                             runtime=_runtime(), mirror_per_task=not explicit_ckpt)
         return _finish("done", "max-steps",
@@ -8709,15 +9962,23 @@ def cmd_doctor(cfg: dict) -> int:
     m_ar = len(_read_jsonl_safe(os.path.join(m_dir, "agent_runs.jsonl")))
     m_lc = len(_read_jsonl_safe(os.path.join(m_dir, "llm_calls.jsonl")))
     m_comp = _load_json_safe(os.path.join(m_dir, "model_comparison.json"), {})
+    b_caps = info.get("backend_capabilities") if isinstance(info.get("backend_capabilities"), dict) else {}
+    print(f"Backend:     {b_caps.get('provider', 'llama.cpp')} (effort={b_caps.get('reasoning_effort_levels') or 'toggle-only'}, kv_guard={'on' if b_caps.get('kv_prefix_mutates_on_effort_change', True) else 'off'})")
+    t_pol = cfg.get("think_policy") if isinstance(cfg.get("think_policy"), dict) else {}
+    t_stats = _load_json_safe(os.path.join(st_dir, "think-stats.json"), {})
+    print(f"Think:       mode={normalize_think(cfg.get('think') or 'auto')} ({t_pol.get('floor', 'low')}..{t_pol.get('ceiling', 'high')}, kv_switch_max={t_pol.get('kv_switch_max_tokens', 1800)}, learned_tiers={sorted(t_stats.keys()) if isinstance(t_stats, dict) else []})")
     print(f"Metrics:     {m_dir} (runs={m_ar}, llm_calls={m_lc}, models={len(m_comp.get('models') or [])})")
+    ft_sum = dataset_summary(resolve_finetune_dir(cfg, st_dir))
+    print(f"Dataset:     {ft_sum['dir']} (gold={ft_sum['sft_gold']}, silver={ft_sum['sft_silver']}, dpo={ft_sum['dpo_pairs']}, grpo={ft_sum['grpo_prompts']})")
     return 0 if info["healthy"] else 1
 
 
 def cmd_chat(cfg: dict, think: str | None = None) -> int:
     print(f"qwen-llama-harness v{VERSION} interactive chat (workspace: {cfg['write_root']})")
-    print("Commands: /status  /todos  /ledger  /rl  /evolve  /reset  /exit")
+    print("Commands: /status  /todos  /ledger  /think [auto|off|low|med|high|xhigh]  /rl  /evolve  /reset  /exit")
     conv: list[dict] = []
     last_summary: dict = {}
+    active_think = normalize_think(think or cfg.get("think") or "auto")
     turn = 0
     while True:
         try:
@@ -8729,6 +9990,18 @@ def cmd_chat(cfg: dict, think: str | None = None) -> int:
             continue
         if user in ("/exit", "/quit"):
             return 0
+        if user.startswith("/think"):
+            parts = user.split(None, 1)
+            if len(parts) == 1:
+                print(f"think={active_think}")
+            else:
+                cand = parts[1].strip().lower()
+                if cand in ("auto", "off", "none", "low", "med", "medium", "high", "xhigh", "max"):
+                    active_think = normalize_think(cand)
+                    print(f"think={active_think}")
+                else:
+                    print("usage: /think [auto|off|low|med|high|xhigh]")
+            continue
         if user == "/reset":
             conv.clear()
             print("Conversation cleared.")
@@ -8766,7 +10039,7 @@ def cmd_chat(cfg: dict, think: str | None = None) -> int:
             continue
         turn += 1
         answer, last_summary = run_agent(
-            user, cfg=cfg, think=think, task_id=f"chat-{turn}",
+            user, cfg=cfg, think=active_think, task_id=f"chat-{turn}",
             conversation_messages=conv,
         )
         print(f"\nassistant>\n{answer}")
@@ -8786,7 +10059,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", help="Override write_root workspace directory")
     ap.add_argument("--api", help="Override llama.cpp API base URL (e.g. http://127.0.0.1:8080/v1)")
     ap.add_argument("--model", help="Override model ID (default: auto-detect from /v1/models)")
-    ap.add_argument("--think", choices=list(THINK_PRESETS), help="Reasoning level (default from config: high)")
+    ap.add_argument("--think", choices=[*THINK_PRESETS, "auto"],
+                    help="Reasoning level or auto for KV-safe adaptive routing (default from config: auto)")
     ap.add_argument("--mode", choices=["strict", "standard", "fast"], help="Quality gate mode")
     ap.add_argument("--tier", choices=list(STEP_TIERS),
                     help="Step budget tier (default: auto-classify from task)")
@@ -8808,6 +10082,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-open", action="store_true", help="Do not auto-open browser/app window on --gui")
     ap.add_argument("--doctor", action="store_true", help="Check llama.cpp connectivity, n_ctx, shells, MCP")
     ap.add_argument("--report", action="store_true", help="Rebuild and print cross-model benchmark comparison report")
+    ap.add_argument("--export-dataset", metavar="DIR",
+                    help="Export collected SFT/DPO/GRPO fine-tuning datasets to DIR")
+    ap.add_argument("--dataset-format", choices=["all", "openai-sft", "sharegpt", "dpo", "grpo"],
+                    default="all", help="Export format for --export-dataset")
+    ap.add_argument("--min-reward", type=float, default=0.35,
+                    help="Minimum episode reward for exported SFT trajectories")
+    ap.add_argument("--only-gold", action="store_true",
+                    help="Export only gold-tier SFT trajectories")
+    ap.add_argument("--strip-reasoning", action="store_true",
+                    help="Omit reasoning_content / <think> blocks from exported datasets")
     ap.add_argument("--evolve", action="store_true",
                     help="Run LLM-driven recursive self-improvement over stored RL episodes and evolved rules")
     ap.add_argument("--init", action="store_true", help="Create default config in ~/.qwen-harness/config.json")
@@ -8835,6 +10119,18 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(comp, ensure_ascii=False, indent=2))
         else:
             print(format_model_comparison_report(comp))
+        return 0
+    if args.export_dataset:
+        st_dir = os.path.join(cfg["write_root"], os.path.expanduser(str(cfg.get("state_dir") or ".qwen-harness")))
+        ft_dir = resolve_finetune_dir(cfg, st_dir)
+        out_dir = os.path.abspath(os.path.expanduser(args.export_dataset))
+        manifest = export_finetune_dataset(
+            ft_dir, out_dir, fmt=args.dataset_format,
+            min_reward=args.min_reward, only_completed=True,
+            only_gold=bool(args.only_gold),
+            include_reasoning=not bool(args.strip_reasoning),
+        )
+        print(json.dumps(manifest, ensure_ascii=False, indent=2))
         return 0
     if args.evolve:
         h_ev = Harness(cfg)

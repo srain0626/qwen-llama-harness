@@ -4,7 +4,16 @@
   "model": "auto",
   "write_root": ".",
   "max_steps": 0,
-  "think": "high",
+  "think": "auto",
+  "allow_think_override": true,
+  "think_policy": {
+    "floor": "low",
+    "ceiling": "high",
+    "task_reasoning_budget": 0,
+    "kv_switch_max_tokens": 1800,
+    "explore_rate": 0.0,
+    "learn": true
+  },
   "temperature": 0.6,
   "top_p": 0.95,
   "top_k": 20,
@@ -97,5 +106,20 @@
     "dir": "",
     "export_csv": true,
     "log_llm_calls": true
+  },
+  "finetune": {
+    "enabled": true,
+    "dir": "",
+    "collect_sft": true,
+    "collect_dpo": true,
+    "collect_grpo": true,
+    "max_obs_chars": 8000
+  },
+  "backend": {
+    "provider": "llama.cpp",
+    "api_base": "",
+    "protocol": "openai-chat",
+    "module_path": "",
+    "capabilities": {}
   }
 }

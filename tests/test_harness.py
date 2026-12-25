@@ -2193,6 +2193,200 @@ class PublicHarnessTests(unittest.TestCase):
             ms_srv.shutdown()
             ms_srv.server_close()
 
+    def test_adaptive_think_router_kv_guard_directives_and_quality_escalation(self):
+        # Directive parsing: standalone, inline PL2, ranges, bounds, budget, aliases
+        self.assertEqual(harness.parse_think_directive("PL2 task a>b prio=1 think=high\ncheck"), {"think": "high"})
+        self.assertEqual(harness.parse_think_directive("think:low..high\ndo work"), {"think": "auto", "think_floor": "low", "think_ceiling": "high"})
+        self.assertEqual(harness.parse_think_directive("think_floor:medium\nthink_ceiling:max\nthink_budget:2400"), {"think_floor": "med", "think": "auto", "think_ceiling": "xhigh", "think_budget": 2400})
+        self.assertEqual(harness.parse_think_directive("plain task without directive"), {})
+
+        # Fixed pin stays strictly pinned
+        r_fix = harness.ThinkRouter(self.cfg, "low", state_dir=self.h.state_dir)
+        self.assertEqual(r_fix.decide(step=1, tier="fix", adversarial=True, task="hard"), ("low", "fixed"))
+        self.assertEqual(r_fix.effective_wire_level("low", 9000), ("low", ""))
+
+        # Auto mode: KV-prefix protection + ephemeral suffix pacing (no in-place mutation)
+        caps = harness.normalize_backend_capabilities("llama.cpp", {"supports_reasoning_effort": True, "reasoning_effort_levels": ["low", "high", "xhigh"]})
+        r_auto = harness.ThinkRouter(self.cfg, "auto", floor="low", ceiling="high", state_dir=self.h.state_dir, backend_caps=caps)
+        lv1, rs1 = r_auto.decide(step=1, tier="fix", adversarial=False, task="Fix race condition and deadlock root cause")
+        self.assertEqual(lv1, "high")
+        self.assertEqual(r_auto.anchor_level, "high")
+        lv2, rs2 = r_auto.decide(step=2, tier="fix", adversarial=False, last_tools=["read_file"], success_streak=1)
+        self.assertEqual((lv2, rs2), ("low", "routine-read"))
+        wire, pace = r_auto.effective_wire_level(lv2, est_prompt_tokens=6000)
+        self.assertEqual(wire, "high")
+        self.assertEqual(pace, "concise")
+        orig_msgs = [{"role": "user", "content": "hi"}, {"role": "tool", "tool_call_id": "c1", "content": "file body"}]
+        paced = harness.ThinkRouter.apply_ephemeral_pacing(orig_msgs, pace)
+        self.assertIn("[Cognitive Pace: sprint", paced[-1]["content"])
+        self.assertNotIn("Cognitive Pace", orig_msgs[-1]["content"])
+
+        # Escalation rules: failure, boost, synthesis_ready
+        self.assertEqual(r_auto.decide(step=3, tier="standard", adversarial=False, consecutive_failures=2)[0], "high")
+        self.assertEqual(r_auto.decide(step=4, tier="standard", adversarial=False, boost="quality-gate")[0], "high")
+        self.assertEqual(r_auto.decide(step=5, tier="standard", adversarial=False, synthesis_ready=True)[0], "high")
+
+        # Checkpoint save/restore preserves anchor & counters
+        saved = r_auto.state()
+        r_rest = harness.ThinkRouter(self.cfg, "auto", state_dir=self.h.state_dir, backend_caps=caps)
+        r_rest.restore(saved)
+        self.assertEqual(r_rest.anchor_level, "high")
+        self.assertEqual(r_rest.counts["low"], r_auto.counts["low"])
+
+        # Learning guard: refuses shift when completion rate drops > 2%
+        stats_p = os.path.join(self.h.state_dir, "think-stats.json")
+        with open(stats_p, "w", encoding="utf-8") as f:
+            json.dump({"standard": {
+                "med": {"n": 20, "reward": 10.0, "completed": 19.0, "episodes": 20.0},
+                "low": {"n": 20, "reward": 14.0, "completed": 15.0, "episodes": 20.0},
+            }}, f)
+        r_lrn = harness.ThinkRouter(self.cfg, "auto", state_dir=self.h.state_dir)
+        self.assertEqual(r_lrn._learned_shift("standard", "med"), "med")
+
+    def test_finetune_dataset_sft_dpo_grpo_redaction_and_export(self):
+        ft_dir = os.path.join(self.tmp.name, "ft-data")
+        exp_dir = os.path.join(self.tmp.name, "ft-export")
+        sample_p = os.path.join(self.tmp.name, "ft_sample.txt")
+        with open(sample_p, "w", encoding="utf-8") as f:
+            f.write("OK_CONTENT\n" + ("x" * 600) + "\nAuthorization: Bearer sk-supersecret1234567890\n")
+        cfg = harness._deep_merge(self.cfg, {
+            "think": "auto",
+            "quality": {"mode": "standard", "critic_rounds": 1, "gate_retries": 2},
+            "context": {"mask_at_tokens": 100, "compact_at_tokens": 99999, "mask_keep_recent": 1, "mask_min_batch": 1, "mask_min_chars": 100},
+            "finetune": {"enabled": True, "dir": ft_dir, "collect_sft": True, "collect_dpo": True, "collect_grpo": True, "max_obs_chars": 4000},
+        })
+        replies = [
+            # Step 1: intentional error (missing file) to trigger tool_error_recovery DPO
+            {"usage": {"prompt_tokens": 300, "completion_tokens": 30}, "choices": [{"finish_reason": "tool_calls", "message": {
+                "reasoning_content": "try missing",
+                "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"does_not_exist.txt"}'}}],
+            }}]},
+            # Step 2: valid read (contains secret + long text that observe_mask will mask later) + ledger
+            {"usage": {"prompt_tokens": 400, "completion_tokens": 50}, "choices": [{"finish_reason": "tool_calls", "message": {
+                "reasoning_content": "read real file and set ledger",
+                "tool_calls": [
+                    {"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"ft_sample.txt"}'}},
+                    {"id": "n1", "type": "function", "function": {"name": "note", "arguments": '{"kind":"plan","text":"read sample"}'}},
+                    {"id": "n2", "type": "function", "function": {"name": "note", "arguments": '{"kind":"verify","text":"read ft_sample OK"}'}},
+                    {"id": "t1", "type": "function", "function": {"name": "todo", "arguments": '{"action":"set","items":["read"]}'}},
+                    {"id": "t2", "type": "function", "function": {"name": "todo", "arguments": '{"action":"done","index":0}'}},
+                ],
+            }}]},
+            # Step 3: draft missing verify: field -> triggers quality_gate_repair
+            {"usage": {"prompt_tokens": 500, "completion_tokens": 20}, "choices": [{"finish_reason": "stop", "message": {
+                "reasoning_content": "draft 1", "content": "draft missing fields",
+            }}]},
+            # Step 4: valid-format draft -> rejected by critic -> triggers critic_revision_repair
+            {"usage": {"prompt_tokens": 520, "completion_tokens": 20}, "choices": [{"finish_reason": "stop", "message": {
+                "reasoning_content": "draft 2", "content": "head: n/a\nverify: read_file ft_sample.txt => ok marker checked\ndraft two",
+            }}]},
+            # Critic REVISE
+            {"usage": {"prompt_tokens": 200, "completion_tokens": 10}, "choices": [{"finish_reason": "stop", "message": {
+                "content": "REVISE\nInclude exact OK_CONTENT marker.",
+            }}]},
+            # Step 5: revised accepted draft
+            {"usage": {"prompt_tokens": 550, "completion_tokens": 25}, "choices": [{"finish_reason": "stop", "message": {
+                "reasoning_content": "include marker", "content": "head: n/a\nverify: read_file ft_sample.txt => OK_CONTENT",
+            }}]},
+        ]
+        with mock.patch.object(harness, "probe_llama_server", return_value={
+            "api_base": "http://127.0.0.1:1/v1", "root": "http://127.0.0.1:1", "healthy": True,
+            "model": "qwen4-ft", "models": ["qwen4-ft"], "n_ctx": 65536, "total_slots": 2,
+            "chat_template_caps": {"supports_reasoning_effort": True, "reasoning_effort_levels": ["low", "high", "xhigh"]},
+        }):
+            with mock.patch.object(harness, "chat_completion", side_effect=replies):
+                ans, summary = harness.run_agent("Read ft_sample.txt and report OK_CONTENT", cfg=cfg, task_id="ft-1")
+        self.assertIn("OK_CONTENT", ans)
+        self.assertEqual(summary["phase"], "completed")
+        self.assertIn("think", summary)
+
+        sft_rows = harness._read_jsonl_safe(os.path.join(ft_dir, "trajectories_sft.jsonl"))
+        dpo_rows = harness._read_jsonl_safe(os.path.join(ft_dir, "preference_dpo.jsonl"))
+        grpo_rows = harness._read_jsonl_safe(os.path.join(ft_dir, "grpo_prompts.jsonl"))
+        self.assertEqual(len(sft_rows), 1)
+        sft_raw = json.dumps(sft_rows[0], ensure_ascii=False)
+        self.assertIn("OK_CONTENT", sft_raw)
+        self.assertNotIn("sk-supersecret1234567890", sft_raw)
+        self.assertNotIn("omitted observation", sft_raw)
+        kinds = {r["pair_kind"] for r in dpo_rows}
+        self.assertIn("tool_error_recovery", kinds)
+        self.assertIn("quality_gate_repair", kinds)
+        self.assertIn("critic_revision_repair", kinds)
+        self.assertEqual(len(grpo_rows), 1)
+
+        cfg_file = os.path.join(self.tmp.name, "ft_cfg.json")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        res = subprocess.run([
+            sys.executable, os.path.join(PKG_DIR, "harness.py"),
+            "--config", cfg_file, "--export-dataset", exp_dir,
+            "--dataset-format", "all", "--min-reward", "-1.0",
+        ], capture_output=True, text=True, check=True)
+        manifest = json.loads(res.stdout)
+        self.assertEqual(manifest["counts"]["sft_openai"], 1)
+        self.assertEqual(manifest["counts"]["sft_sharegpt"], 1)
+        self.assertGreaterEqual(manifest["counts"]["dpo"], 2)
+        self.assertTrue(os.path.isfile(os.path.join(exp_dir, "dataset_info.json")))
+        sg_row = harness._read_jsonl_safe(os.path.join(exp_dir, "sft_sharegpt.jsonl"))[0]
+        self.assertTrue(any(c.get("from") == "function_call" for c in sg_row["conversations"]))
+        self.assertTrue(any("<think>" in str(c.get("value", "")) for c in sg_row["conversations"]))
+
+    def test_pluggable_inference_backend_capabilities_and_custom_module(self):
+        # Qwen4 Jinja safety: 'med' must never emit rejected 'medium'
+        caps_qwen = harness.normalize_backend_capabilities("llama.cpp", {
+            "supports_reasoning_effort": True, "reasoning_effort_levels": ["low", "high", "xhigh"],
+        })
+        self.assertEqual(harness.map_level_to_backend_effort("low", caps_qwen), (True, "low"))
+        self.assertEqual(harness.map_level_to_backend_effort("med", caps_qwen), (True, "high"))
+        self.assertEqual(harness.map_level_to_backend_effort("off", caps_qwen), (False, None))
+        self.assertEqual(harness.map_level_to_backend_effort("xhigh", caps_qwen), (True, "xhigh"))
+
+        # OpenAICompatBackend omits llama.cpp-specific top_k and chat_template_kwargs
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}).encode()
+
+        def fake_urlopen(req, timeout=60):
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            return FakeResp()
+
+        oa_cfg = harness._deep_merge(self.cfg, {"backend": {"provider": "openai-compat", "capabilities": {"supports_reasoning_effort": True}}})
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            harness.chat_completion(oa_cfg, {"enable_thinking": True, "reasoning_effort": "medium", "max_tokens": 512}, "m1", [{"role": "user", "content": "hi"}], tools=False)
+        self.assertNotIn("top_k", captured["payload"])
+        self.assertNotIn("chat_template_kwargs", captured["payload"])
+        self.assertEqual(captured["payload"]["reasoning_effort"], "medium")
+
+        # Custom backend loaded via backend.module_path
+        mod_file = os.path.join(self.tmp.name, "my_custom_backend.py")
+        with open(mod_file, "w", encoding="utf-8") as f:
+            f.write(
+                "import harness\n"
+                "class MyBackend(harness.InferenceBackend):\n"
+                "    provider = 'my-engine'\n"
+                "    def probe(self, timeout=4.0):\n"
+                "        return {'healthy': True, 'model': 'my-model', 'models': ['my-model'], 'n_ctx': 32768, 'total_slots': 1, 'backend_capabilities': {'provider': 'my-engine', 'kv_prefix_mutates_on_effort_change': False}}\n"
+                "    def chat_completion(self, budgets, model, messages, tools=True, tool_schemas=None, temperature=None):\n"
+                "        return {'usage': {'prompt_tokens': 50, 'completion_tokens': 10}, 'choices': [{'finish_reason': 'stop', 'message': {'content': 'CUSTOM_BACKEND_OK'}}]}\n"
+                "def create_backend(cfg):\n"
+                "    return MyBackend(cfg)\n"
+            )
+        custom_cfg = harness._deep_merge(self.cfg, {
+            "quality": {"mode": "fast"},
+            "backend": {"provider": "custom", "module_path": mod_file + ":create_backend", "capabilities": {"provider": "my-engine", "kv_prefix_mutates_on_effort_change": False}},
+        })
+        ans, summary = harness.run_agent("say hello", cfg=custom_cfg)
+        self.assertEqual(ans, "CUSTOM_BACKEND_OK")
+        self.assertEqual(summary["phase"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

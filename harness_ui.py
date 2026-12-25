@@ -56,7 +56,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("write_root", "Workspace Root", "str", None, "Connection"),
     ("default_shell", "Default Shell", "enum", ("auto", "fastsh", "pwsh", "powershell", "bash", "sh", "direct"), "Connection"),
     ("allow_all_commands", "Allow All Commands", "bool", None, "Connection"),
-    ("think", "Think Level", "enum", ("off", "low", "med", "high"), "Quality & Steps"),
+    ("think", "Think Level", "enum", ("auto", "off", "low", "med", "high", "xhigh"), "Quality & Steps"),
     ("temperature", "Temperature", "float", (0.0, 2.0), "Quality & Steps"),
     ("top_p", "Top-P", "float", (0.0, 1.0), "Quality & Steps"),
     ("top_k", "Top-K", "int", (1, 200), "Quality & Steps"),
@@ -99,6 +99,13 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("metrics.export_csv", "Export agent_runs.csv", "bool", None, "Metrics"),
     ("metrics.log_llm_calls", "Log Low-Level LLM Calls", "bool", None, "Metrics"),
     ("metrics.dir", "Metrics Directory", "str", None, "Metrics"),
+    ("think_policy.floor", "Auto Think Floor", "enum", ("off", "low", "med", "high"), "Quality & Steps"),
+    ("think_policy.ceiling", "Auto Think Ceiling", "enum", ("low", "med", "high", "xhigh"), "Quality & Steps"),
+    ("think_policy.learn", "Learn Think Policy", "bool", None, "Learning & Memory"),
+    ("finetune.enabled", "Collect Fine-Tuning Data", "bool", None, "Dataset & Backend"),
+    ("finetune.collect_dpo", "Collect DPO Pairs", "bool", None, "Dataset & Backend"),
+    ("finetune.dir", "Fine-Tuning Dataset Dir", "str", None, "Dataset & Backend"),
+    ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "openai-compat", "custom"), "Dataset & Backend"),
 ]
 
 _EVENT_HDR_RE = re.compile(r"^@@(think|cmd|result|say|peer|sys)(?:\s+(.*))?$")
@@ -1681,6 +1688,7 @@ class HarnessController:
         ))
         self.ckpt_path = os.path.join(self.state_dir, "checkpoint.json")
         self.metrics_dir = harness.resolve_metrics_dir(self.cfg, self.state_dir)
+        self.finetune_dir = harness.resolve_finetune_dir(self.cfg, self.state_dir)
 
     def _tail_live(self) -> None:
         if not os.path.isfile(self.live_path):
@@ -2114,6 +2122,22 @@ class HarnessController:
         self._events.append({"kind": "sys", "label": "benchmark", "body": f"models={len(comp.get('models') or [])} runs={comp.get('agent_runs_count',0)} llm_calls={comp.get('llm_calls_count',0)}"})
         return comp
 
+    def _load_finetune_summary(self) -> dict:
+        try:
+            return harness.dataset_summary(self.finetune_dir)
+        except Exception:  # noqa: BLE001
+            return {"dir": self.finetune_dir, "sft_total": 0, "sft_gold": 0, "sft_silver": 0, "sft_rejected": 0, "dpo_pairs": 0, "grpo_prompts": 0}
+
+    def export_dataset(self, out_dir: str = "", fmt: str = "all", min_reward: float = 0.35,
+                       only_gold: bool = False) -> dict:
+        target = os.path.abspath(os.path.expanduser(out_dir)) if out_dir else os.path.join(self.finetune_dir, "export")
+        manifest = harness.export_finetune_dataset(
+            self.finetune_dir, target, fmt=fmt, min_reward=min_reward,
+            only_completed=True, only_gold=bool(only_gold),
+        )
+        self._events.append({"kind": "sys", "label": "dataset", "body": f"exported {manifest.get('counts')} -> {target}"})
+        return manifest
+
     def _load_benchmark(self) -> dict:
         comp_path = os.path.join(self.metrics_dir, "model_comparison.json")
         data = harness._load_json_safe(comp_path, {})
@@ -2177,6 +2201,7 @@ class HarnessController:
                 "live_age": self._live_age,
                 "learning": self._load_learning(),
                 "benchmark": self._load_benchmark(),
+                "finetune": self._load_finetune_summary(),
                 "last_answer": self.last_answer,
                 "last_error": self.last_error,
                 "doctor_text": self.doctor_text,
@@ -2305,7 +2330,7 @@ th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertic
     <div class="card">
       <textarea id="prompt" placeholder="작업을 입력하세요 (Ctrl+Enter 실행)…"></textarea>
       <div class="row">
-        <label>think <select id="opt-think"><option>high</option><option>med</option><option>low</option><option>off</option></select></label>
+        <label>think <select id="opt-think"><option value="auto" selected>auto</option><option value="xhigh">xhigh</option><option value="high">high</option><option value="med">med</option><option value="low">low</option><option value="off">off</option></select></label>
         <label>mode <select id="opt-mode"><option>strict</option><option>standard</option><option>fast</option></select></label>
         <label>tier <select id="opt-tier"><option>auto</option><option>scan</option><option>standard</option><option>verify</option><option>fix</option></select></label>
         <label><input type="checkbox" id="opt-adv"/> adversarial</label>
@@ -2348,6 +2373,10 @@ th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertic
     <div class="card" style="overflow:auto">
       <h3><span>모델 비교 리더보드 Model Benchmark Comparison</span><span class="row"><span id="bench-meta" style="font-size:10.5px;color:var(--mut)"></span><button id="btn-bench" class="btn">집계 갱신</button></span></h3>
       <div id="bench-tbl"></div>
+    </div>
+    <div class="card" style="overflow:auto">
+      <h3><span>파인튜닝 데이터셋 Fine-Tuning Dataset</span><span class="row"><span id="ft-meta" style="font-size:10.5px;color:var(--mut)"></span><button id="btn-ft-exp" class="btn">Export (SFT/DPO/GRPO)</button></span></h3>
+      <div id="ft-out" style="font-size:11.5px;color:var(--mut)"></div>
     </div>
   </section>
 
@@ -2525,9 +2554,11 @@ function render(s){
   const todos = s.todos || [];
   const tDone = todos.filter(t=>t.done).length;
   const x = s.stats || {};
+  const agThink = st.think_mode==='auto' && st.think_level ? `auto→${st.think_level}${st.think_reason?' ('+st.think_reason+')':''}` : (st.think_level||st.think_mode||'-');
   const agRows = [
     ['Agent Task', st.task_id?`#${st.task_id} ${String(st.title||'').slice(0,48)}`:'(idle)'],
     ['Phase / Step', `${st.phase||'idle'} · ${st.step||0}/${st.max_steps||0} · ${st.elapsed_s||0}s`],
+    ['Think Route', agThink],
     ['Todos / Tools', `${tDone}/${todos.length} done · ${x.tool_calls||0} calls (${x.first_try_rate||0}% 1st)`],
     ['Tokens', `in ${x.prompt_tokens||0} + out ${x.completion_tokens||0}`],
   ];
@@ -2598,6 +2629,9 @@ function render(s){
   $('bench-tbl').innerHTML = bms.length ? `<table><tr><th>Model [Quant]</th><th>Runs/Pass%</th><th>1st-Try%</th><th>CritRev</th><th>Gen p50/p95</th><th>PP t/s</th><th>KV / MTP</th><th>Ctx &lt;8k→32k+</th><th>VRAM</th><th>Reward</th></tr>` +
     bms.map(m=>{const cs=m.ctx_scaling||{};return `<tr><td>${esc(m.model_key)}</td><td>${m.runs} / ${m.completion_rate_pct}%</td><td>${m.first_try_tool_pct}%</td><td>${m.critic_rev_per_run}</td><td>${m.tg_tps_p50??'-'}/${m.tg_tps_p95??'-'}</td><td>${m.pp_tps_avg??'-'}</td><td>${m.kv_hit_avg_pct??'-'}% / ${m.mtp_accept_avg_pct??'-'}%</td><td>${cs['<8k']??'-'}→${cs['32k-64k']??cs['16k-32k']??'-'}</td><td>${m.peak_vram_ded_gb??'-'}G</td><td>${m.avg_reward??'-'}</td></tr>`;}).join('') + `</table>`
     : '<div style="color:var(--mut)">아직 누적된 모델 비교 기록이 없습니다.</div>';
+  const ft = s.finetune || {};
+  $('ft-meta').textContent = `gold ${ft.sft_gold||0} · silver ${ft.sft_silver||0} · DPO ${ft.dpo_pairs||0} · GRPO ${ft.grpo_prompts||0}`;
+  $('ft-out').textContent = ft.dir ? `저장 경로: ${ft.dir} (총 SFT ${ft.sft_total||0}, rejected ${ft.sft_rejected||0})` : '데이터셋 수집 비활성';
   if (!settingsLoaded) renderSettings(s.settings||[], s.secret_status||{}, s.config_path||'');
 }
 
@@ -2624,6 +2658,7 @@ $('btn-rst-tel').onclick = async()=>{ try{ await api('/api/action/reset_telemetr
 $('btn-doctor').onclick = async()=>{ try{ toast('진단 중…'); await api('/api/action/doctor',{method:'POST'}); toast('진단 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-evolve').onclick = async()=>{ try{ toast('자기개선 실행 중…'); const r=await api('/api/action/evolve',{method:'POST'}); $('doc-out').style.display='block'; $('doc-out').textContent=JSON.stringify(r,null,2); toast('자기개선 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-bench').onclick = async()=>{ try{ const r=await api('/api/action/rebuild_benchmark',{method:'POST'}); toast('집계 갱신: '+(r.models||[]).length+' model(s)'); }catch(e){ toast(e.message,true);} };
+$('btn-ft-exp').onclick = async()=>{ try{ const r=await api('/api/action/export_dataset',{method:'POST',body:JSON.stringify({})}); toast('데이터셋 내보내기 완료: '+JSON.stringify(r.counts||{})); }catch(e){ toast(e.message,true);} };
 $('btn-mem').onclick = async()=>{
   const q=$('mem-q').value.trim(); if(!q) return;
   try{ const r=await api('/api/memory/search',{method:'POST',body:JSON.stringify({query:q})}); $('mem-out').style.display='block'; $('mem-out').textContent=r.result||''; }catch(e){ toast(e.message,true);}
@@ -2793,6 +2828,14 @@ class HarnessGuiServer:
                         return
                     if path == "/api/action/rebuild_benchmark":
                         self._json(parent.ctrl.rebuild_benchmark())
+                        return
+                    if path == "/api/action/export_dataset":
+                        self._json(parent.ctrl.export_dataset(
+                            out_dir=str(data.get("out_dir") or ""),
+                            fmt=str(data.get("format") or "all"),
+                            min_reward=float(data.get("min_reward", 0.35)),
+                            only_gold=bool(data.get("only_gold", False)),
+                        ))
                         return
                     if path == "/api/memory/search":
                         q = str(data.get("query") or "").strip()
@@ -3024,7 +3067,7 @@ def _stream_rows(sections: list[tuple[str, str, str]], inner: int, pal: dict) ->
 
 
 class TuiState:
-    def __init__(self, think: str = "high", mode: str = "strict", tab: int = 0, theme: str = "color"):
+    def __init__(self, think: str = "auto", mode: str = "strict", tab: int = 0, theme: str = "color"):
         self.tab = tab  # 0=Live Dash, 1=Workspace, 2=Statistics, 3=Settings
         self.theme = theme if theme in _THEMES else "color"
         self.scroll = 0
@@ -3086,7 +3129,12 @@ def _panel_agent(s: dict, width: int, height: int, pal: dict) -> list[str]:
     title = str(st.get("title") or "").replace("\n", " ")[:56]
     p.kv("작업", f"#{st.get('task_id')} {title}")
     tier = f" · {st['step_tier']}" if st.get("step_tier") else ""
-    p.kv("단계", f"{st.get('phase')} · step {st.get('step',0)}/{st.get('max_steps',0)}{tier} · {_fmt_dur(st.get('elapsed_s'))}")
+    th_s = ""
+    if st.get("think_mode") == "auto" and st.get("think_level"):
+        th_s = f" · auto→{st['think_level']}"
+    elif st.get("think_level"):
+        th_s = f" · think={st['think_level']}"
+    p.kv("단계", f"{st.get('phase')} · step {st.get('step',0)}/{st.get('max_steps',0)}{tier}{th_s} · {_fmt_dur(st.get('elapsed_s'))}")
     if todos:
         done = sum(1 for t in todos if t.get("done"))
         cur = next((str(t.get("text") or "") for t in todos if not t.get("done")), "완료")
@@ -3354,7 +3402,12 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
     )
     rss_s = f"RSS {s['rss_mb']:.0f}MB" if s.get("rss_mb") is not None else "RSS -"
     paused_s = " [PAUSED]" if s.get("paused") else ""
-    tb_right = f"think={ts.think} mode={ts.mode} {ts.theme} {rss_s}{paused_s} "
+    live_th = (
+        f"auto→{st['think_level']}({st.get('think_reason','')[:12]})"
+        if st.get("think_mode") == "auto" and st.get("think_level") and st.get("phase") not in ("idle", None)
+        else ts.think
+    )
+    tb_right = f"think={live_th} mode={ts.mode} {ts.theme} {rss_s}{paused_s} "
     tb_plain_l = sum(_disp_width(f" {nm} ") + 1 for nm in tab_names)
     lines.append(tb + (" " * max(1, w - tb_plain_l - _disp_width(tb_right))) + _sty(tb_right, pal, "mid"))
 
@@ -3495,6 +3548,9 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
             lp.text(f"  {a['context']:<12} {a['tactic']:<18} n={a['n']} Q={a['q']:+.2f}", "mid")
         if s.get("doctor_text"):
             lp.text("[Doctor] " + s["doctor_text"].splitlines()[0][:lp.inner - 9], "cyan")
+        ft_sum = s.get("finetune") or {}
+        if ft_sum:
+            lp.text(f"[Fine-Tuning Dataset] gold={ft_sum.get('sft_gold',0)} silver={ft_sum.get('sft_silver',0)} dpo={ft_sum.get('dpo_pairs',0)} grpo={ft_sum.get('grpo_prompts',0)}", "ok")
         bm_models = ((s.get("benchmark") or {}).get("models") or [])
         if bm_models:
             lp.text("[Model Benchmark]", "cyan")
@@ -3631,8 +3687,8 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
             ts.mode = order[(order.index(ts.mode) + 1) % len(order)] if ts.mode in order else "strict"
             ts.notice = f"mode={ts.mode}"
         elif key == "t":
-            order = ("high", "med", "low", "off")
-            ts.think = order[(order.index(ts.think) + 1) % len(order)] if ts.think in order else "high"
+            order = ("auto", "high", "med", "low", "off", "xhigh")
+            ts.think = order[(order.index(ts.think) + 1) % len(order)] if ts.think in order else "auto"
             ts.notice = f"think={ts.think}"
         elif key in ("UP", "k"):
             ts.scroll = min(240, ts.scroll + 2)
@@ -3767,7 +3823,7 @@ def render_once(cfg: dict, width: int = 0, height: int = 0) -> int:
         fw = int(width) if width and width > 0 else min(max(sz.columns, 100), 160)
         fh = int(height) if height and height > 0 else min(max(sz.lines, 34), 48)
         ts = TuiState(
-            think=str(cfg.get("think") or "high"),
+            think=str(cfg.get("think") or "auto"),
             mode=str((cfg.get("quality") or {}).get("mode") or "strict"),
             tab=0,
             theme="plain",
@@ -3789,7 +3845,7 @@ def run_tui(cfg: dict, pid_file: str | None = None) -> int:
     if theme not in ("color", "mono"):
         theme = "color"
     ts = TuiState(
-        think=str(cfg.get("think") or "high"),
+        think=str(cfg.get("think") or "auto"),
         mode=str((cfg.get("quality") or {}).get("mode") or "strict"),
         tab=0,
         theme=theme,
