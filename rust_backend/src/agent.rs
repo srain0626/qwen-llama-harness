@@ -2996,7 +2996,19 @@ fn call_chat_completion(
     }
     let url = format!("{}/chat/completions", probe.api_v1);
     let body_str = json::Val::Obj(payload).to_json();
-    let resp = http_request("POST", &url, &hdrs, Some(body_str.as_bytes()), timeout_s)?;
+    let retry_s = cfg.get("connect_retry_s").and_then(|v| v.as_usize()).unwrap_or(36);
+    let max_tries = (retry_s / 2).max(1);
+    let mut attempt = 0usize;
+    let resp = loop {
+        attempt += 1;
+        match http_request("POST", &url, &hdrs, Some(body_str.as_bytes()), timeout_s) {
+            Ok(r) => break r,
+            Err(e) if e.starts_with("connect ") && attempt < max_tries => {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let resp_txt = String::from_utf8_lossy(&resp.body);
     if resp.status >= 400 {
         return Err(format!("HTTP {}: {}", resp.status, truncate_chars(&resp_txt, 400)));
@@ -3286,7 +3298,18 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
         .unwrap_or("llama.cpp")
         .to_string();
     let api_key = resolve_api_key(&h.cfg, &h.cfg_dir);
-    let probe = probe_backend(&api_url, &api_key, &provider_cfg);
+    let mut probe = probe_backend(&api_url, &api_key, &provider_cfg);
+    if !probe.healthy {
+        let wait_s = h.cfg.get("connect_retry_s").and_then(|v| v.as_usize()).unwrap_or(36);
+        let tries = wait_s / 2;
+        for _ in 0..tries {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            probe = probe_backend(&api_url, &api_key, &provider_cfg);
+            if probe.healthy {
+                break;
+            }
+        }
+    }
 
     let cfg_model = h.cfg.get("model").and_then(|v| v.as_str()).unwrap_or("auto").trim();
     let model = if cfg_model.is_empty() || cfg_model == "auto" {
