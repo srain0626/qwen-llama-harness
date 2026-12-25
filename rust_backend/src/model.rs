@@ -124,6 +124,7 @@ pub struct LoadOptions {
     pub spec_type: SpecType,
     pub spec_draft_n_max: usize,
     pub vram_reserve_mb: u64,
+    pub preserve_thinking: bool,
 }
 
 impl Default for LoadOptions {
@@ -140,6 +141,7 @@ impl Default for LoadOptions {
             spec_type: SpecType::None,
             spec_draft_n_max: 0,
             vram_reserve_mb: 512,
+            preserve_thinking: true,
         }
     }
 }
@@ -850,6 +852,25 @@ impl Model {
         cur_tok: u32,
         n_draft: usize,
     ) -> Result<(usize, usize, Vec<u32>), String> {
+        let mut greedy = crate::sampler::SamplingParams::default();
+        greedy.temperature = 0.0;
+        let mut sampler = crate::sampler::Sampler::new(1);
+        self.rocm_mtp_step_with_sampler(slot, cur_tok, n_draft, &mut sampler, &[], &greedy)
+    }
+
+    /// True draft-then-verify batched MTP decode cycle on `RocmQwen4Plan` supporting BOTH:
+    /// - greedy (`params.temperature <= 1e-5`): 12-byte on-GPU argmax fast path (zero logit D2H)
+    /// - stochastic (`params.temperature > 1e-5`): exact lossless Leviathan et al. (2023)
+    ///   speculative verification against the target `top_k`/`top_p`/`min_p`/`temp` distribution.
+    pub fn rocm_mtp_step_with_sampler(
+        &self,
+        slot: &mut Slot,
+        cur_tok: u32,
+        n_draft: usize,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        params: &crate::sampler::SamplingParams,
+    ) -> Result<(usize, usize, Vec<u32>), String> {
         let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) else {
             return Err("rocm_qwen4 unavailable".to_string());
         };
@@ -911,42 +932,97 @@ impl Model {
         } else {
             (-1, -1)
         };
-        let (argmax_ids, _) = plan.forward_trunk_batch(
+        let is_greedy = params.temperature <= 1e-5;
+        let (argmax_ids, logits_all) = plan.forward_trunk_batch(
             rocm, &self.cfg, slot.id, pos, b_cnt,
             &emb_batch, &ple_batch, snap0_b, snap1_b, false,
-            false, false, b_cnt >= 2, true,
+            !is_greedy, false, b_cnt >= 2, true,
         )?;
 
-        // 3. Verify drafts sequentially against exact trunk argmax outputs and rollback GPU snap on mismatch!
+        // 3. Verify drafts sequentially (exact argmax if greedy, lossless Leviathan sampling if temp > 0)
+        //    and rollback GPU snap on mismatch!
         let draft_proposed = drafts.len();
         let mut accepted = 0usize;
         let mut out_toks = Vec::with_capacity(b_cnt);
-        let mut keep_b = 1usize; // how many input tokens of [cur_tok, d1, d2] stay committed
-        if !drafts.is_empty() && argmax_ids[0] == drafts[0] {
-            accepted += 1;
-            out_toks.push(drafts[0]);
-            keep_b = 2;
-            if drafts.len() >= 2 && argmax_ids[1] == drafts[1] {
+        let mut keep_b = 1usize;
+        if is_greedy {
+            if !drafts.is_empty() && argmax_ids[0] == drafts[0] {
                 accepted += 1;
-                out_toks.push(drafts[1]);
-                out_toks.push(argmax_ids[2]);
-                keep_b = 3;
-                // Queue MTP KV refresh for pos & pos+1 using exact h_batch_dev[0] and h_batch_dev[1]
-                slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
-                slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
-            } else {
-                out_toks.push(argmax_ids[1]);
-                if b_cnt == 3 {
-                    plan.restore_gpu_snap(rocm, slot.id, 1);
-                    plan.set_last_h_from_batch(rocm, slot.id, 1);
+                out_toks.push(drafts[0]);
+                keep_b = 2;
+                if drafts.len() >= 2 && argmax_ids[1] == drafts[1] {
+                    accepted += 1;
+                    out_toks.push(drafts[1]);
+                    out_toks.push(argmax_ids[2]);
+                    keep_b = 3;
+                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                    slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
+                } else {
+                    out_toks.push(argmax_ids[1]);
+                    if b_cnt == 3 {
+                        plan.restore_gpu_snap(rocm, slot.id, 1);
+                        plan.set_last_h_from_batch(rocm, slot.id, 1);
+                    }
+                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
                 }
-                slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+            } else {
+                out_toks.push(argmax_ids[0]);
+                if b_cnt >= 2 {
+                    plan.restore_gpu_snap(rocm, slot.id, 0);
+                    plan.set_last_h_from_batch(rocm, slot.id, 0);
+                }
             }
         } else {
-            out_toks.push(argmax_ids[0]);
-            if b_cnt >= 2 {
-                plan.restore_gpu_snap(rocm, slot.id, 0);
-                plan.set_last_h_from_batch(rocm, slot.id, 0);
+            let vocab = self.cfg.vocab_size;
+            let mut tmp_hist = history.to_vec();
+            if tmp_hist.last().copied() != Some(cur_tok) {
+                tmp_hist.push(cur_tok);
+            }
+            let (ok0, tok0) = sampler.verify_or_sample_draft(
+                &logits_all[..vocab],
+                &tmp_hist,
+                params,
+                drafts.first().copied(),
+            );
+            if ok0 && !drafts.is_empty() {
+                accepted += 1;
+                out_toks.push(tok0);
+                tmp_hist.push(tok0);
+                keep_b = 2;
+                let (ok1, tok1) = sampler.verify_or_sample_draft(
+                    &logits_all[vocab..2 * vocab],
+                    &tmp_hist,
+                    params,
+                    drafts.get(1).copied(),
+                );
+                if ok1 && drafts.len() >= 2 {
+                    accepted += 1;
+                    out_toks.push(tok1);
+                    tmp_hist.push(tok1);
+                    let (_, bonus) = sampler.verify_or_sample_draft(
+                        &logits_all[2 * vocab..3 * vocab],
+                        &tmp_hist,
+                        params,
+                        None,
+                    );
+                    out_toks.push(bonus);
+                    keep_b = 3;
+                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                    slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
+                } else {
+                    out_toks.push(tok1);
+                    if b_cnt == 3 {
+                        plan.restore_gpu_snap(rocm, slot.id, 1);
+                        plan.set_last_h_from_batch(rocm, slot.id, 1);
+                    }
+                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                }
+            } else {
+                out_toks.push(tok0);
+                if b_cnt >= 2 {
+                    plan.restore_gpu_snap(rocm, slot.id, 0);
+                    plan.set_last_h_from_batch(rocm, slot.id, 0);
+                }
             }
         }
 
@@ -957,6 +1033,29 @@ impl Model {
         slot.ple_token_hist.truncate(base_hist_len + keep_b);
         slot.n_past = pos + keep_b;
         Ok((draft_proposed, accepted, out_toks))
+    }
+
+    /// Evaluate a single token at `slot.n_past` and return either greedy argmax or sampled token.
+    pub fn eval_single_sampled(
+        &self,
+        slot: &mut Slot,
+        token: u32,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        params: &crate::sampler::SamplingParams,
+    ) -> Option<u32> {
+        if params.temperature <= 1e-5 {
+            let (id, _) = self.eval_single_argmax(slot, token);
+            return id;
+        }
+        let pos = slot.n_past;
+        if pos >= slot.n_ctx {
+            return None;
+        }
+        let mut logits = self.forward_token(slot, token, pos);
+        slot.tokens.push(token);
+        slot.n_past += 1;
+        Some(sampler.sample(&mut logits, history, params))
     }
 
     /// Evaluate a single token at `pos` inside `slot`, returning logits `[vocab_size]`.

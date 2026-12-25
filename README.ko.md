@@ -57,7 +57,7 @@
   - `python harness.py --export-dataset ./export [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.35] [--only-gold] [--strip-reasoning]`로 Unsloth/TRL OpenAI JSONL, LLaMA-Factory ShareGPT JSONL + `dataset_info.json`, DPO, GRPO 형식으로 내보낼 수 있습니다(GUI·TUI 통계 탭 지원).
 - **플러그형 추론 백엔드 인터페이스(`v3.11.0`)**:
   - `InferenceBackend` 및 `BackendCapabilities`로 `llama.cpp` 의존성을 분리했습니다(`backend.provider`: `"llama.cpp"`, `"ferrum"`, `"openai-compat"`, `"custom"` 모듈 로더 및 `register_backend()`).
-- **`ferrum` — 외부 크레이트 0개 순수 Rust ROCm/Vulkan/CPU 하이브리드 자체 백엔드(`v3.12.0`, `v3.13.0`에서 `ferrum 0.2.0`, `v3.14.0`에서 `ferrum 0.3.0`)**:
+- **`ferrum` — 외부 크레이트 0개 순수 Rust ROCm/Vulkan/CPU 하이브리드 자체 백엔드(`v3.12.0`, `v3.13.0`에서 `ferrum 0.2.0`, `v3.14.0`에서 `ferrum 0.3.0`, `v3.14.1`에서 `ferrum 0.3.1`)**:
   - `rust_backend/`에 위치한 무의존성(`std` 전용, ~`1.1 MB` 스트립 바이너리) 추론 엔진 및 `llama.cpp` 호환 HTTP/SSE 서버(`/health`, `/v1/models`, `/props`, `/slots`, `/metrics`, `/tokenize`, `/detokenize`, `/v1/completions`, `/v1/chat/completions`)입니다.
   - **동적 ROCm/HIP (`amdhip64` + `hiprtc`)**: 컴파일 시 SDK 없이 실행 시 감지한 `gfx*` 아키텍처에 맞춰 배리어 없는 웨이브-행(`128`스레드 블록당 `4`행, `#pragma unroll`, `hipHostMallocMapped` 제로카피 스테이징 기본 + `FERRUM_ROCM_MAPPED=0` VRAM DMA 폴백, `max_y = 262144`) 양자화 GEMV 커널을 JIT 컴파일하고 `.hsaco`로 캐시합니다.
   - **순수 Rust Vulkan 1.2/1.3 (`vulkan-1.dll`/`libvulkan.so.1`)**: `glslc`/`shaderc` 없이 메모리에서 직접 **SPIR-V 1.3 바이트코드**(`F32`/`F16`/`BF16`/`Q4_0`/`Q4_1`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`)를 생성하고 서브블록 병렬 리덕션(블록당 4/16스레드, `max_y = 262144`)으로 실행합니다.
@@ -71,6 +71,7 @@
     | 장문 콜드 (`249–252 tok`, `gen=128`) | wall / `pp` / `tg` | `3.588s` / `171.7 t/s` (`1450.4ms`) / `59.7 t/s` | `3.333s` / `189.0 t/s` (`1333.3ms`) / `66.0 t/s` | `3.412s` / `184.6 t/s` (`1365.0ms`) / `64.1 t/s` |
     | 장문 웜 (프리픽스 재사용) | wall / `pp` / `tg` | `1.897s` / `56.1ms` (`cache_n=245`) / `69.1 t/s` | `1.808s` / `26.2ms` (`cache_n=251`) / `73.6 t/s` | `1.886s` / `27.0ms` (`cache_n=251`) / `70.6 t/s` |
     모델 로딩은 `36.2s`(`ferrum 0.2.0`)에서 `12.2s`(`16K`) / `13.1s`(`65K`)로 단축됐습니다. 같은 세션의 피크 클럭 구간에서는 `pp 387–392 t/s`(`643–651ms`), `tg 89.7 t/s`(`2.129s` wall)까지 기록했습니다.
+  - **실운영 `llama-server` 호환(`ferrum 0.3.1`, `v3.14.1`)**: `temperature > 0`(`0.6`) 무손실 확률적 MTP 추측 샘플링(Leviathan et al. 2023) 및 `O(V)` top-K 샘플러, 공식 Qwen4 XML 도구/사고 템플릿(`<|im_start|>tool`, `<function=...><parameter=...>`, `--no-reasoning-preserve`), `stream_options.include_usage`를 포함한 실시간 SSE `delta.reasoning_content` / `delta.content` / `delta.tool_calls` 분리, 쉼표 다중 `--alias`, `llama-server` 호환 `/slots`·로그 포맷, `harness_ui.py` `ferrum` 프로세스 모니터링(Windows PDH 및 Linux `/proc`)을 지원합니다.
   - 빌드: `rust_backend/`에서 `cargo build --release` 후 `ferrum --list-devices`, `ferrum bench --hybrid-auto`, `ferrum serve -m model.gguf --port 8080 -np 2 -kvu`. 설정 `"backend": {"provider": "ferrum"}`으로 연결하며 `--doctor`에서 자동 탐지됩니다. 향후 자체 백엔드를 하네스 루프 수정 없이 연결할 수 있습니다.
 - **모델 비교용 영속 벤치마크 기록 & 멀티 슬롯 텔레메트리(`v3.9.0`)**:
   - 매 에이전트 작업과 LLM 호출을 마스킹된 append-only 형식으로 `<metrics_dir>/agent_runs.jsonl`, 엑셀/스프레드시트용 `agent_runs.csv`, 저수준 `llm_calls.jsonl`(프리필/생성 `t/s`, TTFT, KV hit %, LCP 유사도, MTP draft 수락률·평균 길이, VRAM/GPU/CPU/RAM/전력 스냅샷), 집계 파일 `model_comparison.json`에 저장합니다(`metrics.enabled`, `metrics.dir`, `metrics.export_csv`, `metrics.log_llm_calls`).

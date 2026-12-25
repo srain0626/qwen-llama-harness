@@ -835,6 +835,11 @@ class WindowsPdhSys:
             "cpu_total": r"\Processor(_Total)\% Processor Time",
             "ram_avail_mb": r"\Memory\Available MBytes",
             "committed_pct": r"\Memory\% Committed Bytes In Use",
+            "ferrum_ws": r"\Process(ferrum)\Working Set",
+            "ferrum_private": r"\Process(ferrum)\Private Bytes",
+            "ferrum_cpu": r"\Process(ferrum)\% Processor Time",
+            "ferrum_pid": r"\Process(ferrum)\ID Process",
+            "ferrum_elapsed": r"\Process(ferrum)\Elapsed Time",
             "llama_ws": r"\Process(llama)\Working Set",
             "llama_private": r"\Process(llama)\Private Bytes",
             "llama_cpu": r"\Process(llama)\% Processor Time",
@@ -938,13 +943,13 @@ class WindowsPdhSys:
                 self._open(self.gpu_pid)
             self.pdh.PdhCollectQueryData(self.query)
             v = {k: self._value(h) for k, h in self.counters.items()}
-            prefix = "llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "llama")
+            prefix = "ferrum" if v.get("ferrum_pid") else ("llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "ferrum"))
             pid = int(v[f"{prefix}_pid"]) if v.get(f"{prefix}_pid") else None
             if pid != self.gpu_pid:
                 self._open(pid)
                 self.pdh.PdhCollectQueryData(self.query)
                 v = {k: self._value(h) for k, h in self.counters.items()}
-                prefix = "llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "llama")
+                prefix = "ferrum" if v.get("ferrum_pid") else ("llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "ferrum"))
             info.cpu_total = v.get("cpu_total")
             info.committed_pct = v.get("committed_pct")
             info.llama_pid = pid
@@ -1037,7 +1042,7 @@ class PosixProcSys:
                 try:
                     with open(f"/proc/{name}/comm", encoding="utf-8", errors="ignore") as f:
                         comm = f.read().strip().lower()
-                    if comm in ("llama-server", "llama", "llama-cli"):
+                    if comm in ("ferrum", "llama-server", "llama", "llama-cli"):
                         self._llama_pid = int(name)
                         return self._llama_pid
                 except OSError:

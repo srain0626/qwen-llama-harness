@@ -109,6 +109,23 @@ fn write_json(sock: &mut TcpStream, status: u16, reason: &str, val: &json::Val) 
     write_http(sock, status, reason, "application/json", s.as_bytes());
 }
 
+fn alias_list(raw: &str) -> Vec<String> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if list.is_empty() {
+        vec![raw.trim().to_string()]
+    } else {
+        list
+    }
+}
+
+fn primary_alias(raw: &str) -> String {
+    alias_list(raw).into_iter().next().unwrap_or_default()
+}
+
 fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
     let mut reader = BufReader::new(sock.try_clone().map_err(|e| e.to_string())?);
     let mut writer = sock;
@@ -171,19 +188,44 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
 
     match (method, path) {
         ("GET", "/v1/models") => {
-            let mut m = BTreeMap::new();
-            m.insert("id".to_string(), json::Val::Str(state.model.model_alias.clone()));
-            m.insert("object".to_string(), json::Val::Str("model".to_string()));
-            m.insert("owned_by".to_string(), json::Val::Str("ferrum".to_string()));
+            let data: Vec<json::Val> = alias_list(&state.model.model_alias)
+                .into_iter()
+                .map(|id| {
+                    let mut m = BTreeMap::new();
+                    m.insert("id".to_string(), json::Val::Str(id));
+                    m.insert("object".to_string(), json::Val::Str("model".to_string()));
+                    m.insert("owned_by".to_string(), json::Val::Str("ferrum".to_string()));
+                    json::Val::Obj(m)
+                })
+                .collect();
             let mut root = BTreeMap::new();
             root.insert("object".to_string(), json::Val::Str("list".to_string()));
-            root.insert("data".to_string(), json::Val::Arr(vec![json::Val::Obj(m)]));
+            root.insert("data".to_string(), json::Val::Arr(data));
             write_json(&mut writer, 200, "OK", &json::Val::Obj(root));
         }
         ("GET", "/props") => {
             let mut caps = BTreeMap::new();
             caps.insert("supports_tools".to_string(), json::Val::Bool(true));
+            caps.insert("supports_tool_calls".to_string(), json::Val::Bool(true));
+            caps.insert("supports_parallel_tool_calls".to_string(), json::Val::Bool(true));
+            caps.insert("supports_preserve_reasoning".to_string(), json::Val::Bool(true));
             caps.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
+            caps.insert(
+                "reasoning_effort_levels".to_string(),
+                json::Val::Arr(vec![
+                    json::Val::Str("low".to_string()),
+                    json::Val::Str("high".to_string()),
+                    json::Val::Str("xhigh".to_string()),
+                ]),
+            );
+            caps.insert(
+                "reasoning_effort_rejected".to_string(),
+                json::Val::Arr(vec![
+                    json::Val::Str("minimal".to_string()),
+                    json::Val::Str("medium".to_string()),
+                    json::Val::Str("max".to_string()),
+                ]),
+            );
             caps.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
             caps.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(false));
 
@@ -193,7 +235,7 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             root.insert("default_generation_settings".to_string(), json::Val::Obj(dgs));
             root.insert("total_slots".to_string(), json::Val::Num(state.model.opts.n_slots as f64));
             root.insert("model_path".to_string(), json::Val::Str(state.model.gguf.path.to_string_lossy().into_owned()));
-            root.insert("model_alias".to_string(), json::Val::Str(state.model.model_alias.clone()));
+            root.insert("model_alias".to_string(), json::Val::Str(primary_alias(&state.model.model_alias)));
             root.insert("ferrum_backend".to_string(), json::Val::Str(state.model.engine.summary()));
             root.insert("ferrum_gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
             root.insert("ferrum_cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
@@ -218,12 +260,19 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 .iter()
                 .map(|s| {
                     let mut m = BTreeMap::new();
+                    let mut nt = BTreeMap::new();
+                    nt.insert("n_decoded".to_string(), json::Val::Num(s.n_decoded as f64));
                     m.insert("id".to_string(), json::Val::Num(s.id as f64));
+                    m.insert("id_task".to_string(), json::Val::Num(s.id_task as f64));
                     m.insert("is_processing".to_string(), json::Val::Bool(s.busy));
                     m.insert("n_ctx".to_string(), json::Val::Num(s.n_ctx as f64));
                     m.insert("n_past".to_string(), json::Val::Num(s.n_past as f64));
                     m.insert("n_decoded".to_string(), json::Val::Num(s.n_decoded as f64));
                     m.insert("prompt_tokens".to_string(), json::Val::Num(s.tokens.len() as f64));
+                    m.insert("n_prompt_tokens".to_string(), json::Val::Num(s.n_prompt_tokens as f64));
+                    m.insert("n_prompt_tokens_processed".to_string(), json::Val::Num(s.n_past as f64));
+                    m.insert("n_prompt_tokens_cache".to_string(), json::Val::Num(s.n_prompt_tokens_cache as f64));
+                    m.insert("next_token".to_string(), json::Val::Arr(vec![json::Val::Obj(nt)]));
                     json::Val::Obj(m)
                 })
                 .collect();
@@ -341,17 +390,25 @@ fn generate_for_prompt(
         pool.acquire_slot(&prompt_ids)
             .ok_or_else(|| "all inference slots busy".to_string())?
     };
-    eprintln!("slot select: slot {} | task {} | LCP similarity {:.3}", slot_id, task_id, sim);
+    let f_keep = (reuse_n as f64) / (prompt_n.max(1) as f64);
+    eprintln!("selected slot by LCP similarity, f_sim_best = {:.3}, f_keep = {:.3}", sim, f_keep);
+    eprintln!("slot launch_slot_with_task: id {} | task {} | processing task", slot_id, task_id);
 
-    // Move slot ownership temporarily out of mutex? Wait: borrow inside scoped block safely via
-    // index swap so other slots stay inspectable by `/slots` during generation.
+    // Move slot ownership temporarily out of mutex via index swap so other slots stay inspectable
+    // by `/slots` during generation.
     let t_prompt0 = Instant::now();
     let mut slot = {
         let mut pool = state.kv_pool.lock().unwrap();
-        std::mem::replace(
-            &mut pool.slots[slot_id],
-            crate::kv_cache::Slot::new(slot_id, 1, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false),
-        )
+        let placeholder = crate::kv_cache::Slot::new(slot_id, 1, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false);
+        let mut taken = std::mem::replace(&mut pool.slots[slot_id], placeholder);
+        taken.id_task = task_id;
+        taken.n_prompt_tokens = prompt_n;
+        taken.n_prompt_tokens_cache = reuse_n;
+        pool.slots[slot_id].busy = true;
+        pool.slots[slot_id].id_task = task_id;
+        pool.slots[slot_id].n_prompt_tokens = prompt_n;
+        pool.slots[slot_id].n_prompt_tokens_cache = reuse_n;
+        taken
     };
     let res = (|| {
         state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
@@ -361,12 +418,12 @@ fn generate_for_prompt(
             && state.model.cfg.n_nextn_layers > 0
             && state.model.opts.spec_draft_n_max > 0;
         let is_greedy = params.temperature <= 1e-5;
-        let use_rocm_fast = state.model.has_rocm_qwen4() && is_greedy;
+        let use_rocm_fast = state.model.has_rocm_qwen4();
 
         let (first_id_opt, mut logits) = state.model.eval_tokens_prefill(
             &mut slot,
             eval_slice,
-            !use_rocm_fast,
+            !is_greedy || !use_rocm_fast,
             use_rocm_fast && want_mtp,
         );
         let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
@@ -396,8 +453,10 @@ fn generate_for_prompt(
         if use_rocm_fast {
             let mut cur_tok = if let Some(forced) = guard.next_forced() {
                 forced
-            } else {
+            } else if is_greedy {
                 first_id_opt.unwrap_or(0)
+            } else {
+                sampler.sample(&mut logits, &history, params)
             };
             let emit_tok = |tid: u32, raw_text: &mut String, gen_ids: &mut Vec<u32>, history: &mut Vec<u32>, slot: &mut crate::kv_cache::Slot, guard: &mut ThinkingGuard, on_delta: &mut Option<&mut dyn FnMut(&str)>, finish_reason: &mut &str| -> bool {
                 guard.observe(tid);
@@ -429,7 +488,7 @@ fn generate_for_prompt(
             if max_gen > 0 && !emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
                 while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
                     if let Some(forced) = guard.next_forced() {
-                        let _ = state.model.eval_single_argmax(&mut slot, cur_tok);
+                        let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
                         cur_tok = forced;
                         if emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
                             break;
@@ -437,9 +496,16 @@ fn generate_for_prompt(
                         continue;
                     }
                     let step = if want_mtp {
-                        state.model.rocm_mtp_step(&mut slot, cur_tok, state.model.opts.spec_draft_n_max)
+                        state.model.rocm_mtp_step_with_sampler(
+                            &mut slot,
+                            cur_tok,
+                            state.model.opts.spec_draft_n_max,
+                            &mut sampler,
+                            &history,
+                            params,
+                        )
                     } else {
-                        let (no, _) = state.model.eval_single_argmax(&mut slot, cur_tok);
+                        let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
                         Ok((0, 0, no.into_iter().collect()))
                     };
                     match step {
@@ -599,7 +665,7 @@ fn generate_for_prompt(
         let n_past = slot.n_past;
         slot.busy = false;
         pool.slots[slot_id] = slot;
-        eprintln!("slot release: id {} | task {} | n_past = {}", slot_id, task_id, n_past);
+        eprintln!("slot release: id {} | task {} | stop processing: n_tokens = {}, truncated = 0", slot_id, task_id, n_past);
     }
 
     if let Ok(ref g) = res {
@@ -609,11 +675,212 @@ fn generate_for_prompt(
         let pps = (p_eval as f64) / (g.prompt_ms.max(0.001) / 1000.0);
         let eps = (g.eval_n.max(1) as f64) / (g.eval_ms.max(0.001) / 1000.0);
         eprintln!(
-            "slot print_timing: id {} | task {} | prompt eval time = {:.2} ms / {} tokens ({:.2} tokens per second) | eval time = {:.2} ms / {} tokens ({:.2} tokens per second) | total time = {:.2} ms",
-            slot_id, task_id, g.prompt_ms, p_eval, pps, g.eval_ms, g.eval_n, eps, g.prompt_ms + g.eval_ms
+            "slot print_timing: id {} | task {} | prompt eval time = {:.2} ms / {} tokens ({:.2} tokens per second)",
+            slot_id, task_id, g.prompt_ms, p_eval, pps
         );
+        eprintln!(
+            "slot print_timing: id {} | task {} | eval time = {:.2} ms / {} tokens ({:.2} tokens per second)",
+            slot_id, task_id, g.eval_ms, g.eval_n, eps
+        );
+        eprintln!(
+            "slot print_timing: id {} | task {} | total time = {:.2} ms / {} tokens",
+            slot_id, task_id, g.prompt_ms + g.eval_ms, p_eval + g.eval_n
+        );
+        if g.draft_proposed > 0 {
+            let acc = g.draft_accepted as f64 / g.draft_proposed as f64;
+            let steps = (g.eval_n.saturating_sub(g.draft_accepted)).max(1);
+            let mean_len = 1.0 + (g.draft_accepted as f64 / steps as f64);
+            eprintln!(
+                "slot print_timing: id {} | task {} | draft acceptance = {:.3} ({:4} accepted / {:4} generated), mean len = {:.2}",
+                slot_id, task_id, acc, g.draft_accepted, g.draft_proposed, mean_len
+            );
+        }
     }
     res
+}
+
+fn partial_tag_suffix_len(s: &str, tag: &str) -> usize {
+    let max_len = s.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let start = s.len() - len;
+        if s.is_char_boundary(start) && tag.starts_with(&s[start..]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn write_sse_delta(
+    sock: &mut TcpStream,
+    req_id: &str,
+    model_name: &str,
+    is_chat: bool,
+    reasoning: Option<&str>,
+    content: Option<&str>,
+    tool_calls: Option<Vec<json::Val>>,
+) {
+    let mut choice = BTreeMap::new();
+    choice.insert("index".to_string(), json::Val::Num(0.0));
+    if is_chat {
+        let mut delta = BTreeMap::new();
+        if let Some(r) = reasoning {
+            if !r.is_empty() {
+                delta.insert("reasoning_content".to_string(), json::Val::Str(r.to_string()));
+            }
+        }
+        if let Some(c) = content {
+            if !c.is_empty() {
+                delta.insert("content".to_string(), json::Val::Str(c.to_string()));
+            }
+        }
+        if let Some(tcs) = tool_calls {
+            delta.insert("tool_calls".to_string(), json::Val::Arr(tcs));
+        }
+        if delta.is_empty() {
+            return;
+        }
+        choice.insert("delta".to_string(), json::Val::Obj(delta));
+    } else {
+        let txt = content.unwrap_or("");
+        if txt.is_empty() {
+            return;
+        }
+        choice.insert("text".to_string(), json::Val::Str(txt.to_string()));
+    }
+    choice.insert("finish_reason".to_string(), json::Val::Null);
+    let mut chunk = BTreeMap::new();
+    chunk.insert("id".to_string(), json::Val::Str(req_id.to_string()));
+    chunk.insert("object".to_string(), json::Val::Str(if is_chat { "chat.completion.chunk" } else { "text_completion" }.to_string()));
+    chunk.insert("created".to_string(), json::Val::Num(unix_now() as f64));
+    chunk.insert("model".to_string(), json::Val::Str(model_name.to_string()));
+    chunk.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
+    let line = format!("data: {}\n\n", json::Val::Obj(chunk).to_json());
+    let _ = sock.write_all(line.as_bytes());
+    let _ = sock.flush();
+}
+
+struct ChatSseSplitter {
+    in_think: bool,
+    in_tool_call: bool,
+    strip_post_think_nl: bool,
+    buf: String,
+    tool_raw: String,
+}
+
+impl ChatSseSplitter {
+    fn new(started_in_think: bool) -> Self {
+        Self {
+            in_think: started_in_think,
+            in_tool_call: false,
+            strip_post_think_nl: false,
+            buf: String::new(),
+            tool_raw: String::new(),
+        }
+    }
+
+    fn push(&mut self, piece: &str, mut emit: impl FnMut(Option<&str>, Option<&str>)) {
+        if self.in_tool_call {
+            self.tool_raw.push_str(piece);
+            return;
+        }
+        self.buf.push_str(piece);
+        loop {
+            if self.in_think {
+                if let Some(pos) = self.buf.find("</think>") {
+                    if pos > 0 {
+                        emit(Some(&self.buf[..pos]), None);
+                    }
+                    let rem = self.buf[pos + "</think>".len()..].to_string();
+                    self.buf = rem;
+                    self.in_think = false;
+                    self.strip_post_think_nl = true;
+                    continue;
+                }
+                let keep = partial_tag_suffix_len(&self.buf, "</think>");
+                let emit_len = self.buf.len() - keep;
+                if emit_len > 0 {
+                    emit(Some(&self.buf[..emit_len]), None);
+                    self.buf.drain(..emit_len);
+                }
+                break;
+            }
+            if self.strip_post_think_nl {
+                if self.buf.is_empty() {
+                    break;
+                }
+                if self.buf.starts_with("\r\n") {
+                    self.buf.drain(..2);
+                    self.strip_post_think_nl = false;
+                } else if self.buf.starts_with('\n') {
+                    self.buf.drain(..1);
+                    self.strip_post_think_nl = false;
+                } else if self.buf == "\r" {
+                    break;
+                } else {
+                    self.strip_post_think_nl = false;
+                }
+            }
+            let th_pos = self.buf.find("<think>");
+            let tc_pos = self.buf.find("<tool_call>");
+            match (th_pos, tc_pos) {
+                (Some(tp), Some(cp)) if tp < cp => {
+                    if tp > 0 {
+                        emit(None, Some(&self.buf[..tp]));
+                    }
+                    self.buf.drain(..tp + "<think>".len());
+                    self.in_think = true;
+                    continue;
+                }
+                (Some(tp), None) => {
+                    if tp > 0 {
+                        emit(None, Some(&self.buf[..tp]));
+                    }
+                    self.buf.drain(..tp + "<think>".len());
+                    self.in_think = true;
+                    continue;
+                }
+                (_, Some(cp)) => {
+                    if cp > 0 {
+                        emit(None, Some(&self.buf[..cp]));
+                    }
+                    let rest = self.buf[cp..].to_string();
+                    self.buf.clear();
+                    self.tool_raw.push_str(&rest);
+                    self.in_tool_call = true;
+                    break;
+                }
+                (None, None) => {
+                    let keep = partial_tag_suffix_len(&self.buf, "<think>")
+                        .max(partial_tag_suffix_len(&self.buf, "<tool_call>"));
+                    let emit_len = self.buf.len() - keep;
+                    if emit_len > 0 {
+                        emit(None, Some(&self.buf[..emit_len]));
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, mut emit: impl FnMut(Option<&str>, Option<&str>)) -> Vec<crate::chat::ToolCall> {
+        if !self.buf.is_empty() {
+            if self.in_think {
+                emit(Some(&self.buf), None);
+            } else if self.in_tool_call {
+                self.tool_raw.push_str(&self.buf);
+            } else {
+                emit(None, Some(&self.buf));
+            }
+            self.buf.clear();
+        }
+        if self.tool_raw.is_empty() {
+            Vec::new()
+        } else {
+            let (_, _, tcs) = extract_reasoning_and_tools(&self.tool_raw, false);
+            tcs
+        }
+    }
 }
 
 fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is_chat: bool) {
@@ -622,6 +889,11 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
         return;
     };
     let stream = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+    let include_usage = v
+        .get("stream_options")
+        .and_then(|s| s.get("include_usage"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let params = parse_sampling(&v);
 
     let enable_thinking = v
@@ -638,44 +910,67 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
         let tools = v.get("tools").and_then(|x| x.as_arr());
         let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
         let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
-        let p = format_chat_prompt(&state.model.cfg.arch_str, has_im, has_l3, msgs, tools, enable_thinking, effort);
-        (p, enable_thinking == Some(true))
+        format_chat_prompt(
+            &state.model.cfg.arch_str,
+            has_im,
+            has_l3,
+            msgs,
+            tools,
+            enable_thinking,
+            effort,
+            state.model.opts.preserve_thinking,
+        )
     } else {
         (v.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string(), false)
     };
 
+    let model_name = primary_alias(&state.model.model_alias);
     let req_id = format!("ferrum-{}", unix_now());
     if stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
         let _ = writer.write_all(hdr.as_bytes());
         let _ = writer.flush();
-        let model_name = state.model.model_alias.clone();
         let mut sock_clone = writer.try_clone().ok();
+        let mut splitter = ChatSseSplitter::new(started_in_think);
         let mut cb = |piece: &str| {
             if let Some(ref mut s) = sock_clone {
-                let mut delta = BTreeMap::new();
-                let mut choice = BTreeMap::new();
                 if is_chat {
-                    delta.insert("content".to_string(), json::Val::Str(piece.to_string()));
-                    choice.insert("delta".to_string(), json::Val::Obj(delta));
+                    splitter.push(piece, |r, c| {
+                        write_sse_delta(s, &req_id, &model_name, true, r, c, None);
+                    });
                 } else {
-                    choice.insert("text".to_string(), json::Val::Str(piece.to_string()));
+                    write_sse_delta(s, &req_id, &model_name, false, None, Some(piece), None);
                 }
-                choice.insert("index".to_string(), json::Val::Num(0.0));
-                choice.insert("finish_reason".to_string(), json::Val::Null);
-                let mut chunk = BTreeMap::new();
-                chunk.insert("id".to_string(), json::Val::Str(req_id.clone()));
-                chunk.insert("object".to_string(), json::Val::Str(if is_chat { "chat.completion.chunk" } else { "text_completion" }.to_string()));
-                chunk.insert("created".to_string(), json::Val::Num(unix_now() as f64));
-                chunk.insert("model".to_string(), json::Val::Str(model_name.clone()));
-                chunk.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
-                let line = format!("data: {}\n\n", json::Val::Obj(chunk).to_json());
-                let _ = s.write_all(line.as_bytes());
-                let _ = s.flush();
             }
         };
         let gen = generate_for_prompt(state, &prompt, started_in_think, &params, Some(&mut cb));
-        let fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
+        let mut fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
+        if is_chat {
+            if let Some(ref mut s) = sock_clone {
+                let tcs = splitter.finish(|r, c| {
+                    write_sse_delta(s, &req_id, &model_name, true, r, c, None);
+                });
+                if !tcs.is_empty() {
+                    let tc_vals: Vec<json::Val> = tcs
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, tc)| {
+                            let mut fn_map = BTreeMap::new();
+                            fn_map.insert("name".to_string(), json::Val::Str(tc.name.clone()));
+                            fn_map.insert("arguments".to_string(), json::Val::Str(tc.arguments.clone()));
+                            let mut obj = BTreeMap::new();
+                            obj.insert("index".to_string(), json::Val::Num(idx as f64));
+                            obj.insert("id".to_string(), json::Val::Str(tc.id.clone()));
+                            obj.insert("type".to_string(), json::Val::Str("function".to_string()));
+                            obj.insert("function".to_string(), json::Val::Obj(fn_map));
+                            json::Val::Obj(obj)
+                        })
+                        .collect();
+                    write_sse_delta(s, &req_id, &model_name, true, None, None, Some(tc_vals));
+                    fr = "tool_calls";
+                }
+            }
+        }
         let mut choice = BTreeMap::new();
         choice.insert("index".to_string(), json::Val::Num(0.0));
         if is_chat {
@@ -687,8 +982,31 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
         let mut done = BTreeMap::new();
         done.insert("id".to_string(), json::Val::Str(req_id));
         done.insert("object".to_string(), json::Val::Str(if is_chat { "chat.completion.chunk" } else { "text_completion" }.to_string()));
-        done.insert("model".to_string(), json::Val::Str(state.model.model_alias.clone()));
+        done.insert("created".to_string(), json::Val::Num(unix_now() as f64));
+        done.insert("model".to_string(), json::Val::Str(model_name));
         done.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
+        if include_usage {
+            if let Ok(ref g) = gen {
+                let mut usage = BTreeMap::new();
+                usage.insert("prompt_tokens".to_string(), json::Val::Num(g.prompt_n as f64));
+                usage.insert("completion_tokens".to_string(), json::Val::Num(g.eval_n as f64));
+                usage.insert("total_tokens".to_string(), json::Val::Num((g.prompt_n + g.eval_n) as f64));
+                done.insert("usage".to_string(), json::Val::Obj(usage));
+                let mut timings = BTreeMap::new();
+                timings.insert("cache_n".to_string(), json::Val::Num(g.reuse_n as f64));
+                timings.insert("prompt_n".to_string(), json::Val::Num(g.prompt_n.saturating_sub(g.reuse_n) as f64));
+                timings.insert("prompt_ms".to_string(), json::Val::Num(g.prompt_ms));
+                timings.insert("predicted_n".to_string(), json::Val::Num(g.eval_n as f64));
+                timings.insert("predicted_ms".to_string(), json::Val::Num(g.eval_ms));
+                timings.insert(
+                    "predicted_per_second".to_string(),
+                    json::Val::Num((g.eval_n as f64) / (g.eval_ms.max(0.001) / 1000.0)),
+                );
+                timings.insert("draft_n".to_string(), json::Val::Num(g.draft_proposed as f64));
+                timings.insert("draft_n_accepted".to_string(), json::Val::Num(g.draft_accepted as f64));
+                done.insert("timings".to_string(), json::Val::Obj(timings));
+            }
+        }
         let _ = writer.write_all(format!("data: {}\n\ndata: [DONE]\n\n", json::Val::Obj(done).to_json()).as_bytes());
         let _ = writer.flush();
         return;
@@ -751,7 +1069,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     root.insert("id".to_string(), json::Val::Str(req_id));
     root.insert("object".to_string(), json::Val::Str(if is_chat { "chat.completion" } else { "text_completion" }.to_string()));
     root.insert("created".to_string(), json::Val::Num(unix_now() as f64));
-    root.insert("model".to_string(), json::Val::Str(state.model.model_alias.clone()));
+    root.insert("model".to_string(), json::Val::Str(model_name));
     root.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
     root.insert("usage".to_string(), json::Val::Obj(usage));
     root.insert("timings".to_string(), json::Val::Obj(timings));
@@ -772,7 +1090,7 @@ mod tests {
         let mut opts = LoadOptions::default();
         opts.n_slots = 2;
         opts.n_ctx = 128;
-        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-mini".to_string())).unwrap());
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-mini,ferrum-alias".to_string())).unwrap());
         let srv = spawn_ephemeral_server(Arc::new(ServerState::new(model, None))).unwrap();
 
         let http_req = |raw: &str| -> String {
@@ -783,13 +1101,17 @@ mod tests {
             out
         };
 
+        let models = http_req("GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(models.contains("\"id\":\"ferrum-mini\"") && models.contains("\"id\":\"ferrum-alias\""));
+
         let props = http_req("GET /props HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         assert!(props.contains("200 OK"));
+        assert!(props.contains("\"model_alias\":\"ferrum-mini\""));
         assert!(props.contains("\"supports_per_request_thinking_budget\":true"));
         assert!(props.contains("\"kv_prefix_mutates_on_effort_change\":false"));
 
         let slots = http_req("GET /slots HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
-        assert!(slots.contains("\"id\":0") && slots.contains("\"id\":1"));
+        assert!(slots.contains("\"id\":0") && slots.contains("\"id\":1") && slots.contains("\"n_prompt_tokens_processed\""));
 
         let body = r#"{"messages":[{"role":"user","content":"ab"}],"max_tokens":4,"temperature":0,"reasoning_budget":2}"#;
         let resp = http_req(&format!(
@@ -798,12 +1120,31 @@ mod tests {
         ));
         assert!(resp.contains("200 OK") && resp.contains("chat.completion") && resp.contains("\"timings\":"));
 
-        let sbody = r#"{"messages":[{"role":"user","content":"ab"}],"max_tokens":3,"temperature":0,"stream":true}"#;
+        let sbody = r#"{"messages":[{"role":"user","content":"ab"}],"max_tokens":3,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}"#;
         let sresp = http_req(&format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             sbody.len(), sbody
         ));
-        assert!(sresp.contains("text/event-stream") && sresp.contains("data: [DONE]"));
+        assert!(sresp.contains("text/event-stream") && sresp.contains("\"usage\":") && sresp.contains("data: [DONE]"));
+
+        // Verify incremental SSE splitting of reasoning_content vs content vs tool_calls across chunk boundaries
+        let mut sp = ChatSseSplitter::new(true);
+        let mut got_r = String::new();
+        let mut got_c = String::new();
+        for tok in ["plan", "ning</th", "ink>\n", "Hello", " <tool_", "call><function=ls></function></tool_call>"] {
+            sp.push(tok, |r, c| {
+                if let Some(rs) = r { got_r.push_str(rs); }
+                if let Some(cs) = c { got_c.push_str(cs); }
+            });
+        }
+        let tcs = sp.finish(|r, c| {
+            if let Some(rs) = r { got_r.push_str(rs); }
+            if let Some(cs) = c { got_c.push_str(cs); }
+        });
+        assert_eq!(got_r, "planning");
+        assert_eq!(got_c, "Hello ");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "ls");
 
         let _ = std::fs::remove_file(&p);
     }

@@ -312,6 +312,7 @@ fn msg_content_str(msg: &json::Val) -> String {
 }
 
 /// Render chat completion messages into a model prompt matching Qwen4/ChatML/Llama-3.
+/// Returns `(rendered_prompt, started_in_think)`.
 pub fn format_chat_prompt(
     arch: &str,
     has_im_start: bool,
@@ -320,9 +321,150 @@ pub fn format_chat_prompt(
     tools: Option<&[json::Val]>,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
-) -> String {
+    preserve_thinking: bool,
+) -> (String, bool) {
     let is_qwen4 = arch.eq_ignore_ascii_case("qwen4exp") || arch.to_ascii_lowercase().contains("qwen4");
     let use_chatml = has_im_start || arch.to_ascii_lowercase().contains("qwen") || !has_llama3_hdr;
+
+    if is_qwen4 {
+        let norm_eff = reasoning_effort.map(|eff| match eff.trim().to_ascii_lowercase().as_str() {
+            "off" => "off",
+            "low" | "minimal" => "low",
+            "xhigh" | "max" => "xhigh",
+            _ => "high",
+        });
+        let effort = match enable_thinking {
+            Some(false) => "off",
+            Some(true) | None => norm_eff.unwrap_or("high"),
+        };
+
+        let mut prompt = String::new();
+        prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
+        prompt.push_str(effort);
+        prompt.push('.');
+        if let Some(ts) = tools {
+            if !ts.is_empty() {
+                prompt.push_str(
+                    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+                     You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+                );
+                for t in ts {
+                    if t.get("type").and_then(|v| v.as_str()) == Some("function") && t.get("function").is_some() {
+                        prompt.push_str(&t.to_json());
+                    } else if let Some(f) = t.get("function") {
+                        let mut wrap = BTreeMap::new();
+                        wrap.insert("type".to_string(), json::Val::Str("function".to_string()));
+                        wrap.insert("function".to_string(), f.clone());
+                        prompt.push_str(&json::Val::Obj(wrap).to_json());
+                    } else {
+                        let mut wrap = BTreeMap::new();
+                        wrap.insert("type".to_string(), json::Val::Str("function".to_string()));
+                        wrap.insert("function".to_string(), t.clone());
+                        prompt.push_str(&json::Val::Obj(wrap).to_json());
+                    }
+                    prompt.push('\n');
+                }
+                prompt.push_str(
+                    "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+                     <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
+                     {parameter-value}\n</parameter>\n</function>\n</tool_call>",
+                );
+            }
+        }
+        prompt.push_str("<|im_end|>\n");
+
+        let last_user_idx = if !preserve_thinking {
+            messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .map(|(i, _)| i)
+                .last()
+                .map(|i| i as isize)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+
+        for (idx, m) in messages.iter().enumerate() {
+            let raw_role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let role = if raw_role == "developer" { "system" } else { raw_role };
+            if role == "system" || role == "user" {
+                prompt.push_str("<|im_start|>");
+                prompt.push_str(role);
+                prompt.push('\n');
+                prompt.push_str(&msg_content_str(m));
+                prompt.push_str("<|im_end|>\n");
+            } else if role == "assistant" {
+                let reasoning = if !preserve_thinking && (idx as isize) < last_user_idx {
+                    ""
+                } else if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+                    rc.trim()
+                } else if let Some(r) = m.get("reasoning").and_then(|v| v.as_str()) {
+                    r.trim()
+                } else {
+                    ""
+                };
+                let content = msg_content_str(m);
+                prompt.push_str("<|im_start|>assistant\n<think>");
+                prompt.push_str(reasoning);
+                prompt.push_str("</think>");
+                prompt.push_str(content.trim());
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_arr()) {
+                    for tc in tcs {
+                        let fn_obj = tc.get("function");
+                        let name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| tc.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        prompt.push_str("<tool_call>\n<function=");
+                        prompt.push_str(name);
+                        prompt.push_str(">\n");
+                        let args_val = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .or_else(|| tc.get("arguments"));
+                        let parsed_obj: Option<json::Val> = match args_val {
+                            Some(json::Val::Str(s)) => {
+                                let t = s.trim();
+                                if t.is_empty() { None } else { json::parse(t).ok() }
+                            }
+                            Some(v @ json::Val::Obj(_)) => Some(v.clone()),
+                            _ => None,
+                        };
+                        if let Some(json::Val::Obj(map)) = parsed_obj {
+                            for (k, v) in &map {
+                                prompt.push_str("<parameter=");
+                                prompt.push_str(k);
+                                prompt.push_str(">\n");
+                                if let json::Val::Str(s) = v {
+                                    prompt.push_str(s);
+                                } else {
+                                    prompt.push_str(&v.to_json());
+                                }
+                                prompt.push_str("\n</parameter>\n");
+                            }
+                        }
+                        prompt.push_str("</function>\n</tool_call>");
+                    }
+                }
+                prompt.push_str("<|im_end|>\n");
+            } else if role == "tool" {
+                prompt.push_str("<|im_start|>tool\n");
+                prompt.push_str(&msg_content_str(m));
+                prompt.push_str("\n<|im_end|>\n");
+            }
+        }
+        prompt.push_str("<|im_start|>assistant\n<think>");
+        if effort == "off" {
+            prompt.push_str("</think>");
+            return (prompt, false);
+        }
+        return (prompt, true);
+    }
 
     let mut tools_block = String::new();
     if let Some(ts) = tools {
@@ -344,19 +486,6 @@ pub fn format_chat_prompt(
     }
 
     let mut sys_parts = Vec::new();
-    // Note: unlike llama.cpp's Qwen4 Jinja template, ferrum handles reasoning_budget at
-    // sampler level so changing effort mid-task does NOT mutate the KV prefix! When a
-    // caller explicitly passes reasoning_effort, keep it normalized and clean.
-    if is_qwen4 {
-        if let Some(eff) = reasoning_effort {
-            let norm = match eff.trim().to_ascii_lowercase().as_str() {
-                "low" | "off" | "minimal" => "low",
-                "xhigh" | "max" => "xhigh",
-                _ => "high",
-            };
-            sys_parts.push(format!("Reasoning effort is set to {}.", norm));
-        }
-    }
     for m in messages {
         if m.get("role").and_then(|v| v.as_str()) == Some("system") {
             let c = msg_content_str(m);
@@ -442,7 +571,7 @@ pub fn format_chat_prompt(
         }
         prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
     }
-    prompt
+    (prompt, enable_thinking == Some(true))
 }
 
 /// Extract `<think>...</think>` reasoning text and `<tool_call>...</tool_call>`
@@ -564,5 +693,38 @@ mod tests {
         assert_eq!(tc2.len(), 1);
         assert_eq!(tc2[0].name, "read_file");
         assert!(tc2[0].arguments.contains("\"limit\":20"));
+    }
+
+    #[test]
+    fn qwen4_chat_template_xml_tools_and_preserve_thinking() {
+        let msgs_val = json::parse(
+            r#"[
+              {"role":"user","content":"first"},
+              {"role":"assistant","reasoning_content":"old thought","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\",\"line\":5}"}}]},
+              {"role":"tool","tool_call_id":"c1","content":"ok"},
+              {"role":"user","content":"second"}
+            ]"#,
+        ).unwrap();
+        let tools_val = json::parse(r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]"#).unwrap();
+        let msgs = msgs_val.as_arr().unwrap();
+        let tools = tools_val.as_arr();
+
+        let (p_drop, in_think) = format_chat_prompt("qwen4exp", true, false, msgs, tools, None, None, false);
+        assert!(in_think);
+        assert!(p_drop.starts_with("<|im_start|>system\nReasoning effort is set to high."));
+        assert!(p_drop.contains("<function={function-name}>"));
+        assert!(p_drop.contains("<tool_call>\n<function=read_file>\n"));
+        assert!(p_drop.contains("<parameter=path>\na.rs\n</parameter>\n"));
+        assert!(p_drop.contains("<parameter=line>\n5\n</parameter>\n"));
+        assert!(p_drop.contains("<|im_start|>tool\nok\n<|im_end|>\n"));
+        assert!(p_drop.contains("<think></think>"));
+        assert!(!p_drop.contains("old thought"));
+        assert!(p_drop.ends_with("<|im_start|>assistant\n<think>"));
+
+        let (p_keep, in_think_off) = format_chat_prompt("qwen4exp", true, false, msgs, None, Some(false), None, true);
+        assert!(!in_think_off);
+        assert!(p_keep.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
+        assert!(p_keep.contains("<think>old thought</think>"));
+        assert!(p_keep.ends_with("<|im_start|>assistant\n<think></think>"));
     }
 }

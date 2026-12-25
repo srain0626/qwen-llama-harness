@@ -28,7 +28,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.3.0";
+pub const FERRUM_VERSION: &str = "0.3.1";
 
 fn print_help() {
     println!(
@@ -61,6 +61,7 @@ fn print_help() {
            -ctk, --cache-type-k T    KV key cache type: f16 | q8_0 | f32 (default: f16)\n\
            -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | f32 (default: f16)\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
+           --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\
            --spec-type T             none | ngram | draft-mtp (default: none)\n\
            --spec-draft-n-max N      Max speculative draft tokens (default: 0)",
         FERRUM_VERSION
@@ -160,6 +161,18 @@ fn main() {
             "-ctk" | "--cache-type-k" => opts.ctk = KvQuant::parse(&next(&mut i)),
             "-ctv" | "--cache-type-v" => opts.ctv = KvQuant::parse(&next(&mut i)),
             "-t" | "--threads" => n_threads = next(&mut i).parse().unwrap_or(n_threads).max(1),
+            "--no-reasoning-preserve" => opts.preserve_thinking = false,
+            "--no-mmproj" | "--jinja" => {}
+            "-fa" | "--flash-attn" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 1;
+                }
+            }
+            "--fit" | "--load-mode" | "--lazy-mode" | "-b" | "--batch-size"
+            | "-ub" | "--ubatch-size" | "-tb" | "--threads-batch"
+            | "--temp" | "--top-p" | "--top-k" | "--min-p" => {
+                let _ = next(&mut i);
+            }
             "--spec-type" => opts.spec_type = SpecType::parse(&next(&mut i)),
             "--spec-draft-n-max" => opts.spec_draft_n_max = next(&mut i).parse().unwrap_or(0),
             "-p" | "--prompt" => prompt = next(&mut i),

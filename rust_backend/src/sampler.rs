@@ -38,11 +38,15 @@ impl Default for SamplingParams {
 
 pub struct Sampler {
     rng: u64,
+    cand_buf: Vec<(usize, f32)>,
 }
 
 impl Sampler {
     pub fn new(seed: u64) -> Self {
-        Self { rng: if seed == 0 { 0xdead_beef_cafe_babe } else { seed } }
+        Self {
+            rng: if seed == 0 { 0xdead_beef_cafe_babe } else { seed },
+            cand_buf: Vec::with_capacity(256),
+        }
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -55,93 +59,252 @@ impl Sampler {
         ((v >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
-    pub fn sample(&mut self, logits: &mut [f32], history: &[u32], params: &SamplingParams) -> u32 {
+    /// Build a normalized `(token_id, prob)` distribution in `out` in `O(V)` time without
+    /// sorting the entire vocabulary (`248k+` tokens on Qwen4).
+    pub fn build_distribution(
+        logits: &[f32],
+        history: &[u32],
+        params: &SamplingParams,
+        out: &mut Vec<(usize, f32)>,
+    ) {
+        out.clear();
         if logits.is_empty() {
-            return 0;
+            return;
         }
-        // Apply repetition penalty
-        if (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0 {
+        let rp_active = (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0 && !history.is_empty();
+        let patched_owned: Vec<f32>;
+        let scores: &[f32] = if rp_active {
+            let mut v = logits.to_vec();
             let start = history.len().saturating_sub(params.repeat_last_n);
             let mut seen = Vec::with_capacity(history.len() - start);
             for &id in &history[start..] {
                 let idx = id as usize;
-                if idx < logits.len() && !seen.contains(&idx) {
+                if idx < v.len() && !seen.contains(&idx) {
                     seen.push(idx);
-                    if logits[idx] > 0.0 {
-                        logits[idx] /= params.repeat_penalty;
+                    if v[idx] > 0.0 {
+                        v[idx] /= params.repeat_penalty;
                     } else {
-                        logits[idx] *= params.repeat_penalty;
+                        v[idx] *= params.repeat_penalty;
                     }
                 }
             }
-        }
+            patched_owned = v;
+            &patched_owned
+        } else {
+            logits
+        };
 
         if params.temperature <= 1e-5 {
             let mut best_i = 0usize;
             let mut best_v = f32::NEG_INFINITY;
-            for (i, &v) in logits.iter().enumerate() {
+            for (i, &v) in scores.iter().enumerate() {
                 if v > best_v {
                     best_v = v;
                     best_i = i;
                 }
             }
-            return best_i as u32;
+            out.push((best_i, 1.0));
+            return;
         }
 
         let inv_t = 1.0 / params.temperature;
-        let mut cands: Vec<(usize, f32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i, v * inv_t))
-            .collect();
-        cands.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        if params.top_k > 0 && params.top_k < cands.len() {
-            cands.truncate(params.top_k);
+        if params.top_k > 0 && params.top_k <= 256 {
+            let k = params.top_k.min(scores.len());
+            out.reserve(k);
+            let mut min_pos = 0usize;
+            let mut min_val = f32::INFINITY;
+            for (i, &v) in scores.iter().enumerate() {
+                let val = if v.is_nan() { f32::NEG_INFINITY } else { v };
+                if out.len() < k {
+                    out.push((i, val));
+                    if val < min_val {
+                        min_val = val;
+                        min_pos = out.len() - 1;
+                    }
+                } else if val > min_val {
+                    out[min_pos] = (i, val);
+                    min_pos = 0;
+                    min_val = out[0].1;
+                    for (j, &(_, cv)) in out.iter().enumerate().skip(1) {
+                        if cv < min_val {
+                            min_val = cv;
+                            min_pos = j;
+                        }
+                    }
+                }
+            }
+            for (_, v) in out.iter_mut() {
+                *v *= inv_t;
+            }
+            out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        } else {
+            let mut max_raw = f32::NEG_INFINITY;
+            for &v in scores {
+                if v > max_raw {
+                    max_raw = v;
+                }
+            }
+            if !max_raw.is_finite() {
+                out.push((0, 1.0));
+                return;
+            }
+            for (i, &v) in scores.iter().enumerate() {
+                if v.is_finite() {
+                    let s = (v - max_raw) * inv_t;
+                    if s >= -20.0 {
+                        out.push((i, s));
+                    }
+                }
+            }
+            if out.is_empty() {
+                out.push((0, 1.0));
+                return;
+            }
+            if params.top_k > 0 && params.top_k < out.len() {
+                let k = params.top_k;
+                out.select_nth_unstable_by(k - 1, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                out.truncate(k);
+            }
+            out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         }
 
-        let max_l = cands[0].1;
+        let max_l = out[0].1;
         let mut sum = 0.0f32;
-        for (_, v) in &mut cands {
+        for (_, v) in out.iter_mut() {
             *v = (*v - max_l).exp();
             sum += *v;
         }
-        if sum <= 0.0 {
-            return cands[0].0 as u32;
+        if sum <= 0.0 || !sum.is_finite() {
+            let id0 = out[0].0;
+            out.clear();
+            out.push((id0, 1.0));
+            return;
         }
         let inv_s = 1.0 / sum;
-        for (_, v) in &mut cands {
+        for (_, v) in out.iter_mut() {
             *v *= inv_s;
         }
 
         if params.min_p > 0.0 {
-            let thresh = cands[0].1 * params.min_p;
-            let keep = cands.iter().position(|&(_, p)| p < thresh).unwrap_or(cands.len()).max(1);
-            cands.truncate(keep);
+            let thresh = out[0].1 * params.min_p;
+            let keep = out.iter().position(|&(_, p)| p < thresh).unwrap_or(out.len()).max(1);
+            out.truncate(keep);
         }
 
         if params.top_p < 1.0 {
             let mut cum = 0.0f32;
-            let mut keep = cands.len();
-            for (idx, &(_, p)) in cands.iter().enumerate() {
+            let mut keep = out.len();
+            for (idx, &(_, p)) in out.iter().enumerate() {
                 cum += p;
                 if cum >= params.top_p {
                     keep = idx + 1;
                     break;
                 }
             }
-            cands.truncate(keep.max(1));
+            out.truncate(keep.max(1));
         }
 
-        let norm: f32 = cands.iter().map(|&(_, p)| p).sum();
-        let mut r = self.next_f32() * norm;
-        for &(id, p) in &cands {
-            r -= p;
-            if r <= 0.0 {
-                return id as u32;
+        let norm: f32 = out.iter().map(|&(_, p)| p).sum();
+        if norm > 0.0 {
+            let inv_n = 1.0 / norm;
+            for (_, p) in out.iter_mut() {
+                *p *= inv_n;
             }
         }
-        cands[0].0 as u32
+    }
+
+    pub fn sample(&mut self, logits: &mut [f32], history: &[u32], params: &SamplingParams) -> u32 {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution(logits, history, params, &mut cands);
+        let chosen = if cands.is_empty() {
+            0
+        } else if cands.len() == 1 {
+            cands[0].0 as u32
+        } else {
+            let mut r = self.next_f32();
+            let mut pick = cands[0].0 as u32;
+            for &(id, p) in &cands {
+                r -= p;
+                if r <= 0.0 {
+                    pick = id as u32;
+                    break;
+                }
+            }
+            pick
+        };
+        self.cand_buf = cands;
+        chosen
+    }
+
+    /// Exact lossless Leviathan et al. (2023) speculative verification against a deterministic
+    /// greedy draft token `q(d) = 1`. Returns `(accepted, emitted_token_id)`.
+    pub fn verify_or_sample_draft(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        params: &SamplingParams,
+        draft_tok: Option<u32>,
+    ) -> (bool, u32) {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution(logits, history, params, &mut cands);
+        let res = if cands.is_empty() {
+            (false, 0)
+        } else if let Some(d) = draft_tok {
+            if params.temperature <= 1e-5 {
+                let best = cands[0].0 as u32;
+                (best == d, best)
+            } else {
+                let p_d = cands
+                    .iter()
+                    .find(|&&(id, _)| id as u32 == d)
+                    .map(|&(_, p)| p)
+                    .unwrap_or(0.0);
+                let u = self.next_f32();
+                if u < p_d {
+                    (true, d)
+                } else {
+                    let rem_sum: f32 = cands
+                        .iter()
+                        .filter(|&&(id, _)| id as u32 != d)
+                        .map(|&(_, p)| p)
+                        .sum();
+                    if rem_sum <= 1e-9 {
+                        (true, d)
+                    } else {
+                        let mut r = self.next_f32() * rem_sum;
+                        let mut pick = cands
+                            .iter()
+                            .find(|&&(id, _)| id as u32 != d)
+                            .map(|&(id, _)| id as u32)
+                            .unwrap_or(d);
+                        for &(id, p) in &cands {
+                            if id as u32 == d {
+                                continue;
+                            }
+                            r -= p;
+                            if r <= 0.0 {
+                                pick = id as u32;
+                                break;
+                            }
+                        }
+                        (false, pick)
+                    }
+                }
+            }
+        } else {
+            let mut r = self.next_f32();
+            let mut pick = cands[0].0 as u32;
+            for &(id, p) in &cands {
+                r -= p;
+                if r <= 0.0 {
+                    pick = id as u32;
+                    break;
+                }
+            }
+            (false, pick)
+        };
+        self.cand_buf = cands;
+        res
     }
 }
 
@@ -235,5 +398,46 @@ mod tests {
         assert_eq!(g.next_forced(), Some(11));
         assert!(!g.in_think);
         assert!(g.closed_by_budget);
+    }
+
+    #[test]
+    fn speculative_verify_matches_target_distribution() {
+        let logits = [0.2f32, 1.8, 1.1, 0.5, -3.0, -2.0, 0.9, -1.5];
+        let mut greedy = SamplingParams::default();
+        greedy.temperature = 0.0;
+        let mut s_g = Sampler::new(42);
+        assert_eq!(s_g.verify_or_sample_draft(&logits, &[], &greedy, Some(1)), (true, 1));
+        assert_eq!(s_g.verify_or_sample_draft(&logits, &[], &greedy, Some(2)), (false, 1));
+
+        let mut sp = SamplingParams::default();
+        sp.temperature = 0.8;
+        sp.top_k = 4;
+        sp.top_p = 0.9;
+        let mut dist = Vec::new();
+        Sampler::build_distribution(&logits, &[], &sp, &mut dist);
+        let mut expected = [0.0f64; 8];
+        for (id, p) in dist {
+            expected[id] = p as f64;
+        }
+        let n = 20_000usize;
+        let mut counts_ref = [0usize; 8];
+        let mut counts_spec = [0usize; 8];
+        let mut s_ref = Sampler::new(12345);
+        let mut s_spec = Sampler::new(67890);
+        let mut buf = logits;
+        for _ in 0..n {
+            counts_ref[s_ref.sample(&mut buf, &[], &sp) as usize] += 1;
+            let (_, tok) = s_spec.verify_or_sample_draft(&logits, &[], &sp, Some(1));
+            counts_spec[tok as usize] += 1;
+        }
+        for i in 0..8 {
+            let f_ref = counts_ref[i] as f64 / n as f64;
+            let f_spec = counts_spec[i] as f64 / n as f64;
+            assert!(
+                (f_spec - expected[i]).abs() < 0.025 && (f_spec - f_ref).abs() < 0.03,
+                "tok={} expected={:.4} ref={:.4} spec={:.4}",
+                i, expected[i], f_ref, f_spec
+            );
+        }
     }
 }

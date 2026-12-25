@@ -161,6 +161,9 @@ pub struct Slot {
     pub tokens: Vec<u32>,
     pub n_past: usize,
     pub n_decoded: usize,
+    pub id_task: u64,
+    pub n_prompt_tokens: usize,
+    pub n_prompt_tokens_cache: usize,
     pub has_recurrent: bool,
     pub layers: Vec<LayerKvCache>,
     pub ple_token_hist: Vec<u32>,
@@ -226,6 +229,9 @@ impl Slot {
             tokens: Vec::new(),
             n_past: 0,
             n_decoded: 0,
+            id_task: 0,
+            n_prompt_tokens: 0,
+            n_prompt_tokens_cache: 0,
             has_recurrent,
             layers,
             ple_token_hist: Vec::new(),
@@ -292,6 +298,9 @@ impl Slot {
         self.tokens.clear();
         self.n_past = 0;
         self.n_decoded = 0;
+        self.id_task = 0;
+        self.n_prompt_tokens = 0;
+        self.n_prompt_tokens_cache = 0;
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();
         self.checkpoints.clear();
