@@ -56,7 +56,14 @@
   - 마스킹·중복 생략 이전의 원본 도구 출력과 `reasoning_content`를 포함한 멀티턴 궤적(`trajectories_sft.jsonl`, `gold`/`silver`/`rejected`, `skill_tags`), 오류·파싱·게이트·비평가 복구 DPO 쌍(`preference_dpo.jsonl`), 중복 제거 검증형 GRPO 프롬프트(`grpo_prompts.jsonl`)를 `<metrics_dir>/finetune`에 자동 저장합니다(비밀정보 자동 마스킹).
   - `python harness.py --export-dataset ./export [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.35] [--only-gold] [--strip-reasoning]`로 Unsloth/TRL OpenAI JSONL, LLaMA-Factory ShareGPT JSONL + `dataset_info.json`, DPO, GRPO 형식으로 내보낼 수 있습니다(GUI·TUI 통계 탭 지원).
 - **플러그형 추론 백엔드 인터페이스(`v3.11.0`)**:
-  - `InferenceBackend` 및 `BackendCapabilities`로 `llama.cpp` 의존성을 분리했습니다(`backend.provider`: `"llama.cpp"`, `"openai-compat"`, `"custom"` 모듈 로더 및 `register_backend()`). 향후 자체 백엔드를 하네스 루프 수정 없이 연결할 수 있습니다.
+  - `InferenceBackend` 및 `BackendCapabilities`로 `llama.cpp` 의존성을 분리했습니다(`backend.provider`: `"llama.cpp"`, `"ferrum"`, `"openai-compat"`, `"custom"` 모듈 로더 및 `register_backend()`).
+- **`ferrum` — 외부 크레이트 0개 순수 Rust ROCm/Vulkan/CPU 하이브리드 자체 백엔드(`v3.12.0`)**:
+  - `rust_backend/`에 위치한 무의존성(`std` 전용, 1MB 미만 스트립 바이너리) 추론 엔진 및 `llama.cpp` 호환 HTTP/SSE 서버(`/health`, `/v1/models`, `/props`, `/slots`, `/metrics`, `/tokenize`, `/detokenize`, `/v1/completions`, `/v1/chat/completions`)입니다.
+  - **동적 ROCm/HIP (`amdhip64` + `hiprtc`)**: 컴파일 시 SDK 없이 실행 시 감지한 `gfx*` 아키텍처에 맞춰 워프 셔플 양자화 GEMV 커널을 JIT 컴파일하고 `.hsaco`로 캐시합니다.
+  - **순수 Rust Vulkan 1.2/1.3 (`vulkan-1.dll`/`libvulkan.so.1`)**: `glslc`/`shaderc` 없이 메모리에서 직접 **SPIR-V 1.3 바이트코드**(`F32`/`F16`/`BF16`/`Q4_0`/`Q4_1`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`)를 생성해 공유 메모리 `OpControlBarrier`로 실행합니다.
+  - **GPU + CPU 진정한 동시 연산**: 비동기 GPU 스트림/`VkFence`와 AVX2+FMA 스핀-양보 CPU 스레드풀이 밀집 행 분할(`--hybrid-auto`/`--cpu-gpu-split F`) 및 MoE 배치 전문가 분할(`--n-cpu-moe N`, `-ot PATTERN=CPU|GPU`)을 병렬로 동시 수행합니다.
+  - **모델 호환 & KV 무효화 없는 `reasoning_budget`**: `llama`/`mistral`, `qwen2`/`qwen2moe`, `qwen3`/`qwen3moe`, `qwen4exp`(4-스트림 HC, CPU mmap Engram PLE, Gated DeltaNet, IMRoPE + sigmoid-gated GQA, top-K MoE + 공유 전문가), 멀티 샤드 GGUF v2/v3, 멀티 슬롯 `-np`/`-kvu` LCP 프리픽스 재사용, 무손실 N-gram 추측 디코딩을 지원합니다. 또한 `/props`에 `supports_per_request_thinking_budget: true` 및 `kv_prefix_mutates_on_effort_change: false`를 알리고 샘플러 단계에서 `</think>`를 주입해 사고 예산을 바꿔도 KV 캐시가 유지됩니다.
+  - 빌드: `rust_backend/`에서 `cargo build --release` 후 `ferrum --list-devices`, `ferrum bench --hybrid-auto`, `ferrum serve -m model.gguf --port 8080 -np 2 -kvu`. 설정 `"backend": {"provider": "ferrum"}`으로 연결하며 `--doctor`에서 자동 탐지됩니다. 향후 자체 백엔드를 하네스 루프 수정 없이 연결할 수 있습니다.
 - **모델 비교용 영속 벤치마크 기록 & 멀티 슬롯 텔레메트리(`v3.9.0`)**:
   - 매 에이전트 작업과 LLM 호출을 마스킹된 append-only 형식으로 `<metrics_dir>/agent_runs.jsonl`, 엑셀/스프레드시트용 `agent_runs.csv`, 저수준 `llm_calls.jsonl`(프리필/생성 `t/s`, TTFT, KV hit %, LCP 유사도, MTP draft 수락률·평균 길이, VRAM/GPU/CPU/RAM/전력 스냅샷), 집계 파일 `model_comparison.json`에 저장합니다(`metrics.enabled`, `metrics.dir`, `metrics.export_csv`, `metrics.log_llm_calls`).
   - 모델×양자화별 완료율·보상·스텝 중앙값·도구 1회 성공률·게이트 반려/비평가 수정·사고 토큰 비율·완료당 토큰 수·생성 속도(`p50`/`p95`/`max`)·컨텍스트 깊이별 속도 변화(`<8k`~`64k+`)·피크 VRAM·`tok/W`·동일 과제(`task_hash`) 1:1 비교를 자동 집계합니다.

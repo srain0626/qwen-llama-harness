@@ -84,7 +84,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.11.0"
+VERSION = "3.12.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -796,6 +796,18 @@ def normalize_backend_capabilities(provider: str, chat_template_caps: dict | Non
             "supports_top_k": False,
             "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
         }
+    elif prov == "ferrum":
+        caps = {
+            "provider": "ferrum",
+            "supports_thinking_toggle": True,
+            "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", True)),
+            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or ["low", "high", "xhigh"]),
+            "supports_per_request_thinking_budget": bool(ct.get("supports_per_request_thinking_budget", True)),
+            "kv_prefix_mutates_on_effort_change": bool(ct.get("kv_prefix_mutates_on_effort_change", False)),
+            "supports_slots_endpoint": True,
+            "supports_top_k": True,
+            "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
+        }
     else:
         # llama.cpp (default) or custom starting from llama.cpp defaults unless overridden
         caps = {
@@ -907,9 +919,15 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0,
             mp = str(props.get("model_path") or "").replace("\\", "/")
             info["model_file"] = os.path.basename(mp) if mp else ""
             info["build_info"] = str(props.get("build_info") or "")[:120]
-            ct_caps = props.get("chat_template_caps")
-            if isinstance(ct_caps, dict):
-                info["chat_template_caps"] = dict(ct_caps)
+            ct_caps = dict(props.get("chat_template_caps") or {}) if isinstance(props.get("chat_template_caps"), dict) else {}
+            for pk in ("supports_reasoning_effort", "reasoning_effort_levels",
+                       "supports_per_request_thinking_budget", "kv_prefix_mutates_on_effort_change"):
+                if pk in props and pk not in ct_caps:
+                    ct_caps[pk] = props[pk]
+            if props.get("ferrum_backend"):
+                info["ferrum_backend"] = str(props.get("ferrum_backend"))
+            if ct_caps:
+                info["chat_template_caps"] = ct_caps
                 info["backend_capabilities"] = normalize_backend_capabilities(
                     provider, ct_caps, b_cfg.get("capabilities")
                 )
@@ -3617,8 +3635,70 @@ class OpenAICompatBackend(InferenceBackend):
             return normalize_chat_response(json.loads(r.read()))
 
 
+def find_ferrum_binary(cfg: dict | None = None) -> str:
+    """Locate a compiled `ferrum` Rust inference backend binary."""
+    b_cfg = (cfg or {}).get("backend") if isinstance((cfg or {}).get("backend"), dict) else {}
+    exe = "ferrum.exe" if os.name == "nt" else "ferrum"
+    cands: list[str] = []
+    custom = str(b_cfg.get("ferrum_path") or "").strip()
+    if custom:
+        cands.append(os.path.expanduser(custom))
+    env_p = os.environ.get("FERRUM_BIN", "").strip()
+    if env_p:
+        cands.append(os.path.expanduser(env_p))
+    cands.extend([
+        os.path.join(HERE, "bin", exe),
+        os.path.join(HERE, "rust_backend", "target", "release", exe),
+    ])
+    for c in cands:
+        if c and os.path.isfile(c):
+            return os.path.abspath(c)
+    found = shutil.which("ferrum")
+    return os.path.abspath(found) if found else ""
+
+
+def ensure_ferrum_binary(state_dir: str, cfg: dict | None = None, build: bool = False) -> str:
+    """Return existing `ferrum` binary path, optionally compiling via `cargo build --release`."""
+    existing = find_ferrum_binary(cfg)
+    if existing:
+        return existing
+    if not build:
+        return ""
+    cargo = shutil.which("cargo")
+    manifest = os.path.join(HERE, "rust_backend", "Cargo.toml")
+    if not cargo or not os.path.isfile(manifest):
+        return ""
+    try:
+        rc = subprocess.run(
+            [cargo, "build", "--release", "--manifest-path", manifest],
+            cwd=os.path.dirname(manifest),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=300,
+        ).returncode
+        if rc == 0:
+            return find_ferrum_binary(cfg)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+class FerrumBackend(LlamaCppBackend):
+    """Native pure-Rust `ferrum` ROCm/Vulkan/Hybrid CPU+GPU backend.
+
+    Supports sampler-level KV-invariant `reasoning_budget` so switching effort
+    mid-task never mutates the system prompt or invalidates the KV prefix cache.
+    """
+
+    provider = "ferrum"
+
+    def capabilities(self) -> dict:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        return normalize_backend_capabilities("ferrum", None, b_cfg.get("capabilities"))
+
+
 _BACKEND_REGISTRY: dict[str, type[InferenceBackend] | object] = {
     "llama.cpp": LlamaCppBackend,
+    "ferrum": FerrumBackend,
     "openai-compat": OpenAICompatBackend,
     "openai": OpenAICompatBackend,
 }
@@ -9964,6 +10044,11 @@ def cmd_doctor(cfg: dict) -> int:
     m_comp = _load_json_safe(os.path.join(m_dir, "model_comparison.json"), {})
     b_caps = info.get("backend_capabilities") if isinstance(info.get("backend_capabilities"), dict) else {}
     print(f"Backend:     {b_caps.get('provider', 'llama.cpp')} (effort={b_caps.get('reasoning_effort_levels') or 'toggle-only'}, kv_guard={'on' if b_caps.get('kv_prefix_mutates_on_effort_change', True) else 'off'})")
+    ferrum_bin = find_ferrum_binary(cfg)
+    if ferrum_bin:
+        print(f"Ferrum:      {ferrum_bin}")
+    else:
+        print("Ferrum:      not built (run: cargo build --release in rust_backend/)")
     t_pol = cfg.get("think_policy") if isinstance(cfg.get("think_policy"), dict) else {}
     t_stats = _load_json_safe(os.path.join(st_dir, "think-stats.json"), {})
     print(f"Think:       mode={normalize_think(cfg.get('think') or 'auto')} ({t_pol.get('floor', 'low')}..{t_pol.get('ceiling', 'high')}, kv_switch_max={t_pol.get('kv_switch_max_tokens', 1800)}, learned_tiers={sorted(t_stats.keys()) if isinstance(t_stats, dict) else []})")

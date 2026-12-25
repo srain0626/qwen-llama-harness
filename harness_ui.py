@@ -105,7 +105,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("finetune.enabled", "Collect Fine-Tuning Data", "bool", None, "Dataset & Backend"),
     ("finetune.collect_dpo", "Collect DPO Pairs", "bool", None, "Dataset & Backend"),
     ("finetune.dir", "Fine-Tuning Dataset Dir", "str", None, "Dataset & Backend"),
-    ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "openai-compat", "custom"), "Dataset & Backend"),
+    ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "ferrum", "openai-compat", "custom"), "Dataset & Backend"),
 ]
 
 _EVENT_HDR_RE = re.compile(r"^@@(think|cmd|result|say|peer|sys)(?:\s+(.*))?$")

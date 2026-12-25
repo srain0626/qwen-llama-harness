@@ -124,12 +124,12 @@ class PublicHarnessTests(unittest.TestCase):
         rx = re.compile("|".join(forbidden), re.I)
         scanned = 0
         for dp, dns, fns in os.walk(PKG_DIR):
-            dns[:] = [d for d in dns if d not in ("__pycache__", ".git", "dist", "build")]
+            dns[:] = [d for d in dns if d not in ("__pycache__", ".git", "dist", "build", "target", ".qwen-harness")]
             for fn in fns:
                 fp = os.path.join(dp, fn)
                 if os.path.abspath(fp) == os.path.abspath(__file__):
                     continue
-                if fn.endswith((".pyc", ".zip")):
+                if fn.endswith((".pyc", ".zip", ".pdb", ".exe", ".rlib", ".rmeta", ".d", ".dll", ".so", ".dylib")):
                     continue
                 with open(fp, encoding="utf-8", errors="ignore") as f:
                     text = f.read()
@@ -2386,6 +2386,130 @@ class PublicHarnessTests(unittest.TestCase):
         ans, summary = harness.run_agent("say hello", cfg=custom_cfg)
         self.assertEqual(ans, "CUSTOM_BACKEND_OK")
         self.assertEqual(summary["phase"], "completed")
+
+    def test_ferrum_rust_backend_end_to_end_server_and_hybrid_inference(self):
+        ferrum_bin = harness.find_ferrum_binary(self.cfg)
+        if not ferrum_bin:
+            self.skipTest("ferrum binary not built")
+        # Build a tiny valid GGUF v3 fixture purely in Python stdlib
+        import struct, socket, subprocess, urllib.request
+        vocab = [
+            "a", "b", " ", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "ok",
+            "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15",
+        ]
+        embd = 64
+        ff = 64
+        kvs = [
+            ("general.architecture", 8, "llama"),
+            ("general.name", 8, "ferrum-e2e-mini"),
+            ("llama.embedding_length", 4, embd),
+            ("llama.block_count", 4, 1),
+            ("llama.attention.head_count", 4, 4),
+            ("llama.attention.head_count_kv", 4, 2),
+            ("llama.feed_forward_length", 4, ff),
+            ("llama.context_length", 4, 128),
+            ("tokenizer.ggml.model", 8, "gpt2"),
+            ("tokenizer.ggml.tokens", 9, vocab),
+            ("tokenizer.ggml.eos_token_id", 4, 4),
+        ]
+        def wstr(s):
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 10, len(kvs)))
+        for k, vt, val in kvs:
+            buf += wstr(k) + struct.pack("<I", vt)
+            if vt == 8:
+                buf += wstr(val)
+            elif vt == 4:
+                buf += struct.pack("<I", val)
+            elif vt == 9:
+                buf += struct.pack("<IQ", 8, len(val))
+                for s in val:
+                    buf += wstr(s)
+        def mk_f32(n, val=0.01):
+            return struct.pack(f"<{n}f", *([val] * n))
+        tensors = [
+            ("token_embd.weight", [embd, len(vocab)], mk_f32(embd * len(vocab), 0.02)),
+            ("output_norm.weight", [embd], mk_f32(embd, 1.0)),
+            ("blk.0.attn_norm.weight", [embd], mk_f32(embd, 1.0)),
+            ("blk.0.attn_q.weight", [embd, embd], mk_f32(embd * embd, 0.01)),
+            ("blk.0.attn_k.weight", [embd, embd // 2], mk_f32(embd * (embd // 2), 0.01)),
+            ("blk.0.attn_v.weight", [embd, embd // 2], mk_f32(embd * (embd // 2), 0.01)),
+            ("blk.0.attn_output.weight", [embd, embd], mk_f32(embd * embd, 0.01)),
+            ("blk.0.ffn_norm.weight", [embd], mk_f32(embd, 1.0)),
+            ("blk.0.ffn_gate.weight", [embd, ff], mk_f32(embd * ff, 0.01)),
+            ("blk.0.ffn_up.weight", [embd, ff], mk_f32(embd * ff, 0.01)),
+            ("blk.0.ffn_down.weight", [ff, embd], mk_f32(ff * embd, 0.01)),
+        ]
+        # Patch tensor count cleanly (11 tensors)
+        struct.pack_into("<Q", buf, 8, len(tensors))
+        off = 0
+        for name, dims, raw in tensors:
+            off = (off + 31) & ~31
+            buf += wstr(name) + struct.pack("<I", len(dims))
+            for d in dims:
+                buf += struct.pack("<Q", d)
+            buf += struct.pack("<IQ", 0, off)
+            off += len(raw)
+        pad = ((len(buf) + 31) & ~31) - len(buf)
+        buf += b"\x00" * pad
+        base = len(buf)
+        cur = 0
+        for _, _, raw in tensors:
+            cur = (cur + 31) & ~31
+            if len(buf) < base + cur:
+                buf += b"\x00" * (base + cur - len(buf))
+            buf += raw
+            cur += len(raw)
+
+        gguf_path = os.path.join(self.tmp.name, "mini.gguf")
+        with open(gguf_path, "wb") as f:
+            f.write(buf)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        proc = subprocess.Popen(
+            [ferrum_bin, "serve", "-m", gguf_path, "--port", str(port), "--backend", "cpu", "-np", "2", "-kvu", "-c", "128"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        try:
+            url = f"http://127.0.0.1:{port}"
+            ok = False
+            for _ in range(50):
+                try:
+                    with urllib.request.urlopen(url + "/health", timeout=0.5) as r:
+                        if r.status == 200:
+                            ok = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            self.assertTrue(ok, "ferrum server failed to start")
+            info = harness.probe_llama_server(url + "/v1", "", backend_cfg={"provider": "ferrum"})
+            self.assertTrue(info["healthy"])
+            self.assertEqual(info["model"], "ferrum-e2e-mini")
+            self.assertEqual(info["total_slots"], 2)
+            bc = info["backend_capabilities"]
+            self.assertEqual(bc["provider"], "ferrum")
+            self.assertTrue(bc["supports_per_request_thinking_budget"])
+            self.assertFalse(bc["kv_prefix_mutates_on_effort_change"])
+
+            f_cfg = harness._deep_merge(self.cfg, {
+                "api_base": url + "/v1",
+                "model": "auto",
+                "quality": {"mode": "fast"},
+                "backend": {"provider": "ferrum"},
+                "context": {"n_ctx": 0},
+            })
+            ans, summary = harness.run_agent("ab", cfg=f_cfg)
+            self.assertEqual(summary["phase"], "completed")
+            self.assertIsInstance(ans, str)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 if __name__ == "__main__":

@@ -13,4 +13,12 @@ qwen-harness.json
 *.exe
 *.o
 *.out
+*.pdb
+*.dll
+*.so
+*.dylib
+target/
+rust_backend/target/
+ferrum
+ferrum-*
 qh-fast-*

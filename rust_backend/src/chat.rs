@@ -1,0 +1,568 @@
+//! Pure-Rust RFC-8259 JSON codec, OpenAI/Qwen4 chat template renderer,
+//! and `<think>` / `<tool_call>` XML & JSON extractor.
+
+use std::collections::BTreeMap;
+
+pub mod json {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Val {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<Val>),
+        Obj(BTreeMap<String, Val>),
+    }
+
+    impl Val {
+        pub fn get(&self, key: &str) -> Option<&Val> {
+            match self {
+                Self::Obj(m) => m.get(key),
+                _ => None,
+            }
+        }
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        pub fn as_f64(&self) -> Option<f64> {
+            match self {
+                Self::Num(n) => Some(*n),
+                _ => None,
+            }
+        }
+        pub fn as_i64(&self) -> Option<i64> {
+            self.as_f64().map(|n| n as i64)
+        }
+        pub fn as_usize(&self) -> Option<usize> {
+            self.as_f64().and_then(|n| if n >= 0.0 { Some(n as usize) } else { None })
+        }
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Self::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+        pub fn as_arr(&self) -> Option<&[Val]> {
+            match self {
+                Self::Arr(a) => Some(a.as_slice()),
+                _ => None,
+            }
+        }
+        pub fn to_json(&self) -> String {
+            let mut out = String::new();
+            self.write_to(&mut out);
+            out
+        }
+        pub fn write_to(&self, out: &mut String) {
+            match self {
+                Self::Null => out.push_str("null"),
+                Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Self::Num(n) => {
+                    if n.is_finite() {
+                        if n.fract() == 0.0 && n.abs() < 1e15 {
+                            out.push_str(&format!("{}", *n as i64));
+                        } else {
+                            out.push_str(&format!("{}", n));
+                        }
+                    } else {
+                        out.push_str("null");
+                    }
+                }
+                Self::Str(s) => write_str(out, s),
+                Self::Arr(items) => {
+                    out.push('[');
+                    for (i, it) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        it.write_to(out);
+                    }
+                    out.push(']');
+                }
+                Self::Obj(map) => {
+                    out.push('{');
+                    for (i, (k, v)) in map.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        write_str(out, k);
+                        out.push(':');
+                        v.write_to(out);
+                    }
+                    out.push('}');
+                }
+            }
+        }
+    }
+
+    pub fn write_str(out: &mut String, s: &str) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    pub fn parse(input: &str) -> Result<Val, String> {
+        let mut p = Parser { s: input.as_bytes(), i: 0 };
+        p.ws();
+        let v = p.val()?;
+        p.ws();
+        Ok(v)
+    }
+
+    struct Parser<'a> {
+        s: &'a [u8],
+        i: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn ws(&mut self) {
+            while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\n' | b'\r' | b'\t') {
+                self.i += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.s.get(self.i).copied()
+        }
+        fn expect(&mut self, ch: u8) -> Result<(), String> {
+            if self.peek() == Some(ch) {
+                self.i += 1;
+                Ok(())
+            } else {
+                Err(format!("expected '{}' at {}", ch as char, self.i))
+            }
+        }
+        fn val(&mut self) -> Result<Val, String> {
+            self.ws();
+            match self.peek() {
+                Some(b'"') => Ok(Val::Str(self.string()?)),
+                Some(b'{') => self.obj(),
+                Some(b'[') => self.arr(),
+                Some(b't') => { self.lit(b"true")?; Ok(Val::Bool(true)) }
+                Some(b'f') => { self.lit(b"false")?; Ok(Val::Bool(false)) }
+                Some(b'n') => { self.lit(b"null")?; Ok(Val::Null) }
+                Some(b'-') | Some(b'0'..=b'9') => self.num(),
+                Some(c) => Err(format!("unexpected '{}' at {}", c as char, self.i)),
+                None => Err("unexpected EOF in JSON".to_string()),
+            }
+        }
+        fn lit(&mut self, kw: &[u8]) -> Result<(), String> {
+            if self.s[self.i..].starts_with(kw) {
+                self.i += kw.len();
+                Ok(())
+            } else {
+                Err(format!("bad literal at {}", self.i))
+            }
+        }
+        fn string(&mut self) -> Result<String, String> {
+            self.expect(b'"')?;
+            let mut out = String::new();
+            while self.i < self.s.len() {
+                let b = self.s[self.i];
+                self.i += 1;
+                if b == b'"' {
+                    return Ok(out);
+                }
+                if b == b'\\' {
+                    if self.i >= self.s.len() {
+                        return Err("unterminated escape".to_string());
+                    }
+                    let esc = self.s[self.i];
+                    self.i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'u' => {
+                            if self.i + 4 > self.s.len() {
+                                return Err("bad \\u escape".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.s[self.i..self.i + 4])
+                                .map_err(|_| "bad utf8 in \\u")?;
+                            self.i += 4;
+                            let code = u32::from_str_radix(hex, 16).map_err(|_| "bad hex in \\u")?;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        other => out.push(other as char),
+                    }
+                } else {
+                    let start = self.i - 1;
+                    while self.i < self.s.len() && self.s[self.i] != b'"' && self.s[self.i] != b'\\' {
+                        self.i += 1;
+                    }
+                    let slice = std::str::from_utf8(&self.s[start..self.i])
+                        .map_err(|_| "invalid utf8 in json string")?;
+                    out.push_str(slice);
+                }
+            }
+            Err("unterminated json string".to_string())
+        }
+        fn num(&mut self) -> Result<Val, String> {
+            let start = self.i;
+            while self.i < self.s.len()
+                && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                self.i += 1;
+            }
+            let raw = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| "bad number")?;
+            let n = raw.parse::<f64>().map_err(|_| format!("invalid number {}", raw))?;
+            Ok(Val::Num(n))
+        }
+        fn arr(&mut self) -> Result<Val, String> {
+            self.expect(b'[')?;
+            let mut items = Vec::new();
+            self.ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(Val::Arr(items));
+            }
+            loop {
+                items.push(self.val()?);
+                self.ws();
+                match self.peek() {
+                    Some(b',') => { self.i += 1; }
+                    Some(b']') => { self.i += 1; return Ok(Val::Arr(items)); }
+                    _ => return Err(format!("expected ',' or ']' at {}", self.i)),
+                }
+            }
+        }
+        fn obj(&mut self) -> Result<Val, String> {
+            self.expect(b'{')?;
+            let mut map = BTreeMap::new();
+            self.ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return Ok(Val::Obj(map));
+            }
+            loop {
+                self.ws();
+                let k = self.string()?;
+                self.ws();
+                self.expect(b':')?;
+                let v = self.val()?;
+                map.insert(k, v);
+                self.ws();
+                match self.peek() {
+                    Some(b',') => { self.i += 1; }
+                    Some(b'}') => { self.i += 1; return Ok(Val::Obj(map)); }
+                    _ => return Err(format!("expected ',' or '}}' at {}", self.i)),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String, // JSON object string
+}
+
+impl ToolCall {
+    pub fn to_openai_json(&self) -> json::Val {
+        let mut fn_map = BTreeMap::new();
+        fn_map.insert("name".to_string(), json::Val::Str(self.name.clone()));
+        fn_map.insert("arguments".to_string(), json::Val::Str(self.arguments.clone()));
+        let mut obj = BTreeMap::new();
+        obj.insert("id".to_string(), json::Val::Str(self.id.clone()));
+        obj.insert("type".to_string(), json::Val::Str("function".to_string()));
+        obj.insert("function".to_string(), json::Val::Obj(fn_map));
+        json::Val::Obj(obj)
+    }
+}
+
+fn msg_content_str(msg: &json::Val) -> String {
+    match msg.get("content") {
+        Some(json::Val::Str(s)) => s.clone(),
+        Some(json::Val::Arr(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Render chat completion messages into a model prompt matching Qwen4/ChatML/Llama-3.
+pub fn format_chat_prompt(
+    arch: &str,
+    has_im_start: bool,
+    has_llama3_hdr: bool,
+    messages: &[json::Val],
+    tools: Option<&[json::Val]>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> String {
+    let is_qwen4 = arch.eq_ignore_ascii_case("qwen4exp") || arch.to_ascii_lowercase().contains("qwen4");
+    let use_chatml = has_im_start || arch.to_ascii_lowercase().contains("qwen") || !has_llama3_hdr;
+
+    let mut tools_block = String::new();
+    if let Some(ts) = tools {
+        if !ts.is_empty() {
+            tools_block.push_str(
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\
+                 You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            );
+            for t in ts {
+                tools_block.push_str(&t.to_json());
+                tools_block.push('\n');
+            }
+            tools_block.push_str(
+                "</tools>\n\nFor each function call, return a json object with function name and arguments \
+                 within <tool_call></tool_call> XML tags:\n<tool_call>\n\
+                 {\"name\": \"<function-name>\", \"arguments\": <args-json-object>}\n</tool_call>",
+            );
+        }
+    }
+
+    let mut sys_parts = Vec::new();
+    // Note: unlike llama.cpp's Qwen4 Jinja template, ferrum handles reasoning_budget at
+    // sampler level so changing effort mid-task does NOT mutate the KV prefix! When a
+    // caller explicitly passes reasoning_effort, keep it normalized and clean.
+    if is_qwen4 {
+        if let Some(eff) = reasoning_effort {
+            let norm = match eff.trim().to_ascii_lowercase().as_str() {
+                "low" | "off" | "minimal" => "low",
+                "xhigh" | "max" => "xhigh",
+                _ => "high",
+            };
+            sys_parts.push(format!("Reasoning effort is set to {}.", norm));
+        }
+    }
+    for m in messages {
+        if m.get("role").and_then(|v| v.as_str()) == Some("system") {
+            let c = msg_content_str(m);
+            if !c.is_empty() {
+                sys_parts.push(c);
+            }
+        }
+    }
+    if !tools_block.is_empty() {
+        sys_parts.push(tools_block);
+    }
+
+    let mut prompt = String::new();
+    if use_chatml {
+        if !sys_parts.is_empty() {
+            prompt.push_str("<|im_start|>system\n");
+            prompt.push_str(&sys_parts.join("\n\n"));
+            prompt.push_str("<|im_end|>\n");
+        }
+        for m in messages {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "system" {
+                continue;
+            }
+            if role == "tool" {
+                prompt.push_str("<|im_start|>user\n<tool_response>\n");
+                prompt.push_str(&msg_content_str(m));
+                prompt.push_str("\n</tool_response><|im_end|>\n");
+                continue;
+            }
+            prompt.push_str("<|im_start|>");
+            prompt.push_str(role);
+            prompt.push('\n');
+            if role == "assistant" {
+                if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+                    if !rc.is_empty() {
+                        prompt.push_str("<think>\n");
+                        prompt.push_str(rc);
+                        prompt.push_str("\n</think>\n");
+                    }
+                }
+            }
+            prompt.push_str(&msg_content_str(m));
+            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_arr()) {
+                for tc in tcs {
+                    let fn_obj = tc.get("function");
+                    let name = fn_obj.and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                    let args = fn_obj.and_then(|f| f.get("arguments")).and_then(|v| v.as_str()).unwrap_or("{}");
+                    if !name.is_empty() {
+                        prompt.push_str("\n<tool_call>\n{\"name\":\"");
+                        prompt.push_str(name);
+                        prompt.push_str("\",\"arguments\":");
+                        prompt.push_str(args);
+                        prompt.push_str("}\n</tool_call>");
+                    }
+                }
+            }
+            prompt.push_str("<|im_end|>\n");
+        }
+        prompt.push_str("<|im_start|>assistant\n");
+        if enable_thinking == Some(false) {
+            prompt.push_str("<think>\n\n</think>\n\n");
+        } else if enable_thinking == Some(true) {
+            prompt.push_str("<think>\n");
+        }
+    } else {
+        // Llama-3 header format
+        if !sys_parts.is_empty() {
+            prompt.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
+            prompt.push_str(&sys_parts.join("\n\n"));
+            prompt.push_str("<|eot_id|>");
+        }
+        for m in messages {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "system" {
+                continue;
+            }
+            prompt.push_str("<|start_header_id|>");
+            prompt.push_str(role);
+            prompt.push_str("<|end_header_id|>\n\n");
+            prompt.push_str(&msg_content_str(m));
+            prompt.push_str("<|eot_id|>");
+        }
+        prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    }
+    prompt
+}
+
+/// Extract `<think>...</think>` reasoning text and `<tool_call>...</tool_call>`
+/// calls (both JSON and Qwen XML `<function=...><parameter=...>`) from assistant output.
+pub fn extract_reasoning_and_tools(raw: &str, started_in_think: bool) -> (String, String, Vec<ToolCall>) {
+    let mut reasoning = String::new();
+    let mut rest = raw;
+
+    if started_in_think {
+        if let Some(end_p) = rest.find("</think>") {
+            reasoning = rest[..end_p].trim().to_string();
+            rest = &rest[end_p + "</think>".len()..];
+        } else {
+            return (rest.trim().to_string(), String::new(), Vec::new());
+        }
+    } else if let Some(st) = rest.find("<think>") {
+        let after = &rest[st + "<think>".len()..];
+        if let Some(ed) = after.find("</think>") {
+            reasoning = after[..ed].trim().to_string();
+            let mut combined = String::with_capacity(rest.len());
+            combined.push_str(&rest[..st]);
+            combined.push_str(&after[ed + "</think>".len()..]);
+            return extract_tools_only(&combined, reasoning);
+        } else {
+            reasoning = after.trim().to_string();
+            return (reasoning, rest[..st].trim().to_string(), Vec::new());
+        }
+    }
+    extract_tools_only(rest, reasoning)
+}
+
+fn extract_tools_only(text: &str, reasoning: String) -> (String, String, Vec<ToolCall>) {
+    let mut content = String::new();
+    let mut calls = Vec::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(st) = rest.find("<tool_call>") {
+        content.push_str(&rest[..st]);
+        let after = &rest[st + "<tool_call>".len()..];
+        let Some(ed) = after.find("</tool_call>") else {
+            content.push_str(&rest[st..]);
+            rest = "";
+            break;
+        };
+        let body = after[..ed].trim();
+        if let Some(tc) = parse_tool_call_body(body, idx) {
+            calls.push(tc);
+            idx += 1;
+        }
+        rest = &after[ed + "</tool_call>".len()..];
+    }
+    content.push_str(rest);
+    (reasoning, content.trim().to_string(), calls)
+}
+
+fn parse_tool_call_body(body: &str, idx: usize) -> Option<ToolCall> {
+    let id = format!("call_{}", idx + 1);
+    // 1. JSON format: {"name": "...", "arguments": {...}}
+    if body.starts_with('{') {
+        if let Ok(v) = json::parse(body) {
+            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if !name.is_empty() {
+                let args = match v.get("arguments") {
+                    Some(json::Val::Str(s)) => s.clone(),
+                    Some(other) => other.to_json(),
+                    None => "{}".to_string(),
+                };
+                return Some(ToolCall { id, name, arguments: args });
+            }
+        }
+    }
+    // 2. Qwen3/4 XML format: <function=name><parameter=k>v</parameter></function>
+    if let Some(fpos) = body.find("<function=") {
+        let after_f = &body[fpos + "<function=".len()..];
+        if let Some(gt) = after_f.find('>') {
+            let name = after_f[..gt].trim().trim_matches('"').to_string();
+            let mut fbody = &after_f[gt + 1..];
+            if let Some(fe) = fbody.find("</function>") {
+                fbody = &fbody[..fe];
+            }
+            let mut args = BTreeMap::new();
+            while let Some(ppos) = fbody.find("<parameter=") {
+                let after_p = &fbody[ppos + "<parameter=".len()..];
+                let Some(pgt) = after_p.find('>') else { break };
+                let pkey = after_p[..pgt].trim().trim_matches('"').to_string();
+                let pval_raw = &after_p[pgt + 1..];
+                let Some(pe) = pval_raw.find("</parameter>") else { break };
+                let pval_s = pval_raw[..pe].trim();
+                let jv = json::parse(pval_s).unwrap_or_else(|_| json::Val::Str(pval_s.to_string()));
+                args.insert(pkey, jv);
+                fbody = &pval_raw[pe + "</parameter>".len()..];
+            }
+            if !name.is_empty() {
+                return Some(ToolCall { id, name, arguments: json::Val::Obj(args).to_json() });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_think_and_both_tool_formats() {
+        let raw_json = "<think>plan step</think>\n<tool_call>\n{\"name\":\"run_cmd\",\"arguments\":{\"cmd\":\"ls\"}}\n</tool_call>";
+        let (r, c, tc) = extract_reasoning_and_tools(raw_json, false);
+        assert_eq!(r, "plan step");
+        assert!(c.is_empty());
+        assert_eq!(tc.len(), 1);
+        assert_eq!(tc[0].name, "run_cmd");
+
+        let raw_xml = "let's check</think><tool_call><function=read_file><parameter=path>a.rs</parameter><parameter=limit>20</parameter></function></tool_call>";
+        let (r2, c2, tc2) = extract_reasoning_and_tools(raw_xml, true);
+        assert_eq!(r2, "let's check");
+        assert!(c2.is_empty());
+        assert_eq!(tc2.len(), 1);
+        assert_eq!(tc2[0].name, "read_file");
+        assert!(tc2[0].arguments.contains("\"limit\":20"));
+    }
+}

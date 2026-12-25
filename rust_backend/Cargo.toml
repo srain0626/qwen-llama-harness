@@ -1,0 +1,15 @@
+[package]
+name = "ferrum"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight zero-dependency Rust LLM inference engine (Vulkan, ROCm/HIP, Hybrid GPU+CPU)"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,294 @@
+//! `ferrum` — zero-external-crate pure-Rust hybrid ROCm + Vulkan + CPU LLM engine
+//! and `llama.cpp`-compatible HTTP/CLI server.
+
+mod backend_cpu;
+mod backend_rocm;
+mod backend_vulkan;
+mod chat;
+mod gguf;
+mod hybrid;
+mod kv_cache;
+mod model;
+mod os;
+mod quant;
+mod sampler;
+mod server;
+mod spirv;
+mod tokenizer;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::backend_cpu::benchmark_cpu_gemv_gbps;
+use crate::hybrid::{print_all_devices, BackendChoice, HybridEngine};
+use crate::kv_cache::KvQuant;
+use crate::model::{LoadOptions, Model, PlacementRule, SpecType};
+use crate::quant::GgmlType;
+use crate::sampler::{Sampler, SamplingParams};
+use crate::server::{serve, ServerState};
+
+pub const FERRUM_VERSION: &str = "0.1.0";
+
+fn print_help() {
+    println!(
+        "ferrum v{} — zero-dependency Rust ROCm / Vulkan / Hybrid CPU+GPU LLM backend\n\
+         \n\
+         Usage:\n\
+           ferrum --version\n\
+           ferrum --list-devices\n\
+           ferrum serve -m <model.gguf> [options]\n\
+           ferrum bench [--backend auto|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
+           ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
+         \n\
+         Options:\n\
+           -m, --model PATH          GGUF model path (multi-shard auto-discovered)\n\
+           --host HOST               Bind address (default: 127.0.0.1)\n\
+           --port PORT               Listen port (default: 8080)\n\
+           --alias NAME              Model alias advertised on /v1/models and /props\n\
+           --api-key KEY             Optional Bearer API key\n\
+           --backend MODE            auto | rocm | vulkan | cpu (default: auto)\n\
+           --device N                GPU device index\n\
+           --hybrid-auto             Live bandwidth benchmark to pick concurrent GPU/CPU split\n\
+           --cpu-gpu-split F         Explicit GPU row/expert fraction in [0.0..1.0]\n\
+           -ngl, --n-gpu-layers N    Number of layers eligible for GPU (default: 999)\n\
+           --n-cpu-moe N             Keep MoE experts for first N layers on CPU (default: 0)\n\
+           -ot, --override-tensor S  Placement rule PATTERN=CPU|GPU (repeatable)\n\
+           -np, --parallel N         Number of concurrent KV slots (default: 1)\n\
+           -kvu, --kv-unified        Share unified KV pool across slots\n\
+           -c, --ctx-size N          Context size (default: 4096)\n\
+           -ctk, --cache-type-k T    KV key cache type: f16 | q8_0 | f32 (default: f16)\n\
+           -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | f32 (default: f16)\n\
+           -t, --threads N           CPU worker threads (default: logical cores)\n\
+           --spec-type T             none | ngram | draft-mtp (default: none)\n\
+           --spec-draft-n-max N      Max speculative draft tokens (default: 0)",
+        FERRUM_VERSION
+    );
+}
+
+fn parse_qtype(s: &str) -> GgmlType {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "F32" => GgmlType::F32,
+        "F16" => GgmlType::F16,
+        "BF16" => GgmlType::BF16,
+        "Q4_0" => GgmlType::Q4_0,
+        "Q4_1" => GgmlType::Q4_1,
+        "Q8_0" => GgmlType::Q8_0,
+        "Q4_K" | "Q4K" => GgmlType::Q4K,
+        "Q5_K" | "Q5K" => GgmlType::Q5K,
+        "Q6_K" | "Q6K" => GgmlType::Q6K,
+        "IQ4_NL" | "IQ4NL" => GgmlType::IQ4NL,
+        "IQ4_XS" | "IQ4XS" => GgmlType::IQ4XS,
+        _ => GgmlType::Q4K,
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help();
+        return;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-v") {
+        println!("ferrum {} (zero-crate pure Rust ROCm/Vulkan/CPU backend)", FERRUM_VERSION);
+        return;
+    }
+    if args.iter().any(|a| a == "--list-devices") {
+        print_all_devices();
+        return;
+    }
+
+    let (cmd, start_idx) = match args[0].as_str() {
+        "serve" | "bench" | "run" => (args[0].as_str(), 1usize),
+        _ => ("serve", 0usize),
+    };
+
+    let mut model_path = String::new();
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 8080u16;
+    let mut alias: Option<String> = None;
+    let mut api_key: Option<String> = None;
+    let mut backend_choice = BackendChoice::Auto;
+    let mut device_idx: Option<usize> = None;
+    let mut hybrid_auto = false;
+    let mut gpu_ratio: Option<f32> = None;
+    let mut n_threads = os::cpu_threads();
+    let mut opts = LoadOptions::default();
+    let mut prompt = String::new();
+    let mut max_tokens = 128usize;
+    let mut bench_rows = 2048usize;
+    let mut bench_cols = 2048usize;
+    let mut bench_iters = 20usize;
+    let mut bench_qtype = GgmlType::Q4K;
+
+    let mut i = start_idx;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize| -> String {
+            if *idx + 1 < args.len() {
+                *idx += 1;
+                args[*idx].clone()
+            } else {
+                String::new()
+            }
+        };
+        match a {
+            "-m" | "--model" => model_path = next(&mut i),
+            "--host" => host = next(&mut i),
+            "--port" => port = next(&mut i).parse().unwrap_or(8080),
+            "--alias" => alias = Some(next(&mut i)),
+            "--api-key" => {
+                let k = next(&mut i);
+                if !k.is_empty() { api_key = Some(k); }
+            }
+            "--backend" => backend_choice = BackendChoice::parse(&next(&mut i)),
+            "--device" => device_idx = next(&mut i).parse().ok(),
+            "--hybrid-auto" => hybrid_auto = true,
+            "--cpu-gpu-split" => gpu_ratio = next(&mut i).parse().ok(),
+            "-ngl" | "--n-gpu-layers" => opts.n_gpu_layers = next(&mut i).parse().unwrap_or(999),
+            "--n-cpu-moe" => opts.n_cpu_moe = next(&mut i).parse().unwrap_or(0),
+            "-ot" | "--override-tensor" => {
+                if let Some(r) = PlacementRule::parse(&next(&mut i)) {
+                    opts.tensor_overrides.push(r);
+                }
+            }
+            "-np" | "--parallel" => opts.n_slots = next(&mut i).parse().unwrap_or(1).max(1),
+            "-kvu" | "--kv-unified" => opts.unified_kv = true,
+            "-c" | "--ctx-size" => opts.n_ctx = next(&mut i).parse().unwrap_or(4096).max(64),
+            "-ctk" | "--cache-type-k" => opts.ctk = KvQuant::parse(&next(&mut i)),
+            "-ctv" | "--cache-type-v" => opts.ctv = KvQuant::parse(&next(&mut i)),
+            "-t" | "--threads" => n_threads = next(&mut i).parse().unwrap_or(n_threads).max(1),
+            "--spec-type" => opts.spec_type = SpecType::parse(&next(&mut i)),
+            "--spec-draft-n-max" => opts.spec_draft_n_max = next(&mut i).parse().unwrap_or(0),
+            "-p" | "--prompt" => prompt = next(&mut i),
+            "-n" | "--n-predict" => max_tokens = next(&mut i).parse().unwrap_or(128),
+            "--rows" => bench_rows = next(&mut i).parse().unwrap_or(2048),
+            "--cols" => bench_cols = next(&mut i).parse().unwrap_or(2048),
+            "--iters" => bench_iters = next(&mut i).parse().unwrap_or(20).max(1),
+            "--qtype" => bench_qtype = parse_qtype(&next(&mut i)),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let mut engine = HybridEngine::init(backend_choice, device_idx, n_threads, gpu_ratio);
+
+    match cmd {
+        "bench" => {
+            if hybrid_auto {
+                engine.calibrate(bench_qtype);
+            }
+            let rb = bench_qtype.row_bytes(bench_cols);
+            let bytes = bench_rows * rb;
+            let cpu_gbps = benchmark_cpu_gemv_gbps(&engine.cpu, bench_qtype, bench_rows, bench_cols, bench_iters.min(8));
+            println!("ferrum bench: qtype={} shape={}x{} ({:.2} MiB)", bench_qtype.name(), bench_rows, bench_cols, bytes as f64 / (1024.0 * 1024.0));
+            println!("  backend: {}", engine.summary());
+            println!("  CPU ({}t): {:.2} GB/s", engine.cpu.num_threads(), cpu_gbps);
+            if let Some(gpu) = &engine.gpu {
+                match gpu.benchmark_gbps(bench_qtype, bench_rows, bench_cols, bench_iters) {
+                    Ok(gpu_gbps) => {
+                        println!("  GPU ({}): {:.2} GB/s", gpu.kind_name(), gpu_gbps);
+                        // Also measure true concurrent GPU+CPU row-split bandwidth
+                        let weights = vec![0x33u8; bytes];
+                        let x = vec![0.1f32; bench_cols];
+                        let mut out = vec![0.0f32; bench_rows];
+                        if let Ok(gbuf) = gpu.upload(&weights) {
+                            let ratio = gpu_ratio.unwrap_or(engine.gpu_ratio).clamp(0.5, 0.96);
+                            // Warmup
+                            engine.linear_forward(bench_qtype, &weights, Some(&gbuf), bench_cols, bench_rows, &x, &mut out, Some(ratio));
+                            let t0 = Instant::now();
+                            for _ in 0..bench_iters {
+                                engine.linear_forward(bench_qtype, &weights, Some(&gbuf), bench_cols, bench_rows, &x, &mut out, Some(ratio));
+                            }
+                            let dt = t0.elapsed().as_secs_f64().max(1e-9);
+                            let hyb_gbps = (bytes as f64 * bench_iters as f64) / dt / 1e9;
+                            gpu.free(gbuf);
+                            println!("  HYBRID (gpu_ratio={:.2}): {:.2} GB/s", ratio, hyb_gbps);
+                        }
+                    }
+                    Err(e) => eprintln!("  GPU bench failed: {}", e),
+                }
+            }
+            if !model_path.is_empty() {
+                match Model::load(&model_path, engine, opts, alias) {
+                    Ok(m) => {
+                        let mut pool = m.new_kv_pool();
+                        let (sid, _, _) = pool.acquire_slot(&[0, 1]).unwrap();
+                        let t0 = Instant::now();
+                        let _ = m.eval_tokens(&mut pool.slots[sid], &[0, 1, 2, 3]);
+                        let pp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        println!("  model={} arch={} gpu={} MiB cpu={} MiB pp(4 tok)={:.2} ms", m.model_alias, m.cfg.arch_str, m.gpu_bytes_uploaded / (1024 * 1024), m.cpu_bytes_resident / (1024 * 1024), pp_ms);
+                    }
+                    Err(e) => {
+                        eprintln!("ferrum: model load error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        "run" => {
+            if model_path.is_empty() {
+                eprintln!("ferrum run: -m <model.gguf> is required");
+                std::process::exit(2);
+            }
+            if hybrid_auto {
+                engine.calibrate(GgmlType::Q4K);
+            }
+            let model = match Model::load(&model_path, engine, opts, alias) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("ferrum: load error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let mut pool = model.new_kv_pool();
+            let ids = model.tok.encode(&prompt, model.tok.add_bos);
+            let ids = if ids.is_empty() { vec![0] } else { ids };
+            let (sid, _, _) = pool.acquire_slot(&ids).unwrap();
+            let mut logits = model.eval_tokens(&mut pool.slots[sid], &ids);
+            let mut sampler = Sampler::new(42);
+            let mut sp = SamplingParams::default();
+            sp.max_tokens = max_tokens;
+            let mut history = ids;
+            for _ in 0..max_tokens {
+                let next = sampler.sample(&mut logits, &history, &sp);
+                if model.tok.is_stop(next) {
+                    break;
+                }
+                print!("{}", model.tok.decode_token(next));
+                history.push(next);
+                logits = model.eval_tokens(&mut pool.slots[sid], &[next]);
+            }
+            println!();
+        }
+        _ => {
+            if model_path.is_empty() {
+                eprintln!("ferrum serve: -m <model.gguf> is required");
+                std::process::exit(2);
+            }
+            if hybrid_auto {
+                engine.calibrate(GgmlType::Q4K);
+            }
+            let model = match Model::load(&model_path, engine, opts, alias) {
+                Ok(m) => Arc::new(m),
+                Err(e) => {
+                    eprintln!("ferrum: load error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            eprintln!(
+                "ferrum loaded {} (arch={}, gpu={} tensors / {:.1} MiB, cpu={} tensors / {:.1} MiB)",
+                model.model_alias,
+                model.cfg.arch_str,
+                model.n_gpu_tensors,
+                model.gpu_bytes_uploaded as f64 / (1024.0 * 1024.0),
+                model.n_cpu_tensors,
+                model.cpu_bytes_resident as f64 / (1024.0 * 1024.0)
+            );
+            let state = Arc::new(ServerState::new(model, api_key));
+            if let Err(e) = serve(state, &host, port) {
+                eprintln!("ferrum: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
