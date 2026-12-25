@@ -766,6 +766,7 @@ impl Model {
                 .filter(|&c| (1..=MAX_BATCH).contains(&c))
                 .unwrap_or(MAX_BATCH);
             let prof_on = std::env::var("FERRUM_PROFILE").map(|v| v == "1").unwrap_or(false);
+            let t_prefill0 = std::time::Instant::now();
             let mut offset = 0usize;
             while offset < tokens.len() && slot.n_past < slot.n_ctx {
                 let remain_ctx = slot.n_ctx - slot.n_past;
@@ -816,6 +817,16 @@ impl Model {
                 }
                 slot.n_past += chunk;
                 offset += chunk;
+                if let Some(live) = &slot.live {
+                    let proc_tok = (slot.n_prompt_tokens_cache + offset).min(slot.n_prompt_tokens.max(slot.n_past));
+                    let elapsed_s = t_prefill0.elapsed().as_secs_f64();
+                    live.n_prompt_tokens_processed.store(proc_tok as u64, std::sync::atomic::Ordering::Relaxed);
+                    live.n_past.store(slot.n_past as u64, std::sync::atomic::Ordering::Relaxed);
+                    if elapsed_s >= 1e-3 {
+                        crate::kv_cache::SlotLive::set_f64(&live.pp_tps_bits, offset as f64 / elapsed_s);
+                        crate::kv_cache::SlotLive::set_f64(&live.prompt_ms_bits, elapsed_s * 1000.0);
+                    }
+                }
                 if is_last {
                     return match res {
                         Ok((ids, logits)) => (ids.first().copied(), logits),
@@ -1122,7 +1133,8 @@ impl Model {
     /// Prefill `tokens[start..]` and return logits for the last token.
     pub fn eval_tokens(&self, slot: &mut Slot, tokens: &[u32]) -> Vec<f32> {
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
-        for &tok in tokens {
+        let t_prefill0 = std::time::Instant::now();
+        for (idx, &tok) in tokens.iter().enumerate() {
             let pos = slot.n_past;
             if pos >= slot.n_ctx {
                 break;
@@ -1130,6 +1142,19 @@ impl Model {
             logits = self.forward_token(slot, tok, pos);
             slot.tokens.push(tok);
             slot.n_past += 1;
+            if slot.n_decoded == 0 {
+                if let Some(live) = &slot.live {
+                    let done = idx + 1;
+                    let proc_tok = (slot.n_prompt_tokens_cache + done).min(slot.n_prompt_tokens.max(slot.n_past));
+                    let elapsed_s = t_prefill0.elapsed().as_secs_f64();
+                    live.n_past.store(slot.n_past as u64, std::sync::atomic::Ordering::Relaxed);
+                    live.n_prompt_tokens_processed.store(proc_tok as u64, std::sync::atomic::Ordering::Relaxed);
+                    if elapsed_s >= 1e-3 {
+                        crate::kv_cache::SlotLive::set_f64(&live.pp_tps_bits, done as f64 / elapsed_s);
+                        crate::kv_cache::SlotLive::set_f64(&live.prompt_ms_bits, elapsed_s * 1000.0);
+                    }
+                }
+            }
         }
         logits
     }

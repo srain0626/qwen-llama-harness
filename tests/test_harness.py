@@ -2643,6 +2643,253 @@ class PublicHarnessTests(unittest.TestCase):
             subprocess.run([sys.executable, stop_py, pid_file], capture_output=True)
             ctrl.close()
 
+    def test_tui_throughput_graph_live_ferrum_slots_out_of_order_logs_and_idle_last_tps(self):
+        import harness_ui
+        import urllib.request
+
+        # 1) Out-of-order logs (ferrum <= 0.3.1 prints release before print_timing) must not shift tasks by 1
+        ooo_log = os.path.join(self.tmp.name, "ooo.err.log")
+        with open(ooo_log, "w", encoding="utf-8") as f:
+            f.write(
+                "selected slot by LCP similarity, f_sim_best = 0.800, f_keep = 0.800\n"
+                "slot launch_slot_with_task: id 0 | task 18 | processing task\n"
+                "slot release: id 0 | task 18 | stop processing: n_tokens = 24218, truncated = 0\n"
+                "slot print_timing: id 0 | task 18 | prompt eval time = 7419.17 ms / 1191 tokens (160.53 tokens per second)\n"
+                "slot print_timing: id 0 | task 18 | eval time = 11903.33 ms / 390 tokens (32.76 tokens per second)\n"
+                "slot print_timing: id 0 | task 18 | total time = 19322.50 ms / 1581 tokens\n"
+                "slot print_timing: id 0 | task 18 | draft acceptance = 0.477 ( 191 accepted /  400 generated), mean len = 1.96\n"
+                "slot launch_slot_with_task: id 0 | task 19 | processing task\n"
+                "slot release: id 0 | task 19 | stop processing: n_tokens = 27831, truncated = 0\n"
+                "slot print_timing: id 0 | task 19 | prompt eval time = 20057.56 ms / 3129 tokens (156.00 tokens per second)\n"
+                "slot print_timing: id 0 | task 19 | eval time = 26885.31 ms / 875 tokens (32.55 tokens per second)\n"
+                "slot print_timing: id 0 | task 19 | total time = 46942.87 ms / 4004 tokens\n"
+                "slot print_timing: id 0 | task 19 | draft acceptance = 0.558 ( 462 accepted /  828 generated), mean len = 2.12\n"
+            )
+
+        # Mock /slots with bogus n_ctx=1 + live timings for prefill & decode
+        slot_state = {"mode": "prefill", "dec": 0, "pp": 182.4, "tg": 0.0, "n_ctx": 1, "proc": True, "task": 20}
+
+        class LiveSlotHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, obj):
+                b = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if self.path == "/slots":
+                    self._send([{
+                        "id": 0,
+                        "id_task": slot_state["task"],
+                        "is_processing": slot_state["proc"],
+                        "n_ctx": slot_state["n_ctx"],
+                        "n_prompt_tokens": 1000,
+                        "n_prompt_tokens_processed": 600 if slot_state["mode"] == "prefill" else 1000,
+                        "n_prompt_tokens_cache": 400,
+                        "next_token": [{"n_decoded": slot_state["dec"], "n_remain": 100}],
+                        "timings": {
+                            "prompt_per_second": slot_state["pp"],
+                            "predicted_per_second": slot_state["tg"],
+                            "prompt_ms": 1200.0,
+                            "prompt_n": 600,
+                            "predicted_n": slot_state["dec"],
+                            "predicted_ms": 1500.0,
+                        },
+                    }])
+                elif self.path == "/props":
+                    self._send({
+                        "model_alias": "qwen4-test",
+                        "ferrum_backend": "rocm",
+                        "total_slots": 1,
+                        "default_generation_settings": {"n_ctx": 65536},
+                    })
+                else:
+                    self._send({"data": [{"id": "qwen4-test"}]})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), LiveSlotHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            cfg = harness._deep_merge(self.cfg, {
+                "api_base": f"http://127.0.0.1:{srv.server_address[1]}/v1",
+                "dashboard": {"interval_s": 0.2, "log_file": ooo_log},
+            })
+            ctrl = harness_ui.HarnessController(cfg=cfg, auto_probe=True)
+            try:
+                # Poll 1: startup log seeding + bogus n_ctx=1 ignored in favor of /props 65536 + active prefill
+                s1 = ctrl.poll_telemetry(force=True)
+                self.assertEqual(s1["n_ctx"], 65536)
+                self.assertEqual([t["task"] for t in s1["recent_tasks"][:2]], [19, 18])
+                self.assertEqual(s1["recent_tasks"][0]["ev_tokens"], 875)
+                self.assertAlmostEqual(s1["recent_tasks"][0]["draft_pct"], 55.8, places=1)
+                self.assertEqual(s1["recent_tasks"][1]["ev_tokens"], 390)
+                self.assertGreater(len(s1["series"]["tg"]), 0)
+                self.assertGreater(len(s1["series"]["pp"]), 0)
+                self.assertAlmostEqual(s1["tg_last"], 32.5, places=1)
+                self.assertAlmostEqual(s1["pp_show"], 182.4, places=1)
+                self.assertIsNotNone(s1["stats"]["tg"]["avg"])
+                self.assertGreater(s1["stats"]["tg"]["now"] or 0.0, 0.0)
+
+                ts = harness_ui.TuiState(tab=0)
+                f_pre = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
+                self.assertIn("pp 182 t/s", f_pre)
+                self.assertIn("prefill…", f_pre)
+                self.assertIn("182", f_pre)
+
+                # Poll 2: active decode uses live timings.predicted_per_second
+                slot_state.update(mode="decode", dec=50, tg=71.5, n_ctx=65536)
+                time.sleep(0.22)
+                s2 = ctrl.poll_telemetry(force=True)
+                self.assertAlmostEqual(s2["tg_show"], 71.5, places=1)
+                self.assertAlmostEqual(s2["tg_last"], 71.5, places=1)
+                self.assertEqual(s2["n_ctx"], 65536)
+                f_dec = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
+                self.assertIn("71.5 t/s", f_dec)
+                self.assertTrue("█" in f_dec or "▄" in f_dec)
+
+                # Poll 3: sub-interval task completion appended even when idle right after
+                slot_state.update(mode="idle", proc=False, dec=0, tg=0.0, pp=0.0)
+                with open(ooo_log, "a", encoding="utf-8") as f:
+                    f.write(
+                        "slot launch_slot_with_task: id 0 | task 20 | processing task\n"
+                        "slot print_timing: id 0 | task 20 | prompt eval time = 500.00 ms / 100 tokens (200.00 tokens per second)\n"
+                        "slot print_timing: id 0 | task 20 | eval time = 1000.00 ms / 64 tokens (64.00 tokens per second)\n"
+                        "slot print_timing: id 0 | task 20 | total time = 1500.00 ms / 164 tokens\n"
+                        "slot print_timing: id 0 | task 20 | draft acceptance = 0.700 (  35 accepted /   50 generated), mean len = 2.40\n"
+                        "slot release: id 0 | task 20 | stop processing: n_tokens = 1164, truncated = 0\n"
+                    )
+                time.sleep(0.22)
+                s3 = ctrl.poll_telemetry(force=True)
+                self.assertIsNone(s3["tg_show"])
+                self.assertAlmostEqual(s3["tg_last"], 64.0, places=1)
+                self.assertAlmostEqual(s3["pp_last"], 200.0, places=1)
+                self.assertEqual(s3["recent_tasks"][0]["task"], 20)
+                self.assertEqual(s3["series"]["tg"][-1], 64.0)
+                self.assertEqual(s3["series"]["pp"][-1], 200.0)
+                f_idle = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
+                self.assertIn("last 64.0 t/s", f_idle)
+                self.assertIn("last 200", f_idle)
+
+                ts.tab = 2
+                f_stats = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
+                self.assertIn("last 64.0", f_stats)
+                self.assertIn("200/", f_stats)
+
+                # Ensure GUI template uses dualAxis for throughput chart
+                self.assertIn("dualAxis:true", harness_ui._GUI_HTML)
+            finally:
+                ctrl.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2) Real ferrum binary /slots live timing parity check (when built)
+        ferrum_bin = harness.find_ferrum_binary(self.cfg)
+        if ferrum_bin:
+            import struct, socket
+            vocab = ["a", "b", " ", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "ok"] + [f"t{i}" for i in range(8, 16)]
+            embd, ff = 64, 64
+            kvs = [
+                ("general.architecture", 8, "llama"),
+                ("general.name", 8, "ferrum-slots-check"),
+                ("llama.embedding_length", 4, embd),
+                ("llama.block_count", 4, 1),
+                ("llama.attention.head_count", 4, 4),
+                ("llama.attention.head_count_kv", 4, 2),
+                ("llama.feed_forward_length", 4, ff),
+                ("llama.context_length", 4, 128),
+                ("tokenizer.ggml.model", 8, "gpt2"),
+                ("tokenizer.ggml.tokens", 9, vocab),
+                ("tokenizer.ggml.eos_token_id", 4, 4),
+            ]
+            def wstr(s):
+                b = s.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+            buf = bytearray(b"GGUF" + struct.pack("<IQQ", 3, 11, len(kvs)))
+            for k, vt, val in kvs:
+                buf += wstr(k) + struct.pack("<I", vt)
+                if vt == 8: buf += wstr(val)
+                elif vt == 4: buf += struct.pack("<I", val)
+                elif vt == 9:
+                    buf += struct.pack("<IQ", 8, len(val))
+                    for sv in val: buf += wstr(sv)
+            mk_f32 = lambda n, val=0.01: struct.pack(f"<{n}f", *([val] * n))
+            tensors = [
+                ("token_embd.weight", [embd, len(vocab)], mk_f32(embd * len(vocab), 0.02)),
+                ("output_norm.weight", [embd], mk_f32(embd, 1.0)),
+                ("blk.0.attn_norm.weight", [embd], mk_f32(embd, 1.0)),
+                ("blk.0.attn_q.weight", [embd, embd], mk_f32(embd * embd, 0.01)),
+                ("blk.0.attn_k.weight", [embd, embd // 2], mk_f32(embd * (embd // 2), 0.01)),
+                ("blk.0.attn_v.weight", [embd, embd // 2], mk_f32(embd * (embd // 2), 0.01)),
+                ("blk.0.attn_output.weight", [embd, embd], mk_f32(embd * embd, 0.01)),
+                ("blk.0.ffn_norm.weight", [embd], mk_f32(embd, 1.0)),
+                ("blk.0.ffn_gate.weight", [embd, ff], mk_f32(embd * ff, 0.01)),
+                ("blk.0.ffn_up.weight", [embd, ff], mk_f32(embd * ff, 0.01)),
+                ("blk.0.ffn_down.weight", [ff, embd], mk_f32(ff * embd, 0.01)),
+            ]
+            off = 0
+            for name, dims, raw in tensors:
+                off = (off + 31) & ~31
+                buf += wstr(name) + struct.pack("<I", len(dims))
+                for d in dims: buf += struct.pack("<Q", d)
+                buf += struct.pack("<IQ", 0, off)
+                off += len(raw)
+            buf += b"\x00" * (((len(buf) + 31) & ~31) - len(buf))
+            base, cur = len(buf), 0
+            for _, _, raw in tensors:
+                cur = (cur + 31) & ~31
+                if len(buf) < base + cur: buf += b"\x00" * (base + cur - len(buf))
+                buf += raw
+                cur += len(raw)
+            gguf_p = os.path.join(self.tmp.name, "mini_slots.gguf")
+            with open(gguf_p, "wb") as f:
+                f.write(buf)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                fport = sock.getsockname()[1]
+            proc = subprocess.Popen(
+                [ferrum_bin, "serve", "-m", gguf_p, "--port", str(fport), "--backend", "cpu", "-np", "1", "-c", "128"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            try:
+                furl = f"http://127.0.0.1:{fport}"
+                for _ in range(50):
+                    try:
+                        with urllib.request.urlopen(furl + "/health", timeout=0.5) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.1)
+                req = urllib.request.Request(
+                    furl + "/v1/chat/completions",
+                    data=json.dumps({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 5, "temperature": 0}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    cbody = json.loads(r.read().decode())
+                self.assertIn("prompt_per_second", cbody["timings"])
+                self.assertGreater(cbody["timings"]["predicted_per_second"], 0.0)
+                with urllib.request.urlopen(furl + "/slots", timeout=5) as r:
+                    sbody = json.loads(r.read().decode())
+                self.assertEqual(sbody[0]["n_ctx"], 128)
+                self.assertEqual(sbody[0]["n_decoded"], 5)
+                self.assertIn("prompt_per_second", sbody[0]["timings"])
+                self.assertGreater(sbody[0]["timings"]["predicted_per_second"], 0.0)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

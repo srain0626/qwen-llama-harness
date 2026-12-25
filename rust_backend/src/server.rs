@@ -6,7 +6,7 @@
 //! `kv_prefix_mutates_on_effort_change: false` in `/props` because `ferrum` enforces
 //! `reasoning_budget` at sampler level without mutating the system prompt!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::chat::{extract_reasoning_and_tools, format_chat_prompt, json};
-use crate::kv_cache::KvPool;
+use crate::kv_cache::{KvPool, SlotLive};
 use crate::model::{Model, SpecType};
 use crate::sampler::{Sampler, SamplingParams, ThinkingGuard};
 
 pub struct ServerState {
     pub model: Arc<Model>,
     pub kv_pool: Mutex<KvPool>,
+    pub slot_live: Vec<Arc<SlotLive>>,
     pub api_key: Option<String>,
     pub next_task_id: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
@@ -30,10 +31,17 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(model: Arc<Model>, api_key: Option<String>) -> Self {
-        let kv_pool = Mutex::new(model.new_kv_pool());
+        let mut pool = model.new_kv_pool();
+        let mut slot_live = Vec::with_capacity(pool.slots.len());
+        for s in &mut pool.slots {
+            let live = Arc::new(SlotLive::new(s.n_ctx));
+            s.live = Some(Arc::clone(&live));
+            slot_live.push(live);
+        }
         Self {
             model,
-            kv_pool,
+            kv_pool: Mutex::new(pool),
+            slot_live,
             api_key,
             next_task_id: AtomicU64::new(1),
             total_prompt_tokens: AtomicU64::new(0),
@@ -254,25 +262,52 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             write_json(&mut writer, 200, "OK", &json::Val::Obj(root));
         }
         ("GET", "/slots") => {
-            let pool = state.kv_pool.lock().unwrap();
-            let items: Vec<json::Val> = pool
-                .slots
+            let items: Vec<json::Val> = state
+                .slot_live
                 .iter()
-                .map(|s| {
+                .enumerate()
+                .map(|(id, live)| {
+                    let n_ctx = live.n_ctx.load(Ordering::Relaxed);
+                    let n_past = live.n_past.load(Ordering::Relaxed);
+                    let n_decoded = live.n_decoded.load(Ordering::Relaxed);
+                    let n_remain = live.n_remain.load(Ordering::Relaxed);
+                    let n_prompt = live.n_prompt_tokens.load(Ordering::Relaxed);
+                    let n_cache = live.n_prompt_tokens_cache.load(Ordering::Relaxed);
+                    let n_proc = live.n_prompt_tokens_processed.load(Ordering::Relaxed).min(n_prompt.max(n_past));
+                    let pp_tps = SlotLive::get_f64(&live.pp_tps_bits);
+                    let tg_tps = SlotLive::get_f64(&live.tg_tps_bits);
+                    let prompt_ms = SlotLive::get_f64(&live.prompt_ms_bits);
+                    let eval_ms = SlotLive::get_f64(&live.eval_ms_bits);
+                    let draft_acc = live.draft_accepted.load(Ordering::Relaxed);
+                    let draft_prop = live.draft_proposed.load(Ordering::Relaxed);
+
                     let mut m = BTreeMap::new();
                     let mut nt = BTreeMap::new();
-                    nt.insert("n_decoded".to_string(), json::Val::Num(s.n_decoded as f64));
-                    m.insert("id".to_string(), json::Val::Num(s.id as f64));
-                    m.insert("id_task".to_string(), json::Val::Num(s.id_task as f64));
-                    m.insert("is_processing".to_string(), json::Val::Bool(s.busy));
-                    m.insert("n_ctx".to_string(), json::Val::Num(s.n_ctx as f64));
-                    m.insert("n_past".to_string(), json::Val::Num(s.n_past as f64));
-                    m.insert("n_decoded".to_string(), json::Val::Num(s.n_decoded as f64));
-                    m.insert("prompt_tokens".to_string(), json::Val::Num(s.tokens.len() as f64));
-                    m.insert("n_prompt_tokens".to_string(), json::Val::Num(s.n_prompt_tokens as f64));
-                    m.insert("n_prompt_tokens_processed".to_string(), json::Val::Num(s.n_past as f64));
-                    m.insert("n_prompt_tokens_cache".to_string(), json::Val::Num(s.n_prompt_tokens_cache as f64));
+                    nt.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
+                    nt.insert("n_remain".to_string(), json::Val::Num(n_remain as f64));
+                    let mut tim = BTreeMap::new();
+                    tim.insert("cache_n".to_string(), json::Val::Num(n_cache as f64));
+                    tim.insert("prompt_n".to_string(), json::Val::Num(n_prompt.saturating_sub(n_cache) as f64));
+                    tim.insert("prompt_ms".to_string(), json::Val::Num(prompt_ms));
+                    tim.insert("prompt_per_second".to_string(), json::Val::Num(pp_tps));
+                    tim.insert("predicted_n".to_string(), json::Val::Num(n_decoded as f64));
+                    tim.insert("predicted_ms".to_string(), json::Val::Num(eval_ms));
+                    tim.insert("predicted_per_second".to_string(), json::Val::Num(tg_tps));
+                    tim.insert("draft_n".to_string(), json::Val::Num(draft_prop as f64));
+                    tim.insert("draft_n_accepted".to_string(), json::Val::Num(draft_acc as f64));
+
+                    m.insert("id".to_string(), json::Val::Num(id as f64));
+                    m.insert("id_task".to_string(), json::Val::Num(live.id_task.load(Ordering::Relaxed) as f64));
+                    m.insert("is_processing".to_string(), json::Val::Bool(live.busy.load(Ordering::Relaxed)));
+                    m.insert("n_ctx".to_string(), json::Val::Num(n_ctx as f64));
+                    m.insert("n_past".to_string(), json::Val::Num(n_past as f64));
+                    m.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
+                    m.insert("prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
+                    m.insert("n_prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
+                    m.insert("n_prompt_tokens_processed".to_string(), json::Val::Num(n_proc as f64));
+                    m.insert("n_prompt_tokens_cache".to_string(), json::Val::Num(n_cache as f64));
                     m.insert("next_token".to_string(), json::Val::Arr(vec![json::Val::Obj(nt)]));
+                    m.insert("timings".to_string(), json::Val::Obj(tim));
                     json::Val::Obj(m)
                 })
                 .collect();
@@ -369,6 +404,44 @@ struct GenResult {
     finish_reason: &'static str,
     draft_accepted: usize,
     draft_proposed: usize,
+    use_rocm_fast: bool,
+}
+
+fn calc_pp_tps(prompt_n: usize, reuse_n: usize, prompt_ms: f64) -> f64 {
+    let p_eval = prompt_n.saturating_sub(reuse_n);
+    if p_eval > 0 && prompt_ms >= 0.05 {
+        (p_eval as f64) / (prompt_ms / 1000.0)
+    } else {
+        0.0
+    }
+}
+
+fn calc_ev_tps(eval_n: usize, eval_ms: f64, use_rocm_fast: bool) -> f64 {
+    if use_rocm_fast {
+        if eval_n >= 2 && eval_ms >= 0.5 {
+            ((eval_n - 1) as f64) / (eval_ms / 1000.0)
+        } else {
+            0.0
+        }
+    } else if eval_n >= 1 {
+        (eval_n as f64) / (eval_ms.max(0.05) / 1000.0)
+    } else {
+        0.0
+    }
+}
+
+fn build_timings_json(g: &GenResult) -> json::Val {
+    let mut timings = BTreeMap::new();
+    timings.insert("cache_n".to_string(), json::Val::Num(g.reuse_n as f64));
+    timings.insert("prompt_n".to_string(), json::Val::Num(g.prompt_n.saturating_sub(g.reuse_n) as f64));
+    timings.insert("prompt_ms".to_string(), json::Val::Num(g.prompt_ms));
+    timings.insert("prompt_per_second".to_string(), json::Val::Num(calc_pp_tps(g.prompt_n, g.reuse_n, g.prompt_ms)));
+    timings.insert("predicted_n".to_string(), json::Val::Num(g.eval_n as f64));
+    timings.insert("predicted_ms".to_string(), json::Val::Num(g.eval_ms));
+    timings.insert("predicted_per_second".to_string(), json::Val::Num(calc_ev_tps(g.eval_n, g.eval_ms, g.use_rocm_fast)));
+    timings.insert("draft_n".to_string(), json::Val::Num(g.draft_proposed as f64));
+    timings.insert("draft_n_accepted".to_string(), json::Val::Num(g.draft_accepted as f64));
+    json::Val::Obj(timings)
 }
 
 fn generate_for_prompt(
@@ -394,22 +467,41 @@ fn generate_for_prompt(
     eprintln!("selected slot by LCP similarity, f_sim_best = {:.3}, f_keep = {:.3}", sim, f_keep);
     eprintln!("slot launch_slot_with_task: id {} | task {} | processing task", slot_id, task_id);
 
-    // Move slot ownership temporarily out of mutex via index swap so other slots stay inspectable
-    // by `/slots` during generation.
+    // Move slot ownership temporarily out of mutex via index swap while keeping `n_ctx` and
+    // lock-free `SlotLive` accurate for concurrent `/slots` polls.
+    let live = Arc::clone(&state.slot_live[slot_id]);
     let t_prompt0 = Instant::now();
     let mut slot = {
         let mut pool = state.kv_pool.lock().unwrap();
-        let placeholder = crate::kv_cache::Slot::new(slot_id, 1, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false);
+        let slot_n_ctx = pool.slots[slot_id].n_ctx;
+        let placeholder = crate::kv_cache::Slot::new(slot_id, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false);
         let mut taken = std::mem::replace(&mut pool.slots[slot_id], placeholder);
         taken.id_task = task_id;
         taken.n_prompt_tokens = prompt_n;
         taken.n_prompt_tokens_cache = reuse_n;
+        taken.n_decoded = 0;
         pool.slots[slot_id].busy = true;
         pool.slots[slot_id].id_task = task_id;
         pool.slots[slot_id].n_prompt_tokens = prompt_n;
         pool.slots[slot_id].n_prompt_tokens_cache = reuse_n;
+        live.n_ctx.store(slot_n_ctx as u64, Ordering::Relaxed);
+        live.id_task.store(task_id, Ordering::Relaxed);
+        live.n_prompt_tokens.store(prompt_n as u64, Ordering::Relaxed);
+        live.n_prompt_tokens_cache.store(reuse_n as u64, Ordering::Relaxed);
+        live.n_prompt_tokens_processed.store(reuse_n as u64, Ordering::Relaxed);
+        live.n_past.store(reuse_n as u64, Ordering::Relaxed);
+        live.n_decoded.store(0, Ordering::Relaxed);
+        live.n_remain.store(params.max_tokens as u64, Ordering::Relaxed);
+        SlotLive::set_f64(&live.pp_tps_bits, 0.0);
+        SlotLive::set_f64(&live.tg_tps_bits, 0.0);
+        SlotLive::set_f64(&live.prompt_ms_bits, 0.0);
+        SlotLive::set_f64(&live.eval_ms_bits, 0.0);
+        live.draft_accepted.store(0, Ordering::Relaxed);
+        live.draft_proposed.store(0, Ordering::Relaxed);
+        live.busy.store(true, Ordering::Relaxed);
         taken
     };
+    let use_rocm_fast = state.model.has_rocm_qwen4();
     let res = (|| {
         state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
         state.model.rocm_qwen4_reset_prof();
@@ -418,7 +510,6 @@ fn generate_for_prompt(
             && state.model.cfg.n_nextn_layers > 0
             && state.model.opts.spec_draft_n_max > 0;
         let is_greedy = params.temperature <= 1e-5;
-        let use_rocm_fast = state.model.has_rocm_qwen4();
 
         let (first_id_opt, mut logits) = state.model.eval_tokens_prefill(
             &mut slot,
@@ -427,8 +518,45 @@ fn generate_for_prompt(
             use_rocm_fast && want_mtp,
         );
         let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
+        let pp_tps_done = calc_pp_tps(prompt_n, reuse_n, prompt_ms);
+        live.n_prompt_tokens_processed.store(prompt_n as u64, Ordering::Relaxed);
+        live.n_past.store(slot.n_past as u64, Ordering::Relaxed);
+        SlotLive::set_f64(&live.prompt_ms_bits, prompt_ms);
+        SlotLive::set_f64(&live.pp_tps_bits, pp_tps_done);
 
         let t_eval0 = Instant::now();
+        let mut last_tg_log = t_eval0;
+        let mut tg_win: VecDeque<(Instant, usize)> = VecDeque::with_capacity(64);
+        tg_win.push_back((t_eval0, 0));
+        let mut record_live_gen = |n_dec: usize, n_past: usize, dp: usize, da: usize, is_rocm: bool| {
+            let now = Instant::now();
+            let eval_s = now.duration_since(t_eval0).as_secs_f64();
+            let eval_ms = eval_s * 1000.0;
+            let dec_since = if is_rocm { n_dec.saturating_sub(1) } else { n_dec };
+            tg_win.push_back((now, dec_since));
+            while tg_win.len() > 2 && now.duration_since(tg_win[0].0).as_secs_f64() > 3.0 {
+                tg_win.pop_front();
+            }
+            let tg_overall = if eval_s >= 0.01 && dec_since > 0 { dec_since as f64 / eval_s } else { 0.0 };
+            let (t0_w, c0_w) = tg_win[0];
+            let dt_w = now.duration_since(t0_w).as_secs_f64();
+            let tg_3s = if dt_w >= 0.05 && dec_since > c0_w { (dec_since - c0_w) as f64 / dt_w } else { tg_overall };
+            live.n_decoded.store(n_dec as u64, Ordering::Relaxed);
+            live.n_past.store(n_past as u64, Ordering::Relaxed);
+            live.n_remain.store(params.max_tokens.saturating_sub(n_dec) as u64, Ordering::Relaxed);
+            live.draft_proposed.store(dp as u64, Ordering::Relaxed);
+            live.draft_accepted.store(da as u64, Ordering::Relaxed);
+            SlotLive::set_f64(&live.eval_ms_bits, eval_ms);
+            SlotLive::set_f64(&live.tg_tps_bits, if tg_3s > 0.0 { tg_3s } else { tg_overall });
+            if now.duration_since(last_tg_log).as_secs_f64() >= 1.0 && tg_overall > 0.0 {
+                last_tg_log = now;
+                eprintln!(
+                    "slot update_slots: id {} | task {} | n_gen = {}, tg = {:.2} t/s, tg_3s = {:.2} t/s",
+                    slot_id, task_id, n_dec, tg_overall, if tg_3s > 0.0 { tg_3s } else { tg_overall }
+                );
+            }
+        };
+
         let mut sampler = Sampler::new(params.seed);
         let close_seq = if let Some(tid) = state.model.tok.think_end_id {
             vec![tid]
@@ -485,48 +613,55 @@ fn generate_for_prompt(
                 }
                 gen_ids.len() >= max_gen
             };
-            if max_gen > 0 && !emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
-                while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
-                    if let Some(forced) = guard.next_forced() {
-                        let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
-                        cur_tok = forced;
-                        if emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
-                            break;
+            if max_gen > 0 {
+                let stop0 = emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
+                record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
+                if !stop0 {
+                    while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
+                        if let Some(forced) = guard.next_forced() {
+                            let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            cur_tok = forced;
+                            let stp = emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
+                            record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
+                            if stp {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let step = if want_mtp {
-                        state.model.rocm_mtp_step_with_sampler(
-                            &mut slot,
-                            cur_tok,
-                            state.model.opts.spec_draft_n_max,
-                            &mut sampler,
-                            &history,
-                            params,
-                        )
-                    } else {
-                        let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
-                        Ok((0, 0, no.into_iter().collect()))
-                    };
-                    match step {
-                        Ok((dp, da, out_toks)) => {
-                            draft_proposed += dp;
-                            draft_accepted += da;
-                            let mut stop = false;
-                            for &tid in &out_toks {
-                                cur_tok = tid;
-                                if emit_tok(tid, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
-                                    stop = true;
+                        let step = if want_mtp {
+                            state.model.rocm_mtp_step_with_sampler(
+                                &mut slot,
+                                cur_tok,
+                                state.model.opts.spec_draft_n_max,
+                                &mut sampler,
+                                &history,
+                                params,
+                            )
+                        } else {
+                            let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            Ok((0, 0, no.into_iter().collect()))
+                        };
+                        match step {
+                            Ok((dp, da, out_toks)) => {
+                                draft_proposed += dp;
+                                draft_accepted += da;
+                                let mut stop = false;
+                                for &tid in &out_toks {
+                                    cur_tok = tid;
+                                    if emit_tok(tid, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
+                                        stop = true;
+                                        break;
+                                    }
+                                }
+                                record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
+                                if stop || out_toks.is_empty() {
                                     break;
                                 }
                             }
-                            if stop || out_toks.is_empty() {
+                            Err(e) => {
+                                eprintln!("ferrum-rocm-qwen4 step error: {}", e);
                                 break;
                             }
-                        }
-                        Err(e) => {
-                            eprintln!("ferrum-rocm-qwen4 step error: {}", e);
-                            break;
                         }
                     }
                 }
@@ -546,6 +681,7 @@ fn generate_for_prompt(
                 finish_reason,
                 draft_accepted,
                 draft_proposed,
+                use_rocm_fast: true,
             });
         }
 
@@ -569,6 +705,7 @@ fn generate_for_prompt(
             gen_ids.push(next_id);
             history.push(next_id);
             slot.n_decoded += 1;
+            record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, false);
 
             if params.stop.iter().any(|s| !s.is_empty() && raw_text.ends_with(s)) {
                 for s in &params.stop {
@@ -626,6 +763,7 @@ fn generate_for_prompt(
                                 finish_reason,
                                 draft_accepted,
                                 draft_proposed,
+                                use_rocm_fast: false,
                             });
                         }
                         let dp = state.model.tok.decode_token(d_tok);
@@ -636,6 +774,7 @@ fn generate_for_prompt(
                         gen_ids.push(d_tok);
                         history.push(d_tok);
                         slot.n_decoded += 1;
+                        record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, false);
                         logits = state.model.eval_tokens(&mut slot, &[d_tok]);
                     } else {
                         break;
@@ -656,24 +795,28 @@ fn generate_for_prompt(
             finish_reason,
             draft_accepted,
             draft_proposed,
+            use_rocm_fast: false,
         })
     })();
 
-    // Restore slot and mark idle
-    {
-        let mut pool = state.kv_pool.lock().unwrap();
-        let n_past = slot.n_past;
-        slot.busy = false;
-        pool.slots[slot_id] = slot;
-        eprintln!("slot release: id {} | task {} | stop processing: n_tokens = {}, truncated = 0", slot_id, task_id, n_past);
-    }
-
+    // Print timing lines BEFORE `slot release` (matching llama-server ordering) and finalize `SlotLive`.
+    let n_past_final = slot.n_past;
     if let Ok(ref g) = res {
         state.total_prompt_tokens.fetch_add(g.prompt_n.saturating_sub(g.reuse_n) as u64, Ordering::Relaxed);
         state.total_gen_tokens.fetch_add(g.eval_n as u64, Ordering::Relaxed);
-        let p_eval = g.prompt_n.saturating_sub(g.reuse_n).max(1);
-        let pps = (p_eval as f64) / (g.prompt_ms.max(0.001) / 1000.0);
-        let eps = (g.eval_n.max(1) as f64) / (g.eval_ms.max(0.001) / 1000.0);
+        let p_eval = g.prompt_n.saturating_sub(g.reuse_n);
+        let pps = calc_pp_tps(g.prompt_n, g.reuse_n, g.prompt_ms);
+        let eps = calc_ev_tps(g.eval_n, g.eval_ms, g.use_rocm_fast);
+        live.n_prompt_tokens_processed.store(g.prompt_n as u64, Ordering::Relaxed);
+        live.n_past.store(n_past_final as u64, Ordering::Relaxed);
+        live.n_decoded.store(g.eval_n as u64, Ordering::Relaxed);
+        live.n_remain.store(0, Ordering::Relaxed);
+        live.draft_proposed.store(g.draft_proposed as u64, Ordering::Relaxed);
+        live.draft_accepted.store(g.draft_accepted as u64, Ordering::Relaxed);
+        SlotLive::set_f64(&live.prompt_ms_bits, g.prompt_ms);
+        SlotLive::set_f64(&live.pp_tps_bits, pps);
+        SlotLive::set_f64(&live.eval_ms_bits, g.eval_ms);
+        SlotLive::set_f64(&live.tg_tps_bits, eps);
         eprintln!(
             "slot print_timing: id {} | task {} | prompt eval time = {:.2} ms / {} tokens ({:.2} tokens per second)",
             slot_id, task_id, g.prompt_ms, p_eval, pps
@@ -695,6 +838,15 @@ fn generate_for_prompt(
                 slot_id, task_id, acc, g.draft_accepted, g.draft_proposed, mean_len
             );
         }
+    }
+
+    // Restore slot, mark idle, and emit `slot release` last.
+    {
+        let mut pool = state.kv_pool.lock().unwrap();
+        slot.busy = false;
+        pool.slots[slot_id] = slot;
+        live.busy.store(false, Ordering::Relaxed);
+        eprintln!("slot release: id {} | task {} | stop processing: n_tokens = {}, truncated = 0", slot_id, task_id, n_past_final);
     }
     res
 }
@@ -992,19 +1144,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
                 usage.insert("completion_tokens".to_string(), json::Val::Num(g.eval_n as f64));
                 usage.insert("total_tokens".to_string(), json::Val::Num((g.prompt_n + g.eval_n) as f64));
                 done.insert("usage".to_string(), json::Val::Obj(usage));
-                let mut timings = BTreeMap::new();
-                timings.insert("cache_n".to_string(), json::Val::Num(g.reuse_n as f64));
-                timings.insert("prompt_n".to_string(), json::Val::Num(g.prompt_n.saturating_sub(g.reuse_n) as f64));
-                timings.insert("prompt_ms".to_string(), json::Val::Num(g.prompt_ms));
-                timings.insert("predicted_n".to_string(), json::Val::Num(g.eval_n as f64));
-                timings.insert("predicted_ms".to_string(), json::Val::Num(g.eval_ms));
-                timings.insert(
-                    "predicted_per_second".to_string(),
-                    json::Val::Num((g.eval_n as f64) / (g.eval_ms.max(0.001) / 1000.0)),
-                );
-                timings.insert("draft_n".to_string(), json::Val::Num(g.draft_proposed as f64));
-                timings.insert("draft_n_accepted".to_string(), json::Val::Num(g.draft_accepted as f64));
-                done.insert("timings".to_string(), json::Val::Obj(timings));
+                done.insert("timings".to_string(), build_timings_json(g));
             }
         }
         let _ = writer.write_all(format!("data: {}\n\ndata: [DONE]\n\n", json::Val::Obj(done).to_json()).as_bytes());
@@ -1029,18 +1169,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     usage.insert("completion_tokens".to_string(), json::Val::Num(gen.eval_n as f64));
     usage.insert("total_tokens".to_string(), json::Val::Num((gen.prompt_n + gen.eval_n) as f64));
 
-    let mut timings = BTreeMap::new();
-    timings.insert("cache_n".to_string(), json::Val::Num(gen.reuse_n as f64));
-    timings.insert("prompt_n".to_string(), json::Val::Num(gen.prompt_n.saturating_sub(gen.reuse_n) as f64));
-    timings.insert("prompt_ms".to_string(), json::Val::Num(gen.prompt_ms));
-    timings.insert("predicted_n".to_string(), json::Val::Num(gen.eval_n as f64));
-    timings.insert("predicted_ms".to_string(), json::Val::Num(gen.eval_ms));
-    timings.insert(
-        "predicted_per_second".to_string(),
-        json::Val::Num((gen.eval_n as f64) / (gen.eval_ms.max(0.001) / 1000.0)),
-    );
-    timings.insert("draft_n".to_string(), json::Val::Num(gen.draft_proposed as f64));
-    timings.insert("draft_n_accepted".to_string(), json::Val::Num(gen.draft_accepted as f64));
+    let timings_val = build_timings_json(&gen);
 
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));
@@ -1072,7 +1201,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     root.insert("model".to_string(), json::Val::Str(model_name));
     root.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
     root.insert("usage".to_string(), json::Val::Obj(usage));
-    root.insert("timings".to_string(), json::Val::Obj(timings));
+    root.insert("timings".to_string(), timings_val);
     write_json(writer, 200, "OK", &json::Val::Obj(root));
 }
 
@@ -1119,6 +1248,11 @@ mod tests {
             body.len(), body
         ));
         assert!(resp.contains("200 OK") && resp.contains("chat.completion") && resp.contains("\"timings\":"));
+        assert!(resp.contains("\"prompt_per_second\":") && resp.contains("\"predicted_per_second\":"));
+
+        let slots_after = http_req("GET /slots HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(slots_after.contains("\"n_ctx\":128") && slots_after.contains("\"n_decoded\":4"));
+        assert!(slots_after.contains("\"timings\":") && slots_after.contains("\"prompt_per_second\":") && slots_after.contains("\"predicted_per_second\":"));
 
         let sbody = r#"{"messages":[{"role":"user","content":"ab"}],"max_tokens":3,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}"#;
         let sresp = http_req(&format!(

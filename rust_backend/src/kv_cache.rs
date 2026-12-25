@@ -2,7 +2,50 @@
 //! storage (`-ctk`/`-ctv`), recurrent state slots (Gated DeltaNet, conv1d, PLE history,
 //! QSA pooled keys), and LCP prefix-similarity slot reuse.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
 use crate::quant::{f16_to_f32, f32_to_f16};
+
+/// Lock-free per-slot telemetry snapshot read by `GET /slots` while generation holds the `Slot`.
+#[derive(Default)]
+pub struct SlotLive {
+    pub busy: AtomicBool,
+    pub id_task: AtomicU64,
+    pub n_ctx: AtomicU64,
+    pub n_prompt_tokens: AtomicU64,
+    pub n_prompt_tokens_cache: AtomicU64,
+    pub n_prompt_tokens_processed: AtomicU64,
+    pub n_past: AtomicU64,
+    pub n_decoded: AtomicU64,
+    pub n_remain: AtomicU64,
+    pub pp_tps_bits: AtomicU64,
+    pub tg_tps_bits: AtomicU64,
+    pub prompt_ms_bits: AtomicU64,
+    pub eval_ms_bits: AtomicU64,
+    pub draft_accepted: AtomicU64,
+    pub draft_proposed: AtomicU64,
+}
+
+impl SlotLive {
+    pub fn new(n_ctx: usize) -> Self {
+        let s = Self::default();
+        s.n_ctx.store(n_ctx as u64, Ordering::Relaxed);
+        s
+    }
+
+    #[inline]
+    pub fn set_f64(slot: &AtomicU64, val: f64) {
+        let clean = if val.is_finite() { val } else { 0.0 };
+        slot.store(clean.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn get_f64(slot: &AtomicU64) -> f64 {
+        let v = f64::from_bits(slot.load(Ordering::Relaxed));
+        if v.is_finite() { v } else { 0.0 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvQuant {
@@ -170,6 +213,7 @@ pub struct Slot {
     pub last_h_nextn: Vec<f32>,
     pub checkpoints: Vec<SlotCheckpoint>,
     pub pending_mtp_refresh: Vec<(u32, Vec<f32>, usize)>, // (tok, h_trunk, pos)
+    pub live: Option<Arc<SlotLive>>,
 }
 
 impl Slot {
@@ -238,6 +282,7 @@ impl Slot {
             last_h_nextn: Vec::new(),
             checkpoints: Vec::new(),
             pending_mtp_refresh: Vec::new(),
+            live: None,
         }
     }
 

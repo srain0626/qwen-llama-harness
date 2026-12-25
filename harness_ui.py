@@ -295,7 +295,7 @@ def _series_stats(vals, positive_only: bool = False) -> dict:
     p95 = s_vals[int(0.95 * (n - 1))]
     last_val = None
     for v in reversed(list(vals)):
-        if v is not None:
+        if v is not None and (float(v) > 0 if positive_only else True):
             last_val = float(v)
             break
     return {
@@ -533,6 +533,8 @@ class LlamaLogTail:
         self.seeded = False
         self.last: dict = {}
         self._active: dict[int, dict] = {}
+        self._pending_release: dict[int, dict] = {}
+        self.new_completed: deque[dict] = deque(maxlen=64)
         self.recent_tasks: deque[dict] = deque(maxlen=15)
         self.live_tg: float | None = None
         self.live_tg3: float | None = None
@@ -553,6 +555,9 @@ class LlamaLogTail:
             self.offset = 0
             self.partial = ""
             self.seeded = False
+            self._active.clear()
+            self._pending_release.clear()
+            self.new_completed.clear()
             self.error = None
 
     def reset_session(self) -> None:
@@ -561,6 +566,44 @@ class LlamaLogTail:
         self.accept_sum = 0.0
         self.accept_n = 0
         self.draft_history.clear()
+        self.new_completed.clear()
+
+    def _build_snap_rec(self, tid: int, rec: dict, rel_tok: int, trunc: int) -> dict:
+        return {
+            "task": tid,
+            "pp_tokens": rec.get("pp_tokens"),
+            "pp_tps": round(rec["pp_tps"], 1) if rec.get("pp_tps") is not None else None,
+            "pp_ms": round(rec["pp_ms"], 1) if rec.get("pp_ms") is not None else None,
+            "ev_tokens": rec.get("ev_tokens"),
+            "ev_tps": round(rec["ev_tps"], 1) if rec.get("ev_tps") is not None else None,
+            "total_ms": round(rec["total_ms"], 1) if rec.get("total_ms") is not None else None,
+            "total_s": round(rec["total_ms"] / 1000.0, 2) if rec.get("total_ms") is not None else None,
+            "total_tokens": rec.get("total_tokens"),
+            "ctx_tokens_after": rel_tok,
+            "draft_pct": round(rec["draft_acc"] * 100.0, 1) if rec.get("draft_acc") is not None else None,
+            "draft_ok": rec.get("draft_ok"),
+            "draft_gen": rec.get("draft_gen"),
+            "draft_mean": round(rec["draft_mean"], 2) if rec.get("draft_mean") is not None else None,
+            "graphs_reused": self.last.get("graphs_reused"),
+            "reallocs": self.last.get("reallocs"),
+            "lcp_sim": self.last_lcp_sim,
+            "lcp_keep": self.last_lcp_keep,
+            "truncated": trunc,
+        }
+
+    def _finalize_task(self, tid: int, rec: dict, rel_tok: int, trunc: int, count_session: bool) -> dict:
+        snap_rec = self._build_snap_rec(tid, rec, rel_tok, trunc)
+        self.recent_tasks.append(snap_rec)
+        if count_session:
+            self.tasks_done += 1
+            self.tokens_done += int(rec.get("ev_tokens") or 0)
+            self.new_completed.append(snap_rec)
+            if callable(self.on_task_release):
+                try:
+                    self.on_task_release(snap_rec)
+                except Exception:  # noqa: BLE001
+                    pass
+        return snap_rec
 
     def _feed(self, line: str, count_session: bool) -> None:
         m = _RE_TG.search(line)
@@ -591,6 +634,10 @@ class LlamaLogTail:
             upd = {"total_ms": float(m.group(2)), "total_tokens": int(m.group(3))}
             self.last.update(upd)
             self._active.setdefault(tid, {"task": tid}).update(upd)
+            pend = self._pending_release.pop(tid, None)
+            if pend is not None:
+                rec = self._active.pop(tid, {"task": tid})
+                self._finalize_task(tid, rec, pend["release_tokens"], pend["truncated"], pend["count_session"])
             return
         m = _RE_DRAFT.search(line)
         if m:
@@ -602,6 +649,14 @@ class LlamaLogTail:
             }
             self.last.update(upd)
             self._active.setdefault(tid, {"task": tid}).update(upd)
+            # Update draft fields in-place when an older engine logs draft acceptance after release/total.
+            for item in reversed(self.recent_tasks):
+                if item.get("task") == tid:
+                    item["draft_pct"] = round(acc * 100.0, 1)
+                    item["draft_ok"] = int(m.group(3))
+                    item["draft_gen"] = int(m.group(4))
+                    item["draft_mean"] = round(float(m.group(5)), 2)
+                    break
             self.draft_history.append(round(acc * 100.0, 1))
             if count_session:
                 self.accept_sum += acc
@@ -629,46 +684,25 @@ class LlamaLogTail:
             self.last.update(release_task=tid, release_tokens=rel_tok, truncated=trunc)
             rec = self._active.pop(tid, None)
             if rec is None:
-                rec = dict(self.last)
-                rec["task"] = tid
+                rec = dict(self.last) if self.last.get("task") == tid else {"task": tid}
             rec["release_tokens"] = rel_tok
             rec["truncated"] = trunc
-            snap_rec = None
             if rec.get("ev_tokens") is not None or rec.get("pp_tokens") is not None:
-                snap_rec = {
-                    "task": tid,
-                    "pp_tokens": rec.get("pp_tokens"),
-                    "pp_tps": round(rec["pp_tps"], 1) if rec.get("pp_tps") is not None else None,
-                    "pp_ms": round(rec["pp_ms"], 1) if rec.get("pp_ms") is not None else None,
-                    "ev_tokens": rec.get("ev_tokens"),
-                    "ev_tps": round(rec["ev_tps"], 1) if rec.get("ev_tps") is not None else None,
-                    "total_ms": round(rec["total_ms"], 1) if rec.get("total_ms") is not None else None,
-                    "total_s": round(rec["total_ms"] / 1000.0, 2) if rec.get("total_ms") is not None else None,
-                    "total_tokens": rec.get("total_tokens"),
-                    "ctx_tokens_after": rel_tok,
-                    "draft_pct": round(rec["draft_acc"] * 100.0, 1) if rec.get("draft_acc") is not None else None,
-                    "draft_ok": rec.get("draft_ok"),
-                    "draft_gen": rec.get("draft_gen"),
-                    "draft_mean": round(rec["draft_mean"], 2) if rec.get("draft_mean") is not None else None,
-                    "graphs_reused": self.last.get("graphs_reused"),
-                    "reallocs": self.last.get("reallocs"),
-                    "lcp_sim": self.last_lcp_sim,
-                    "lcp_keep": self.last_lcp_keep,
+                self._finalize_task(tid, rec, rel_tok, trunc, count_session)
+            else:
+                # Out-of-order log lines (e.g. ferrum <= 0.3.1 prints release before print_timing):
+                # wait for _RE_TOT for this exact task id so tasks never shift by 1.
+                self._pending_release[tid] = {
+                    "release_tokens": rel_tok,
                     "truncated": trunc,
+                    "count_session": count_session,
                 }
-                self.recent_tasks.append(snap_rec)
-            if count_session:
-                self.tasks_done += 1
-                self.tokens_done += int(rec.get("ev_tokens") or 0)
-                if snap_rec is not None and callable(self.on_task_release):
-                    try:
-                        self.on_task_release(snap_rec)
-                    except Exception:  # noqa: BLE001
-                        pass
+                if len(self._pending_release) > 32:
+                    for k in sorted(self._pending_release)[:16]:
+                        self._pending_release.pop(k, None)
             self.live_tg = self.live_tg3 = self.live_ngen = None
             if len(self._active) > 32:
-                oldest = sorted(self._active)[:16]
-                for k in oldest:
+                for k in sorted(self._active)[:16]:
                     self._active.pop(k, None)
             return
         m = _RE_LAUNCH.search(line)
@@ -1267,11 +1301,17 @@ class LlamaTelemetry:
         self.model_size: int | None = None
         self.slot: dict = {}
         self.cur: dict | None = None
-        # derived instantaneous metrics
+        # derived instantaneous & last-completed metrics
         self.tg_inst: float | None = None
         self.pp_inst: float | None = None
         self.tg_show: float | None = None
+        self.tg_last: float | None = None
         self.tg_max = 0.0
+        self.pp_show: float | None = None
+        self.pp_last: float | None = None
+        self.pp_max = 0.0
+        self._seeded_from_log = False
+        self._seen_slot_pp_tasks: dict[int, int] = {}
         self.kv_hit_pct: float | None = None
         self.ctx_used = 0
         self.ctx_pct = 0.0
@@ -1308,7 +1348,10 @@ class LlamaTelemetry:
                 self.client.close()
             self.client = LlamaSocketClient(api_base, api_key)
             self.props_at = 0.0
-            self.log.set_path(_discover_log_path(cfg))
+            new_log_p = _discover_log_path(cfg)
+            if new_log_p != self.log.path:
+                self._seeded_from_log = False
+            self.log.set_path(new_log_p)
             sensors: list[str] = []
             for p in (
                 str(dash.get("sensors_file") or "").strip(),
@@ -1376,6 +1419,11 @@ class LlamaTelemetry:
             ):
                 buf.clear()
             self.tg_max = 0.0
+            self.pp_max = 0.0
+            self.tg_last = None
+            self.pp_last = None
+            self.pp_show = None
+            self._seen_slot_pp_tasks.clear()
             self.log.reset_session()
             self.started = time.time()
 
@@ -1429,6 +1477,32 @@ class LlamaTelemetry:
             dt = (now - self.prev_t) if self.prev_t is not None else None
 
             self.log.poll()
+            if self.log.seeded and not self._seeded_from_log:
+                self._seeded_from_log = True
+                for rec in self.log.recent_tasks:
+                    ev_t = rec.get("ev_tps")
+                    pp_t = rec.get("pp_tps")
+                    if ev_t is not None and float(ev_t) > 0:
+                        ev_f = round(float(ev_t), 2)
+                        self.hist_tg.append(ev_f)
+                        self.tg_last = ev_f
+                        self.tg_max = max(self.tg_max, ev_f)
+                    if pp_t is not None and float(pp_t) > 0:
+                        pp_f = round(float(pp_t), 1)
+                        self.hist_pp.append(pp_f)
+                        self.pp_last = pp_f
+                        self.pp_max = max(self.pp_max, pp_f)
+                    if rec.get("draft_pct") is not None:
+                        self.hist_draft_acc.append(round(float(rec["draft_pct"]), 1))
+                    if rec.get("lcp_keep") is not None:
+                        self.hist_kv_hit.append(round(min(100.0, float(rec["lcp_keep"]) * 100.0), 1))
+                if self.tg_last is None and self.log.last.get("ev_tps") and float(self.log.last["ev_tps"]) > 0:
+                    self.tg_last = round(float(self.log.last["ev_tps"]), 2)
+                    self.tg_max = max(self.tg_max, self.tg_last)
+                if self.pp_last is None and self.log.last.get("pp_tps") and float(self.log.last["pp_tps"]) > 0:
+                    self.pp_last = round(float(self.log.last["pp_tps"]), 1)
+                    self.pp_max = max(self.pp_max, self.pp_last)
+
             self.sysinfo = self.sys.poll()
             _read_sensors(self.sysinfo, self.sensor_paths)
             if self.sysinfo.vram_total and self.sysinfo.vram_total > self.vram_total:
@@ -1472,18 +1546,26 @@ class LlamaTelemetry:
             has_tg_delta = False
             has_pp_delta = False
             any_proc = False
+            just_finished_pp = 0.0
+            synth_done: list[dict] = []
             for idx_sl, sl in enumerate(raw_slots):
                 nt_list = sl.get("next_token") or [{}]
                 nt = nt_list[0] if (isinstance(nt_list, list) and nt_list and isinstance(nt_list[0], dict)) else {}
+                sl_tim = sl.get("timings") if isinstance(sl.get("timings"), dict) else {}
                 sid = int(sl.get("id", idx_sl))
+                tid_raw = sl.get("id_task")
+                tid_int = int(tid_raw) if isinstance(tid_raw, (int, float)) else 0
                 pr = int(sl.get("n_prompt_tokens") or 0)
                 ca = int(sl.get("n_prompt_tokens_cache") or 0)
-                dec = int(nt.get("n_decoded") or 0)
-                sl_ctx = int(sl.get("n_ctx") or self.n_ctx or 0)
+                dec = int(nt.get("n_decoded") if nt.get("n_decoded") is not None else (sl.get("n_decoded") or 0))
+                raw_sl_ctx = int(sl.get("n_ctx") or 0)
+                sl_ctx = raw_sl_ctx if raw_sl_ctx >= 64 else int(self.n_ctx or 0)
                 used = pr + dec
+                tim_pp = float(sl_tim.get("prompt_per_second") or 0.0) if sl_tim.get("prompt_per_second") is not None else 0.0
+                tim_tg = float(sl_tim.get("predicted_per_second") or 0.0) if sl_tim.get("predicted_per_second") is not None else 0.0
                 sv_item = {
                     "id": sid,
-                    "task": sl.get("id_task"),
+                    "task": tid_raw,
                     "processing": bool(sl.get("is_processing")),
                     "decoded": dec,
                     "remain": nt.get("n_remain"),
@@ -1494,19 +1576,67 @@ class LlamaTelemetry:
                     "kv_hit_pct": round(min(100.0, ca * 100.0 / pr), 1) if pr > 0 else None,
                     "ctx_pct": round(min(100.0, used * 100.0 / sl_ctx), 1) if sl_ctx > 0 else 0.0,
                     "params": sl.get("params") if isinstance(sl.get("params"), dict) else {},
+                    "timings": sl_tim,
                 }
+                ps = self.prev_slots.get(sid)
                 if sv_item["processing"]:
                     any_proc = True
-                    ps = self.prev_slots.get(sid)
-                    if ps and dt and dt > 0.1 and ps.get("task") == sv_item["task"]:
-                        d_dec = sv_item["decoded"] - int(ps.get("decoded") or 0)
-                        d_pp = sv_item["processed"] - int(ps.get("processed") or 0)
-                        if d_dec > 0:
-                            raw_tg_sum += d_dec / dt
+                    if dec > 0:
+                        if tim_tg > 0:
+                            raw_tg_sum += tim_tg
                             has_tg_delta = True
-                        elif d_pp > 0:
-                            raw_pp_sum += d_pp / dt
+                        elif ps and dt and dt > 0.05 and ps.get("task") == sv_item["task"]:
+                            d_dec = sv_item["decoded"] - int(ps.get("decoded") or 0)
+                            if d_dec > 0:
+                                raw_tg_sum += d_dec / dt
+                                has_tg_delta = True
+                        elif dec >= 2 and dt and dt >= 0.2:
+                            raw_tg_sum += dec / dt
+                            has_tg_delta = True
+                        if tim_pp > 0 and self._seen_slot_pp_tasks.get(sid) != tid_int:
+                            self._seen_slot_pp_tasks[sid] = tid_int
+                            just_finished_pp = max(just_finished_pp, tim_pp)
+                            self.pp_last = round(tim_pp, 1)
+                            self.pp_max = max(self.pp_max, self.pp_last)
+                    if dec == 0 or (ps and ps.get("task") == sv_item["task"] and sv_item["processed"] > int(ps.get("processed") or 0)):
+                        if tim_pp > 0:
+                            raw_pp_sum += tim_pp
                             has_pp_delta = True
+                        elif ps and dt and dt > 0.05 and ps.get("task") == sv_item["task"]:
+                            d_pp = sv_item["processed"] - int(ps.get("processed") or 0)
+                            if d_pp > 0:
+                                raw_pp_sum += d_pp / dt
+                                has_pp_delta = True
+                        elif dt and dt > 0.05 and sv_item["processed"] > ca:
+                            raw_pp_sum += (sv_item["processed"] - ca) / dt
+                            has_pp_delta = True
+                elif not self.log.path and ps and ps.get("processing"):
+                    p_ms = float(sl_tim.get("prompt_ms") or 0.0)
+                    e_ms = float(sl_tim.get("predicted_ms") or 0.0)
+                    p_tok = int(sl_tim.get("prompt_n") or max(0, pr - ca))
+                    e_tok = int(sl_tim.get("predicted_n") or dec)
+                    s_rec = {
+                        "task": ps.get("task") or tid_raw,
+                        "pp_tokens": p_tok or None,
+                        "pp_tps": round(tim_pp, 1) if tim_pp > 0 else None,
+                        "pp_ms": round(p_ms, 1) if p_ms > 0 else None,
+                        "ev_tokens": e_tok or None,
+                        "ev_tps": round(tim_tg, 1) if tim_tg > 0 else None,
+                        "total_ms": round(p_ms + e_ms, 1) if (p_ms + e_ms) > 0 else None,
+                        "total_s": round((p_ms + e_ms) / 1000.0, 2) if (p_ms + e_ms) > 0 else None,
+                        "total_tokens": (p_tok + e_tok) or None,
+                        "ctx_tokens_after": pr + dec,
+                        "draft_pct": None,
+                    }
+                    if tim_tg > 0 or tim_pp > 0:
+                        synth_done.append(s_rec)
+                        self.log.recent_tasks.append(s_rec)
+                        self.log.last.update(
+                            task=s_rec["task"], pp_tps=s_rec["pp_tps"], pp_tokens=s_rec["pp_tokens"],
+                            pp_ms=s_rec["pp_ms"], ev_tps=s_rec["ev_tps"], ev_tokens=s_rec["ev_tokens"],
+                            ev_ms=round(e_ms, 1) if e_ms > 0 else None, total_ms=s_rec["total_ms"],
+                            total_tokens=s_rec["total_tokens"],
+                        )
                 new_slots_view.append(sv_item)
                 new_prev_slots[sid] = sv_item
             self.slots_view = new_slots_view
@@ -1515,7 +1645,7 @@ class LlamaTelemetry:
             cur: dict | None = None
             if new_slots_view:
                 cur = next((x for x in new_slots_view if x["processing"]), new_slots_view[0])
-                if cur.get("n_ctx"):
+                if cur.get("n_ctx") and int(cur["n_ctx"]) >= 64:
                     self.n_ctx = int(cur["n_ctx"])
 
             if any_proc and cur:
@@ -1531,6 +1661,9 @@ class LlamaTelemetry:
                     self.tg_inst = None
                 if has_pp_delta:
                     self.pp_inst = raw_pp_sum if self.pp_inst is None else (0.55 * raw_pp_sum + 0.45 * self.pp_inst)
+                    self.pp_max = max(self.pp_max, self.pp_inst)
+                elif cur and cur["decoded"] > 0:
+                    self.pp_inst = None
             else:
                 self.tg_inst = None
                 self.pp_inst = None
@@ -1543,8 +1676,13 @@ class LlamaTelemetry:
             if tg_show is None and cur and cur["processing"]:
                 tg_show = self.log.live_tg3 or self.log.live_tg
             self.tg_show = tg_show
-            if tg_show:
+            if tg_show and tg_show > 0:
+                self.tg_last = round(tg_show, 2)
                 self.tg_max = max(self.tg_max, tg_show)
+            self.pp_show = self.pp_inst
+            if self.pp_show and self.pp_show > 0:
+                self.pp_last = round(self.pp_show, 1)
+                self.pp_max = max(self.pp_max, self.pp_show)
 
             if cur and cur["prompt"] > 0:
                 self.kv_hit_pct = round(min(100.0, cur["cache"] * 100.0 / cur["prompt"]), 1)
@@ -1553,10 +1691,31 @@ class LlamaTelemetry:
             self.ctx_used = ((cur["prompt"] + cur["decoded"]) if cur else 0)
             self.ctx_pct = round(min(100.0, self.ctx_used * 100.0 / self.n_ctx), 1) if (self.n_ctx and self.n_ctx > 0) else 0.0
 
-            # Push ring buffers
-            self.hist_tg.append(round(tg_show, 2) if tg_show is not None else 0.0)
-            pp_val = self.pp_inst if self.pp_inst is not None else (self.log.last.get("pp_tps") if cur and cur["processing"] else 0.0)
-            self.hist_pp.append(round(float(pp_val or 0.0), 1))
+            # Push ring buffers (draining sub-interval completed tasks so short calls appear on graphs)
+            done_tasks = list(self.log.new_completed) + synth_done
+            self.log.new_completed.clear()
+            if done_tasks:
+                for rec in done_tasks:
+                    ev_t = rec.get("ev_tps")
+                    pp_t = rec.get("pp_tps")
+                    if ev_t is not None and float(ev_t) > 0:
+                        ev_f = round(float(ev_t), 2)
+                        self.hist_tg.append(ev_f)
+                        self.tg_last = ev_f
+                        self.tg_max = max(self.tg_max, ev_f)
+                    if pp_t is not None and float(pp_t) > 0:
+                        pp_f = round(float(pp_t), 1)
+                        self.hist_pp.append(pp_f)
+                        self.pp_last = pp_f
+                        self.pp_max = max(self.pp_max, pp_f)
+            else:
+                self.hist_tg.append(round(tg_show, 2) if tg_show is not None else 0.0)
+                if self.pp_show is not None and self.pp_show > 0:
+                    self.hist_pp.append(round(float(self.pp_show), 1))
+                elif just_finished_pp > 0:
+                    self.hist_pp.append(round(just_finished_pp, 1))
+                else:
+                    self.hist_pp.append(0.0)
             self.hist_ctx_pct.append(self.ctx_pct)
             self.hist_kv_hit.append(self.kv_hit_pct if self.kv_hit_pct is not None else (self.hist_kv_hit[-1] if self.hist_kv_hit else 0.0))
             draft_pct = (self.log.last["draft_acc"] * 100.0) if self.log.last.get("draft_acc") is not None else None
@@ -1597,7 +1756,11 @@ class LlamaTelemetry:
             "elapsed_s": round(elapsed_s, 1) if elapsed_s is not None else None,
             "tg_show": round(self.tg_show, 2) if self.tg_show is not None else None,
             "tg_inst": round(self.tg_inst, 2) if self.tg_inst is not None else None,
+            "tg_last": round(self.tg_last, 2) if self.tg_last is not None else None,
             "pp_inst": round(self.pp_inst, 1) if self.pp_inst is not None else None,
+            "pp_show": round(self.pp_show, 1) if self.pp_show is not None else None,
+            "pp_last": round(self.pp_last, 1) if self.pp_last is not None else None,
+            "pp_max": round(self.pp_max, 1),
             "tg_max": round(self.tg_max, 2),
             "kv_hit_pct": self.kv_hit_pct,
             "ctx_used": self.ctx_used,
@@ -2849,12 +3012,15 @@ function svgDualArea(v1, v2, opts={}){
   const W=460, H=opts.h||100, pad=16;
   const a1 = (v1&&v1.length)?v1.map(v=>Number(v||0)):[0,0];
   const a2 = (v2&&v2.length)?v2.map(v=>Number(v||0)):[0,0];
-  const maxV = opts.max!=null ? opts.max : Math.max(1, ...a1, ...a2)*1.15;
+  const sharedMax = opts.max!=null ? opts.max : Math.max(1, ...a1, ...a2)*1.15;
+  const max1 = opts.dualAxis ? Math.max(1, ...a1)*1.15 : sharedMax;
+  const max2 = opts.dualAxis ? Math.max(1, ...a2)*1.15 : sharedMax;
   const c1=opts.c1||'#58a6ff', c2=opts.c2||'#bc8cff';
   const g1='a'+Math.random().toString(36).slice(2,7);
-  const mk = arr => arr.map((v,i)=>[(arr.length===1?W/2:(i/(arr.length-1))*W).toFixed(1),(H-4-(Math.max(0,Math.min(maxV,v))/maxV)*(H-pad)).toFixed(1)].join(',')).join(' ');
-  const p1=mk(a1), p2=mk(a2);
-  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><defs><linearGradient id="${g1}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${c1}" stop-opacity=".28"/><stop offset="100%" stop-color="${c1}" stop-opacity=".02"/></linearGradient></defs><line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#30363d" stroke-dasharray="3 4" stroke-width=".7"/><line x1="0" y1="${H-4}" x2="${W}" y2="${H-4}" stroke="#30363d" stroke-width="1"/><polygon points="0,${H-4} ${p1} ${W},${H-4}" fill="url(#${g1})"/><polyline points="${p1}" fill="none" stroke="${c1}" stroke-width="1.8"/><polyline points="${p2}" fill="none" stroke="${c2}" stroke-width="1.5" stroke-dasharray="4 2"/><text x="4" y="10" fill="${c1}" font-size="9.5">━ ${esc(opts.l1||'')}</text><text x="115" y="10" fill="${c2}" font-size="9.5">┅ ${esc(opts.l2||'')}</text><text x="${W-4}" y="10" text-anchor="end" fill="#8b949e" font-size="9.5">${maxV.toFixed(0)}${esc(opts.unit||'')}</text></svg>`;
+  const mk = (arr, mx) => arr.map((v,i)=>[(arr.length===1?W/2:(i/(arr.length-1))*W).toFixed(1),(H-4-(Math.max(0,Math.min(mx,v))/mx)*(H-pad)).toFixed(1)].join(',')).join(' ');
+  const p1=mk(a1, max1), p2=mk(a2, max2);
+  const maxLbl = opts.dualAxis ? `${max1.toFixed(0)} / ${max2.toFixed(0)}${esc(opts.unit||'')}` : `${sharedMax.toFixed(0)}${esc(opts.unit||'')}`;
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><defs><linearGradient id="${g1}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${c1}" stop-opacity=".28"/><stop offset="100%" stop-color="${c1}" stop-opacity=".02"/></linearGradient></defs><line x1="0" y1="${H/2}" x2="${W}" y2="${H/2}" stroke="#30363d" stroke-dasharray="3 4" stroke-width=".7"/><line x1="0" y1="${H-4}" x2="${W}" y2="${H-4}" stroke="#30363d" stroke-width="1"/><polygon points="0,${H-4} ${p1} ${W},${H-4}" fill="url(#${g1})"/><polyline points="${p1}" fill="none" stroke="${c1}" stroke-width="1.8"/><polyline points="${p2}" fill="none" stroke="${c2}" stroke-width="1.5" stroke-dasharray="4 2"/><text x="4" y="10" fill="${c1}" font-size="9.5">━ ${esc(opts.l1||'')}</text><text x="115" y="10" fill="${c2}" font-size="9.5">┅ ${esc(opts.l2||'')}</text><text x="${W-4}" y="10" text-anchor="end" fill="#8b949e" font-size="9.5">${maxLbl}</text></svg>`;
 }
 
 function svgHorizBars(items){
@@ -2945,9 +3111,11 @@ function render(s){
   // Tab 1: Live Dash KPIs + SVG charts
   const tgSt = ts.tg || {};
   const vramPct = (sys.vram_ded!=null && sys.vram_total) ? (sys.vram_ded*100/sys.vram_total).toFixed(0)+'%' : '-';
+  const tgDisp = tel.tg_show!=null?tel.tg_show.toFixed(1)+' t/s':(tel.tg_last!=null?'last '+tel.tg_last.toFixed(1)+' t/s':'- t/s');
+  const ppDisp = tel.pp_show!=null?tel.pp_show.toFixed(0)+' t/s':(tel.pp_last!=null?'last '+tel.pp_last.toFixed(0)+' t/s':(lt.pp_tps!=null?lt.pp_tps.toFixed(0)+' t/s':'- t/s'));
   const lKpis = [
-    ['Gen Speed', tel.tg_show!=null?tel.tg_show.toFixed(1)+' t/s':'- t/s', `avg ${tgSt.avg??'-'} · p95 ${tgSt.p95??'-'} · max ${tel.tg_max??0}`],
-    ['Prefill / TTFT', lt.pp_tps!=null?lt.pp_tps.toFixed(0)+' t/s':'- t/s', lt.pp_ms!=null?`${(lt.pp_ms/1000).toFixed(2)}s (${lt.pp_tokens||0} tok)`:'-'],
+    ['Gen Speed', tgDisp, `avg ${tgSt.avg??'-'} · p95 ${tgSt.p95??'-'} · max ${tel.tg_max??0}`],
+    ['Prefill / TTFT', ppDisp, lt.pp_ms!=null?`${(lt.pp_ms/1000).toFixed(2)}s (${lt.pp_tokens||0} tok)`:'-'],
     ['KV Cache Hit', tel.kv_hit_pct!=null?tel.kv_hit_pct.toFixed(1)+'%':'-', `cached ${slot.cache||0} / prompt ${slot.prompt||0}`],
     ['MTP Draft Acc', ses.accept_avg_pct!=null?ses.accept_avg_pct.toFixed(1)+'%':(lt.draft_acc!=null?(lt.draft_acc*100).toFixed(1)+'%':'-'), lt.draft_mean!=null?`mean len ${lt.draft_mean.toFixed(2)} · ${lt.draft_ok||0}/${lt.draft_gen||0}`:'-'],
     ['GPU / VRAM', sys.gpu_util!=null?sys.gpu_util.toFixed(0)+'%':'-', `VRAM ${vramPct} (${fmtGb(sys.vram_ded)}/${fmtGb(sys.vram_total)})`],
@@ -2955,8 +3123,10 @@ function render(s){
     ['IO / Graphs', sys.disk_r!=null?fmtRate((sys.disk_r||0)+(sys.disk_w||0)):'-', `net ${fmtRate(sys.net_bps)} · reuse ${lt.graphs_reused??'-'}`],
   ];
   $('ld-kpis').innerHTML = lKpis.map(([k,v,sub])=>`<div class="kpi"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(sub)}</div></div>`).join('');
-  $('lbl-thr').textContent = `tg ${tel.tg_show!=null?tel.tg_show.toFixed(1):'-'} · pp ${tel.pp_inst!=null?tel.pp_inst.toFixed(0):'-'} t/s`;
-  $('ch-thr').innerHTML = svgDualArea(ser.tg, ser.pp, {h:112, c1:'#58a6ff', c2:'#3fb950', l1:'tg t/s', l2:'pp t/s', unit:' t/s'});
+  const tgLbl = tel.tg_show!=null?tel.tg_show.toFixed(1):(tel.tg_last!=null?'last '+tel.tg_last.toFixed(1):'-');
+  const ppLbl = tel.pp_show!=null?tel.pp_show.toFixed(0):(tel.pp_last!=null?'last '+tel.pp_last.toFixed(0):'-');
+  $('lbl-thr').textContent = `tg ${tgLbl} · pp ${ppLbl} t/s`;
+  $('ch-thr').innerHTML = svgDualArea(ser.tg, ser.pp, {h:112, dualAxis:true, c1:'#58a6ff', c2:'#3fb950', l1:'tg t/s', l2:'pp t/s', unit:' t/s'});
   $('lbl-kvm').textContent = `KV ${tel.kv_hit_pct??'-'}% · MTP ${ses.accept_avg_pct??'-'}%`;
   $('ch-kvm').innerHTML = svgDualArea(ser.kv_hit, ser.draft_acc, {h:112, max:100, c1:'#39c5cf', c2:'#bc8cff', l1:'KV hit %', l2:'MTP acc %', unit:'%'});
   $('lbl-gpu').textContent = `engine ${sys.gpu_util??'-'}% · vram ${vramPct}`;
@@ -3658,20 +3828,43 @@ def _panel_throughput(tel: dict, width: int, height: int, pal: dict) -> list[str
     p = _Panel("THROUGHPUT · 생성/프롬프트 t/s", width, pal)
     ser = tel.get("series") or {}
     tg_st = (tel.get("stats") or {}).get("tg") or {}
-    graph_rows = max(2, height - 5)
-    vmax = max(50.0, float(tel.get("tg_max") or 0.0) * 1.15)
+    pp_st = (tel.get("stats") or {}).get("pp") or {}
+    slot = tel.get("slot") or {}
+    graph_rows = max(2, height - 4)
     gw = max(8, p.inner - 5)
+    tg_win = [float(v) for v in (ser.get("tg") or [])[-gw:] if v is not None]
+    vmax = max(20.0, max(tg_win or [0.0]) * 1.15)
     graph, hi = _area_graph(ser.get("tg") or [], gw, graph_rows, vmax=vmax)
     for i, ln in enumerate(graph):
         lb = f"{hi:4.0f}" if i == 0 else ("    " if i < graph_rows - 1 else "   0")
         p.add(_sty(ln, pal, "cyan") + " " + _sty(lb, pal, "dim"), gw + 5)
-    now_s = f"{tel['tg_show']:.1f}" if tel.get("tg_show") is not None else "-"
+
+    # Row 1: Generation speed (single guaranteed line, never wrapped/clipped)
+    if tel.get("tg_show") is not None:
+        tg_lead = f"{tel['tg_show']:5.1f} t/s"
+    elif slot.get("processing"):
+        tg_lead = "prefill…"
+    elif tel.get("tg_last") is not None:
+        tg_lead = f"last {tel['tg_last']:.1f}"
+    else:
+        tg_lead = "-"
     avg_s = f"{tg_st['avg']:.1f}" if tg_st.get("avg") is not None else "-"
     p95_s = f"{tg_st['p95']:.1f}" if tg_st.get("p95") is not None else "-"
-    p.kv("now/avg/p95/max", f"{now_s} / {avg_s} / {p95_s} / {tel.get('tg_max',0):.1f} t/s", label_w=16)
-    pp_now = f"{tel['pp_inst']:.0f}" if tel.get("pp_inst") is not None else "-"
-    pw = max(6, p.inner - 24)
-    p.add(_sty(_fit_width(f"pp {pp_now:>4} t/s ", 13), pal, "dim") + _sty(_spark(ser.get("pp") or [], pw), pal, "ok"), 13 + pw)
+    max_s = f"{tel.get('tg_max', 0):.1f}" if (tel.get("tg_max") or 0) > 0 else "-"
+    tg_line = f"{tg_lead} · avg {avg_s} · p95 {p95_s} · max {max_s}"
+    p.add(_sty(_fit_width("생성", 5), pal, "dim") + _sty(_fit_width(tg_line, max(4, p.inner - 5)), pal, "fg"), p.inner)
+
+    # Row 2: Prompt prefill speed + full-width green sparkline
+    if tel.get("pp_show") is not None:
+        pp_lead = f"{tel['pp_show']:.0f}"
+    elif tel.get("pp_last") is not None:
+        pp_lead = f"last {tel['pp_last']:.0f}"
+    else:
+        pp_lead = "-"
+    pp_avg = f" ({pp_st['avg']:.0f})" if pp_st.get("avg") is not None else ""
+    pp_lbl = _fit_width(f"프롬 {pp_lead}{pp_avg} t/s ", 21)
+    pw = max(6, p.inner - _disp_width(pp_lbl))
+    p.add(_sty(pp_lbl, pal, "dim") + _sty(_spark(ser.get("pp") or [], pw), pal, "ok"), _disp_width(pp_lbl) + pw)
     return p.render(height)
 
 
@@ -3846,7 +4039,14 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
     if n_ctx:
         meta_parts.append(f"ctx {_fmt_int(n_ctx)}")
     meta_parts.append(f"slots {tel.get('total_slots') or sv.get('total_slots') or 1}")
-    tg_txt = f"{tel['tg_show']:.1f} t/s" if tel.get("tg_show") is not None else "- t/s"
+    if tel.get("tg_show") is not None:
+        tg_txt = f"{tel['tg_show']:.1f} t/s"
+    elif slot.get("processing") and tel.get("pp_show") is not None:
+        tg_txt = f"pp {tel['pp_show']:.0f} t/s"
+    elif tel.get("tg_last") is not None:
+        tg_txt = f"last {tel['tg_last']:.1f} t/s"
+    else:
+        tg_txt = "- t/s"
     kv_txt = f"KV {tel['kv_hit_pct']:.0f}%" if tel.get("kv_hit_pct") is not None else "KV -"
     hdr_left = f" QWEN-HARNESS · DASH v{s['version']}  {model}  {' · '.join(meta_parts)} "
     hdr_right = f" {tg_txt} · {kv_txt} · {clock} "
@@ -3948,15 +4148,22 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
         rt_h = body_h - inf_h
         ip = _Panel("INFERENCE · MTP · KV GRAPHS", lw, pal)
         tg_st = st_tel.get("tg") or {}
+        pp_st = st_tel.get("pp") or {}
         gw = max(8, ip.inner - 5)
         gh = max(2, min(5, (inf_h - 8) // 2 + 2))
-        tg_max = max(50.0, float(tel.get("tg_max") or 0.0) * 1.15)
+        tg_win = [float(v) for v in (ser.get("tg") or [])[-gw:] if v is not None]
+        tg_max = max(20.0, max(tg_win or [0.0]) * 1.15)
         g_tg, hi_tg = _area_graph(ser.get("tg") or [], gw, gh, vmax=tg_max)
-        ip.text(f"Gen t/s  now={tg_st.get('now') or '-'} avg={tg_st.get('avg') or '-'} p50={tg_st.get('p50') or '-'} p95={tg_st.get('p95') or '-'} max={tg_st.get('max') or '-'}", "cyan")
+        tg_cur_lbl = f"{tel['tg_show']:.1f}" if tel.get("tg_show") is not None else (f"last {tel['tg_last']:.1f}" if tel.get("tg_last") is not None else "-")
+        ip.text(f"Gen t/s  {tg_cur_lbl} avg={tg_st.get('avg') or '-'} p50={tg_st.get('p50') or '-'} p95={tg_st.get('p95') or '-'} max={tg_st.get('max') or '-'}", "cyan")
         for i, gl in enumerate(g_tg):
             ip.add(_sty(gl, pal, "cyan") + " " + _sty(f"{hi_tg:4.0f}" if i == 0 else "    ", pal, "dim"), gw + 5)
+        pp_lbl = f"{tel['pp_show']:.0f}" if tel.get("pp_show") is not None else (f"{tel['pp_last']:.0f}" if tel.get("pp_last") is not None else "-")
+        pp_avg_lbl = f"/{pp_st['avg']:.0f}" if pp_st.get("avg") is not None else ""
+        pp_meta = _fit_width(f" {pp_lbl}{pp_avg_lbl}", 10)
         sw = max(8, ip.inner - 13)
-        ip.add(_sty(_fit_width("Prefill t/s", 12), pal, "dim") + _sty(_spark(ser.get("pp") or [], sw), pal, "ok"))
+        sw_pp = max(6, sw - _disp_width(pp_meta))
+        ip.add(_sty(_fit_width("Prefill t/s", 12), pal, "dim") + _sty(_spark(ser.get("pp") or [], sw_pp), pal, "ok") + _sty(pp_meta, pal, "mid"))
         ip.add(_sty(_fit_width("MTP draft %", 12), pal, "dim") + _sty(_spark(ser.get("draft_acc") or [], sw, vmax=100.0), pal, "pur"))
         ip.add(_sty(_fit_width("KV hit %", 12), pal, "dim") + _sty(_spark(ser.get("kv_hit") or [], sw, vmax=100.0), pal, "cyan"))
         ip.add(_sty(_fit_width("Context %", 12), pal, "dim") + _sty(_spark(ser.get("ctx_pct") or [], sw, vmax=100.0), pal, "warn"))
