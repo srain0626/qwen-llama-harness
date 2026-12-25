@@ -14,9 +14,10 @@ use std::sync::Arc;
 
 use crate::backend_cpu::{apply_rope_neox, gated_delta_net_step, grouped_rms_norm, rms_norm, rms_norm_unit, sigmoid, silu, softmax_inplace, softplus};
 use crate::gguf::{GgufModelFile, TensorInfo};
-use crate::hybrid::{GpuBuffer, HybridEngine};
+use crate::hybrid::{GpuBackend, GpuBuffer, HybridEngine};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
 use crate::quant::dequantize_row;
+use crate::rocm_qwen4::{RocmQwen4Plan, MAX_BATCH};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,10 +386,55 @@ pub struct Model {
     pub model_alias: String,
     gpu_bufs: HashMap<String, GpuBuffer>,
     f32_cache: HashMap<String, Vec<f32>>,
+    rocm_qwen4: Option<RocmQwen4Plan>,
     pub gpu_bytes_uploaded: u64,
     pub cpu_bytes_resident: u64,
     pub n_gpu_tensors: usize,
     pub n_cpu_tensors: usize,
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        if let (Some(mut plan), Some(GpuBackend::Rocm(rocm))) = (self.rocm_qwen4.take(), self.engine.gpu.as_ref()) {
+            plan.free_all(rocm);
+        }
+    }
+}
+
+pub fn layer_index_of(name: &str) -> usize {
+    if let Some(rest) = name.strip_prefix("blk.") {
+        if let Some(dot) = rest.find('.') {
+            if let Ok(idx) = rest[..dot].parse::<usize>() {
+                return idx;
+            }
+        }
+    }
+    0
+}
+
+/// Priority tier for VRAM placement (lower uploads first so critical every-token weights
+/// NEVER fall off GPU onto CPU):
+/// - Tier 0: output head (`output.weight`, `output_norm`, `output_hc_*`, `hc_out_*`)
+/// - Tier 1: trunk dense weights (HC, attn, DeltaNet, router, shared expert, norms)
+/// - Tier 2: MTP `nextn` dense weights (`blk.40` non-`_exps`)
+/// - Tier 3: trunk MoE experts (`blk.{0..39}.*_exps.weight`)
+/// - Tier 4: MTP `nextn` MoE experts and `token_embd.weight`
+pub fn priority_tier(name: &str) -> u8 {
+    if name.starts_with("output") || name.starts_with("hc_out") {
+        return 0;
+    }
+    if name == "token_embd.weight" {
+        return 4;
+    }
+    let is_exps = name.contains("_exps");
+    let is_nextn = name.contains("nextn") || name.starts_with("blk.40.");
+    if is_nextn {
+        return if is_exps { 4 } else { 2 };
+    }
+    if is_exps {
+        return 3;
+    }
+    1
 }
 
 impl Model {
@@ -419,46 +465,90 @@ impl Model {
         let mut n_cpu_tensors = 0usize;
 
         let reserve = opts.vram_reserve_mb.saturating_mul(1024 * 1024);
-        let vram_budget = engine
-            .gpu
-            .as_ref()
-            .map(|g| g.free_vram().saturating_sub(reserve))
-            .unwrap_or(0);
+        let mut rocm_qwen4: Option<RocmQwen4Plan> = None;
 
-        let mut names: Vec<String> = gguf.tensors.keys().cloned().collect();
-        names.sort();
-
-        for name in names {
-            let ti = &gguf.tensors[&name];
-            // Cache small 1D norms/biases/scalars AND 2D conv1d weights directly as f32.
-            let is_cached_f32 = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
-                || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
-            if is_cached_f32 {
-                let mut v = vec![0.0f32; ti.n_elements()];
-                dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
-                f32_cache.insert(name.clone(), v);
-                cpu_bytes_resident += ti.byte_len as u64;
-                n_cpu_tensors += 1;
-                continue;
-            }
-            let want_gpu = should_place_on_gpu(&name, ti, &opts, engine.gpu.is_some());
-            if want_gpu && gpu_bytes_uploaded.saturating_add(ti.byte_len as u64) <= vram_budget {
-                if let Some(gpu) = &engine.gpu {
-                    match gpu.upload(gguf.tensor_bytes(ti)) {
-                        Ok(buf) => {
-                            gpu_bytes_uploaded += ti.byte_len as u64;
-                            n_gpu_tensors += 1;
-                            gpu_bufs.insert(name, buf);
-                            continue;
-                        }
-                        Err(e) => {
-                            eprintln!("ferrum: GPU upload skipped for {} ({}), keeping on CPU", name, e);
-                        }
+        // Fast path: 100% GPU-resident single-stream ROCm/HIP engine for `qwen4exp`.
+        let use_rocm_fast = matches!(engine.gpu.as_ref(), Some(GpuBackend::Rocm(_)))
+            && cfg.arch.is_qwen4()
+            && std::env::var("FERRUM_ROCM_LEGACY").ok().as_deref() != Some("1");
+        if use_rocm_fast {
+            if let Some(GpuBackend::Rocm(rocm)) = engine.gpu.as_ref() {
+                let slot_ctx = if opts.unified_kv {
+                    opts.n_ctx
+                } else {
+                    (opts.n_ctx / opts.n_slots.max(1)).max(64)
+                };
+                match RocmQwen4Plan::try_build(
+                    rocm,
+                    &gguf,
+                    &cfg,
+                    opts.n_slots.max(1),
+                    slot_ctx,
+                    opts.ctk,
+                    opts.ctv,
+                    opts.vram_reserve_mb,
+                    opts.n_cpu_moe,
+                ) {
+                    Ok(plan) => {
+                        gpu_bytes_uploaded = plan.vram_used_bytes;
+                        cpu_bytes_resident = plan.mapped_used_bytes;
+                        n_gpu_tensors = gguf.tensors.len().saturating_sub(1);
+                        n_cpu_tensors = 1; // Shard 2 PLE table stays on CPU mmap
+                        rocm_qwen4 = Some(plan);
+                    }
+                    Err(e) => {
+                        eprintln!("ferrum: ROCm qwen4 single-stream plan skipped ({}), falling back", e);
                     }
                 }
             }
-            cpu_bytes_resident += ti.byte_len as u64;
-            n_cpu_tensors += 1;
+        }
+
+        if rocm_qwen4.is_none() {
+            let vram_budget = engine
+                .gpu
+                .as_ref()
+                .map(|g| g.free_vram().saturating_sub(reserve))
+                .unwrap_or(0);
+
+            let mut names: Vec<(u8, usize, String)> = gguf
+                .tensors
+                .keys()
+                .map(|nm| (priority_tier(nm), layer_index_of(nm), nm.clone()))
+                .collect();
+            names.sort();
+
+            for (_tier, _lidx, name) in names {
+                let ti = &gguf.tensors[&name];
+                // Cache small 1D norms/biases/scalars AND 2D conv1d weights directly as f32.
+                let is_cached_f32 = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
+                    || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
+                if is_cached_f32 {
+                    let mut v = vec![0.0f32; ti.n_elements()];
+                    dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
+                    f32_cache.insert(name.clone(), v);
+                    cpu_bytes_resident += ti.byte_len as u64;
+                    n_cpu_tensors += 1;
+                    continue;
+                }
+                let want_gpu = should_place_on_gpu(&name, ti, &opts, engine.gpu.is_some());
+                if want_gpu && gpu_bytes_uploaded.saturating_add(ti.byte_len as u64) <= vram_budget {
+                    if let Some(gpu) = &engine.gpu {
+                        match gpu.upload(gguf.tensor_bytes(ti)) {
+                            Ok(buf) => {
+                                gpu_bytes_uploaded += ti.byte_len as u64;
+                                n_gpu_tensors += 1;
+                                gpu_bufs.insert(name, buf);
+                                continue;
+                            }
+                            Err(e) => {
+                                eprintln!("ferrum: GPU upload skipped for {} ({}), keeping on CPU", name, e);
+                            }
+                        }
+                    }
+                }
+                cpu_bytes_resident += ti.byte_len as u64;
+                n_cpu_tensors += 1;
+            }
         }
 
         Ok(Self {
@@ -470,6 +560,7 @@ impl Model {
             model_alias,
             gpu_bufs,
             f32_cache,
+            rocm_qwen4,
             gpu_bytes_uploaded,
             cpu_bytes_resident,
             n_gpu_tensors,
@@ -562,9 +653,330 @@ impl Model {
         true
     }
 
+    pub fn has_rocm_qwen4(&self) -> bool {
+        self.rocm_qwen4.is_some()
+    }
+
+    pub fn rocm_qwen4_reset_prof(&self) {
+        if let Some(p) = &self.rocm_qwen4 { p.reset_profiler(); }
+    }
+
+    pub fn rocm_qwen4_print_prof(&self, tag: &str) {
+        if let Some(p) = &self.rocm_qwen4 { p.print_profiler(tag); }
+    }
+
+    /// Gather Engram PLE embedding row (`[ple_n_heads * ple_head_dim]`) for the last token in `hist`.
+    pub fn gather_ple_row(&self, hist: &[u32], out: &mut [f32]) -> bool {
+        let Some(emb_ti) = self.tinfo("per_layer_token_embd.weight") else { return false };
+        if hist.is_empty() { return false; }
+        let c = &self.cfg;
+        let ngram = c.ple_ngram_size.max(2);
+        let n_h = c.ple_n_heads.max(1);
+        let per_gram = c.ple_heads_per_ngram.max(1);
+        let h_dim = emb_ti.cols();
+        let ple_rows = emb_ti.rows().max(1);
+        let raw_emb = self.gguf.tensor_bytes(emb_ti);
+        let rb = emb_ti.qtype.row_bytes(h_dim);
+
+        let mut ctx = vec![c.ple_eos_token as u64; ngram];
+        ctx[0] = hist[hist.len() - 1] as u64;
+        let mut cut = false;
+        for s in 1..ngram {
+            if !cut && hist.len() > s {
+                let t = hist[hist.len() - 1 - s];
+                if t == c.ple_eos_token {
+                    cut = true;
+                } else {
+                    ctx[s] = t as u64;
+                }
+            } else {
+                cut = true;
+            }
+        }
+        let bucket_fallback = (ple_rows / n_h).max(1);
+        for n in 2..=ngram {
+            let mut mixed = ctx[0].wrapping_mul(c.ple_layer_multipliers.first().copied().unwrap_or(23703573157769));
+            for j in 1..n {
+                let mj = c.ple_layer_multipliers.get(j).copied().unwrap_or(8052911324071);
+                mixed ^= ctx[j].wrapping_mul(mj);
+            }
+            let base_h = (n - 2) * per_gram;
+            for g in 0..per_gram {
+                let hi = base_h + g;
+                if hi >= n_h { break; }
+                let vsz = c.ple_head_vocab_sizes.get(hi).copied().unwrap_or(bucket_fallback as u64).max(1);
+                let off = c.ple_head_offsets.get(hi).copied().unwrap_or((hi * bucket_fallback) as u64);
+                let row_idx = ((mixed % vsz).wrapping_add(off) as usize).min(ple_rows - 1);
+                dequantize_row(
+                    emb_ti.qtype,
+                    &raw_emb[row_idx * rb..(row_idx + 1) * rb],
+                    &mut out[hi * h_dim..(hi + 1) * h_dim],
+                );
+            }
+        }
+        true
+    }
+
+    pub fn sync_gpu_slot_after_acquire(&self, slot: &Slot, reuse_n: usize) {
+        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+            if reuse_n == 0 {
+                plan.reset_slot_state(rocm, slot.id);
+            } else if slot.has_recurrent {
+                plan.restore_slot_recurrent_from_host(rocm, slot);
+            }
+        }
+    }
+
+    pub fn save_slot_checkpoint_gpu(&self, slot: &mut Slot) {
+        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+            plan.save_slot_recurrent_to_host(rocm, slot);
+        }
+        slot.save_checkpoint();
+    }
+
+    pub fn save_prefill_checkpoint_from_mapped(&self, slot: &mut Slot) {
+        if let Some(plan) = &self.rocm_qwen4 {
+            plan.take_prefill_snap_to_slot(slot);
+        }
+    }
+
+    /// Fast GPU-resident batched prefill (populates `blk.40` MTP KV cache across prompt positions
+    /// `reuse .. N - 1` when `want_mtp`, and captures the `N - 1` recurrent snapshot to zero-copy
+    /// pinned host RAM without stalling `prompt_ms`).
+    pub fn eval_tokens_prefill(
+        &self,
+        slot: &mut Slot,
+        tokens: &[u32],
+        want_logits: bool,
+        want_mtp: bool,
+    ) -> (Option<u32>, Vec<f32>) {
+        if tokens.is_empty() {
+            return (None, vec![0.0f32; self.cfg.vocab_size]);
+        }
+        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+            plan.clear_prefill_snap(slot.id);
+            let d = self.cfg.n_embd;
+            let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+            let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+            let max_chunk = std::env::var("FERRUM_PREFILL_CHUNK")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&c| (1..=MAX_BATCH).contains(&c))
+                .unwrap_or(MAX_BATCH);
+            let prof_on = std::env::var("FERRUM_PROFILE").map(|v| v == "1").unwrap_or(false);
+            let mut offset = 0usize;
+            while offset < tokens.len() && slot.n_past < slot.n_ctx {
+                let remain_ctx = slot.n_ctx - slot.n_past;
+                let chunk = (tokens.len() - offset).min(max_chunk).min(remain_ctx);
+                let is_last = offset + chunk == tokens.len() || slot.n_past + chunk >= slot.n_ctx;
+                let pos0 = slot.n_past;
+
+                let t0 = std::time::Instant::now();
+                let mut emb_batch = vec![0.0f32; chunk * d];
+                let mut ple_batch = if has_ple { vec![0.0f32; chunk * ple_in_dim] } else { Vec::new() };
+                for b in 0..chunk {
+                    let tok = tokens[offset + b];
+                    self.embed_row(tok, &mut emb_batch[b * d..(b + 1) * d]);
+                    slot.ple_token_hist.push(tok);
+                    if has_ple {
+                        self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[b * ple_in_dim..(b + 1) * ple_in_dim]);
+                    }
+                    slot.tokens.push(tok);
+                }
+                let emb_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let has_next_tok = !is_last && offset + chunk < tokens.len();
+                let do_mtp_chunk = want_mtp && self.cfg.n_nextn_layers > 0 && (if has_next_tok { chunk >= 1 } else { chunk >= 2 });
+                let snap0_b = if is_last && slot.has_recurrent && chunk >= 2 { (chunk - 2) as i32 } else { -1 };
+                let t1 = std::time::Instant::now();
+                let res = plan.forward_trunk_batch(
+                    rocm, &self.cfg, slot.id, pos0, chunk,
+                    &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
+                    want_logits, true, do_mtp_chunk, is_last,
+                );
+                let trunk_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                let t2 = std::time::Instant::now();
+                if do_mtp_chunk {
+                    if has_next_tok {
+                        let mut mtp_embs = Vec::with_capacity(chunk * d);
+                        mtp_embs.extend_from_slice(&emb_batch[d..chunk * d]);
+                        let mut next_e = vec![0.0f32; d];
+                        self.embed_row(tokens[offset + chunk], &mut next_e);
+                        mtp_embs.extend_from_slice(&next_e);
+                        let _ = plan.mtp_prefill_kv(rocm, &self.cfg, slot.id, &mtp_embs, pos0, chunk);
+                    } else {
+                        let mtp_embs = &emb_batch[d..chunk * d];
+                        let _ = plan.mtp_prefill_kv(rocm, &self.cfg, slot.id, mtp_embs, pos0, chunk - 1);
+                    }
+                }
+                let mtp_kv_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                if prof_on {
+                    eprintln!("ferrum-prefill pos0={} chunk={} last={} emb={:.2}ms trunk={:.2}ms mtp_kv={:.2}ms", pos0, chunk, is_last, emb_ms, trunk_ms, mtp_kv_ms);
+                }
+                slot.n_past += chunk;
+                offset += chunk;
+                if is_last {
+                    return match res {
+                        Ok((ids, logits)) => (ids.first().copied(), logits),
+                        Err(e) => {
+                            eprintln!("ferrum-rocm-qwen4 prefill error: {}", e);
+                            (None, vec![0.0f32; self.cfg.vocab_size])
+                        }
+                    };
+                }
+            }
+            return (None, vec![0.0f32; self.cfg.vocab_size]);
+        }
+        let logits = self.eval_tokens(slot, tokens);
+        let argmax = if want_logits {
+            None
+        } else {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i as u32)
+        };
+        (argmax, logits)
+    }
+
+    /// True draft-then-verify batched MTP decode cycle on `RocmQwen4Plan`!
+    /// Returns `(drafts_proposed, accepted_tokens)` where `accepted_tokens` has length `1..=1+n_draft`:
+    /// - For greedy (`need_logits == false`): 20-byte on-GPU argmax fast path (zero logit D2H!).
+    /// - Returns `Ok((draft_proposed, draft_accepted, emitted_ids))` where the caller should emit
+    ///   all `emitted_ids` except keeping the last one as next cycle's `cur_tok` (or stop at EOS).
+    pub fn rocm_mtp_step(
+        &self,
+        slot: &mut Slot,
+        cur_tok: u32,
+        n_draft: usize,
+    ) -> Result<(usize, usize, Vec<u32>), String> {
+        let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) else {
+            return Err("rocm_qwen4 unavailable".to_string());
+        };
+        let d = self.cfg.n_embd;
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+        let pos = slot.n_past;
+        if pos == 0 || pos >= slot.n_ctx {
+            return Err("invalid slot pos for mtp step".to_string());
+        }
+        let eff_draft = n_draft.min(2).min(slot.n_ctx.saturating_sub(pos + 1));
+
+        // 1. Optional MTP KV refresh for accepted drafts from previous cycle + chain 1..2 drafts on GPU!
+        let mut cur_emb = vec![0.0f32; d];
+        self.embed_row(cur_tok, &mut cur_emb);
+        let drafts = if eff_draft > 0 {
+            let mut r_embs = Vec::new();
+            let mut r_h_idx = Vec::new();
+            let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
+            for (bi, (rtok, _rh, _rpos)) in slot.pending_mtp_refresh.iter().enumerate() {
+                let mut re = vec![0.0f32; d];
+                self.embed_row(*rtok, &mut re);
+                r_embs.extend_from_slice(&re);
+                r_h_idx.push(bi);
+            }
+            slot.pending_mtp_refresh.clear();
+            plan.mtp_refresh_and_draft(
+                rocm, &self.cfg, slot.id,
+                &r_embs, &r_h_idx, r_pos0,
+                &cur_emb, pos - 1, eff_draft,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        // 2. Single batched trunk verification pass over [cur_tok, d1, (d2)]!
+        let b_cnt = 1 + drafts.len();
+        let mut emb_batch = vec![0.0f32; b_cnt * d];
+        emb_batch[..d].copy_from_slice(&cur_emb);
+        for (i, &dt) in drafts.iter().enumerate() {
+            self.embed_row(dt, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
+        }
+        let mut ple_batch = if has_ple { vec![0.0f32; b_cnt * ple_in_dim] } else { Vec::new() };
+        let base_hist_len = slot.ple_token_hist.len();
+        slot.ple_token_hist.push(cur_tok);
+        if has_ple {
+            self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[..ple_in_dim]);
+        }
+        for (i, &dt) in drafts.iter().enumerate() {
+            slot.ple_token_hist.push(dt);
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[(i + 1) * ple_in_dim..(i + 2) * ple_in_dim]);
+            }
+        }
+        let (snap0_b, snap1_b) = if b_cnt == 3 {
+            (0, 1)
+        } else if b_cnt == 2 {
+            (0, -1)
+        } else {
+            (-1, -1)
+        };
+        let (argmax_ids, _) = plan.forward_trunk_batch(
+            rocm, &self.cfg, slot.id, pos, b_cnt,
+            &emb_batch, &ple_batch, snap0_b, snap1_b, false,
+            false, false, b_cnt >= 2, true,
+        )?;
+
+        // 3. Verify drafts sequentially against exact trunk argmax outputs and rollback GPU snap on mismatch!
+        let draft_proposed = drafts.len();
+        let mut accepted = 0usize;
+        let mut out_toks = Vec::with_capacity(b_cnt);
+        let mut keep_b = 1usize; // how many input tokens of [cur_tok, d1, d2] stay committed
+        if !drafts.is_empty() && argmax_ids[0] == drafts[0] {
+            accepted += 1;
+            out_toks.push(drafts[0]);
+            keep_b = 2;
+            if drafts.len() >= 2 && argmax_ids[1] == drafts[1] {
+                accepted += 1;
+                out_toks.push(drafts[1]);
+                out_toks.push(argmax_ids[2]);
+                keep_b = 3;
+                // Queue MTP KV refresh for pos & pos+1 using exact h_batch_dev[0] and h_batch_dev[1]
+                slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
+            } else {
+                out_toks.push(argmax_ids[1]);
+                if b_cnt == 3 {
+                    plan.restore_gpu_snap(rocm, slot.id, 1);
+                    plan.set_last_h_from_batch(rocm, slot.id, 1);
+                }
+                slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+            }
+        } else {
+            out_toks.push(argmax_ids[0]);
+            if b_cnt >= 2 {
+                plan.restore_gpu_snap(rocm, slot.id, 0);
+                plan.set_last_h_from_batch(rocm, slot.id, 0);
+            }
+        }
+
+        slot.tokens.push(cur_tok);
+        for i in 0..(keep_b - 1) {
+            slot.tokens.push(drafts[i]);
+        }
+        slot.ple_token_hist.truncate(base_hist_len + keep_b);
+        slot.n_past = pos + keep_b;
+        Ok((draft_proposed, accepted, out_toks))
+    }
+
     /// Evaluate a single token at `pos` inside `slot`, returning logits `[vocab_size]`.
     pub fn forward_token(&self, slot: &mut Slot, token: u32, pos: usize) -> Vec<f32> {
         let c = &self.cfg;
+        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+            let d = c.n_embd;
+            let ple_in_dim = c.ple_n_heads * c.ple_head_dim;
+            let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+            let mut emb = vec![0.0f32; d];
+            self.embed_row(token, &mut emb);
+            slot.ple_token_hist.push(token);
+            let mut ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple);
+            }
+            if let Ok((_, logits)) = plan.forward_trunk_batch(rocm, c, slot.id, pos, 1, &emb, &ple, -1, -1, false, true, true, false, true) {
+                return logits;
+            }
+        }
         let mut x = vec![0.0f32; c.n_embd];
         self.embed_row(token, &mut x);
         slot.ple_token_hist.push(token);
@@ -574,6 +986,38 @@ impl Model {
         } else {
             self.forward_standard(slot, &mut x, pos)
         }
+    }
+
+    /// Evaluate a single token at `pos` and return greedy `argmax` token id (fast path).
+    pub fn eval_single_argmax(&self, slot: &mut Slot, token: u32) -> (Option<u32>, Vec<f32>) {
+        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+            let pos = slot.n_past;
+            if pos >= slot.n_ctx {
+                return (None, Vec::new());
+            }
+            let d = self.cfg.n_embd;
+            let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+            let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+            let mut emb = vec![0.0f32; d];
+            self.embed_row(token, &mut emb);
+            slot.ple_token_hist.push(token);
+            let mut ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple);
+            }
+            slot.tokens.push(token);
+            slot.n_past += 1;
+            if let Ok((ids, _)) = plan.forward_trunk_batch(rocm, &self.cfg, slot.id, pos, 1, &emb, &ple, -1, -1, false, false, true, false, true) {
+                return (ids.first().copied(), Vec::new());
+            }
+        }
+        let logits = self.eval_tokens(slot, &[token]);
+        let argmax = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32);
+        (argmax, logits)
     }
 
     /// Prefill `tokens[start..]` and return logits for the last token.
@@ -1665,5 +2109,27 @@ pub mod tests {
         assert_eq!(logits_q4.len(), 16);
         assert!(logits_q4.iter().all(|v| v.is_finite()));
         let _ = std::fs::remove_file(&p_q4);
+    }
+
+    #[test]
+    fn priority_tier_orders_critical_weights_first() {
+        let mut names = vec![
+            "token_embd.weight",
+            "blk.40.ffn_gate_exps.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.40.nextn.eh_proj.weight",
+            "blk.9.attn_k.weight",
+            "blk.0.attn_k.weight",
+            "output_hc_down.weight",
+            "output.weight",
+        ];
+        names.sort_by_key(|nm| (priority_tier(nm), layer_index_of(nm), *nm));
+        assert_eq!(names[0], "output.weight");
+        assert_eq!(names[1], "output_hc_down.weight");
+        assert_eq!(names[2], "blk.0.attn_k.weight");
+        assert_eq!(names[3], "blk.9.attn_k.weight");
+        assert_eq!(names[4], "blk.40.nextn.eh_proj.weight");
+        assert_eq!(names[5], "blk.0.ffn_gate_exps.weight");
+        assert!(names[6] == "blk.40.ffn_gate_exps.weight" || names[6] == "token_embd.weight");
     }
 }

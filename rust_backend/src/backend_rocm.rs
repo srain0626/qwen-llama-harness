@@ -37,6 +37,12 @@ type HipStreamCreateWithFlags = unsafe extern "C" fn(*mut *mut core::ffi::c_void
 type HipStreamDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipStreamSynchronize = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipMemcpyAsync = unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void, usize, i32, *mut core::ffi::c_void) -> i32;
+type HipMemsetAsync = unsafe extern "C" fn(*mut core::ffi::c_void, i32, usize, *mut core::ffi::c_void) -> i32;
+type HipEventCreate = unsafe extern "C" fn(*mut *mut core::ffi::c_void) -> i32;
+type HipEventRecord = unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> i32;
+type HipEventSynchronize = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+type HipEventElapsedTime = unsafe extern "C" fn(*mut f32, *mut core::ffi::c_void, *mut core::ffi::c_void) -> i32;
+type HipEventDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipModuleLoadData = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> i32;
 type HipModuleGetFunction = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_char) -> i32;
 type HipModuleUnload = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
@@ -67,6 +73,7 @@ type HiprtcDestroyProgram = unsafe extern "C" fn(*mut *mut core::ffi::c_void) ->
 
 const HIP_MEMCPY_H2D: i32 = 1;
 const HIP_MEMCPY_D2H: i32 = 2;
+const HIP_MEMCPY_D2D: i32 = 3;
 const HIP_STREAM_NON_BLOCKING: u32 = 1;
 const HIP_HOST_MALLOC_MAPPED: u32 = 0x02;
 
@@ -86,6 +93,12 @@ struct HipApi {
     stream_destroy: HipStreamDestroy,
     stream_sync: HipStreamSynchronize,
     memcpy_async: HipMemcpyAsync,
+    memset_async: Option<HipMemsetAsync>,
+    event_create: Option<HipEventCreate>,
+    event_record: Option<HipEventRecord>,
+    event_sync: Option<HipEventSynchronize>,
+    event_elapsed: Option<HipEventElapsedTime>,
+    event_destroy: Option<HipEventDestroy>,
     module_load: HipModuleLoadData,
     module_get_fn: HipModuleGetFunction,
     module_unload: HipModuleUnload,
@@ -192,6 +205,12 @@ fn load_hip_api() -> Result<HipApi, String> {
                     stream_destroy: std::mem::transmute(lib.raw_sym("hipStreamDestroy")?),
                     stream_sync: std::mem::transmute(lib.raw_sym("hipStreamSynchronize")?),
                     memcpy_async: std::mem::transmute(lib.raw_sym("hipMemcpyAsync")?),
+                    memset_async: lib.raw_sym("hipMemsetAsync").ok().map(|p| std::mem::transmute(p)),
+                    event_create: lib.raw_sym("hipEventCreate").ok().map(|p| std::mem::transmute(p)),
+                    event_record: lib.raw_sym("hipEventRecord").ok().map(|p| std::mem::transmute(p)),
+                    event_sync: lib.raw_sym("hipEventSynchronize").ok().map(|p| std::mem::transmute(p)),
+                    event_elapsed: lib.raw_sym("hipEventElapsedTime").ok().map(|p| std::mem::transmute(p)),
+                    event_destroy: lib.raw_sym("hipEventDestroy").ok().map(|p| std::mem::transmute(p)),
                     module_load: std::mem::transmute(lib.raw_sym("hipModuleLoadData")?),
                     module_get_fn: std::mem::transmute(lib.raw_sym("hipModuleGetFunction")?),
                     module_unload: std::mem::transmute(lib.raw_sym("hipModuleUnload")?),
@@ -641,7 +660,9 @@ extern "C" __global__ void gemv_iq4_xs(const uint8_t* w, const float* x, float* 
 
 #[allow(dead_code)]
 pub struct RocmBuffer {
-    ptr: *mut core::ffi::c_void,
+    pub ptr: *mut core::ffi::c_void,
+    pub host_ptr: *mut core::ffi::c_void,
+    pub is_mapped: bool,
     pub len: usize,
 }
 
@@ -801,15 +822,208 @@ impl RocmBackend {
             return Err(format!("hipMemcpyAsync H2D failed: {}", rc));
         }
         let _ = unsafe { (self.api.stream_sync)(self.stream) };
-        Ok(RocmBuffer { ptr, len: bytes.len() })
+        Ok(RocmBuffer { ptr, host_ptr: std::ptr::null_mut(), is_mapped: false, len: bytes.len() })
+    }
+
+    /// Allocate weight either in Dedicated VRAM (`hipMalloc`) when `prefer_vram` and
+    /// `bytes.len() <= *vram_remaining`, else in zero-copy pinned host memory
+    /// (`HIP_HOST_MALLOC_MAPPED` + `hipHostGetDevicePointer`) so single-stream HIP
+    /// kernels can read overflow weights directly over PCIe at ~52 GB/s without CPU sync.
+    pub fn upload_weight_auto(
+        &self,
+        bytes: &[u8],
+        prefer_vram: bool,
+        vram_remaining: &mut u64,
+    ) -> Result<RocmBuffer, String> {
+        let sz = bytes.len().max(16);
+        if prefer_vram && (sz as u64) <= *vram_remaining {
+            if let Ok(b) = self.upload_buffer(bytes) {
+                *vram_remaining = vram_remaining.saturating_sub(sz as u64);
+                return Ok(b);
+            }
+        }
+        let get_dp = self
+            .api
+            .host_get_dev_ptr
+            .ok_or_else(|| "hipHostGetDevicePointer unavailable".to_string())?;
+        let mut h_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.host_malloc)(&mut h_ptr, sz, HIP_HOST_MALLOC_MAPPED) };
+        if rc != 0 || h_ptr.is_null() {
+            return Err(format!("hipHostMalloc(mapped, {} bytes) failed: {}", sz, rc));
+        }
+        let mut d_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc2 = unsafe { get_dp(&mut d_ptr, h_ptr, 0) };
+        if rc2 != 0 || d_ptr.is_null() {
+            unsafe { let _ = (self.api.host_free)(h_ptr); }
+            return Err(format!("hipHostGetDevicePointer failed: {}", rc2));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), h_ptr as *mut u8, bytes.len());
+            if sz > bytes.len() {
+                std::ptr::write_bytes((h_ptr as *mut u8).add(bytes.len()), 0, sz - bytes.len());
+            }
+        }
+        Ok(RocmBuffer { ptr: d_ptr, host_ptr: h_ptr, is_mapped: true, len: bytes.len() })
     }
 
     pub fn free_buffer(&self, buf: RocmBuffer) {
-        if !buf.ptr.is_null() {
+        if buf.is_mapped {
+            if !buf.host_ptr.is_null() {
+                unsafe { let _ = (self.api.host_free)(buf.host_ptr); }
+            }
+        } else if !buf.ptr.is_null() {
             unsafe {
                 let _ = (self.api.free)(buf.ptr);
             }
         }
+    }
+
+    // ---- Low-level raw helpers used by single-stream `rocm_qwen4` engine ----
+
+    pub fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String> {
+        let code = compile_or_load_hsaco_src(&self.info.arch, src, name)?;
+        let mut module: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.module_load)(&mut module, code.as_ptr() as *const core::ffi::c_void) };
+        if rc != 0 {
+            return Err(format!("hipModuleLoadData({}) failed for {}: {}", name, self.info.arch, rc));
+        }
+        Ok(module)
+    }
+
+    pub fn module_get_fn(&self, module: *mut core::ffi::c_void, fn_name: &str) -> Result<*mut core::ffi::c_void, String> {
+        let cname = CString::new(fn_name).unwrap();
+        let mut fn_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.module_get_fn)(&mut fn_ptr, module, cname.as_ptr()) };
+        if rc != 0 {
+            return Err(format!("hipModuleGetFunction({}) failed: {}", fn_name, rc));
+        }
+        Ok(fn_ptr)
+    }
+
+    pub fn module_unload(&self, module: *mut core::ffi::c_void) {
+        if !module.is_null() {
+            unsafe { let _ = (self.api.module_unload)(module); }
+        }
+    }
+
+    pub fn raw_alloc_dev(&self, bytes: usize) -> Result<*mut core::ffi::c_void, String> {
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.malloc)(&mut p, bytes.max(16)) };
+        if rc != 0 || p.is_null() {
+            return Err(format!("hipMalloc({}) failed: {}", bytes, rc));
+        }
+        Ok(p)
+    }
+
+    pub fn raw_free_dev(&self, ptr: *mut core::ffi::c_void) {
+        if !ptr.is_null() {
+            unsafe { let _ = (self.api.free)(ptr); }
+        }
+    }
+
+    pub fn raw_alloc_mapped(&self, bytes: usize) -> Result<(*mut core::ffi::c_void, *mut core::ffi::c_void), String> {
+        let get_dp = self
+            .api
+            .host_get_dev_ptr
+            .ok_or_else(|| "hipHostGetDevicePointer unavailable".to_string())?;
+        let mut h: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.host_malloc)(&mut h, bytes.max(16), HIP_HOST_MALLOC_MAPPED) };
+        if rc != 0 || h.is_null() {
+            return Err(format!("hipHostMalloc(mapped, {}) failed: {}", bytes, rc));
+        }
+        let mut d: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc2 = unsafe { get_dp(&mut d, h, 0) };
+        if rc2 != 0 || d.is_null() {
+            unsafe { let _ = (self.api.host_free)(h); }
+            return Err(format!("hipHostGetDevicePointer failed: {}", rc2));
+        }
+        Ok((h, d))
+    }
+
+    pub fn raw_free_host(&self, ptr: *mut core::ffi::c_void) {
+        if !ptr.is_null() {
+            unsafe { let _ = (self.api.host_free)(ptr); }
+        }
+    }
+
+    #[inline]
+    pub unsafe fn raw_h2d_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32 {
+        (self.api.memcpy_async)(dst, src, bytes, HIP_MEMCPY_H2D, self.stream)
+    }
+
+    #[inline]
+    pub unsafe fn raw_d2h_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32 {
+        (self.api.memcpy_async)(dst, src, bytes, HIP_MEMCPY_D2H, self.stream)
+    }
+
+    #[inline]
+    pub unsafe fn raw_d2d_async(&self, dst: *mut core::ffi::c_void, src: *const core::ffi::c_void, bytes: usize) -> i32 {
+        (self.api.memcpy_async)(dst, src, bytes, HIP_MEMCPY_D2D, self.stream)
+    }
+
+    #[inline]
+    pub unsafe fn raw_memset_async(&self, dst: *mut core::ffi::c_void, val: i32, bytes: usize) -> i32 {
+        if let Some(ms) = self.api.memset_async {
+            ms(dst, val, bytes, self.stream)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn raw_stream_sync(&self) -> Result<(), String> {
+        let rc = unsafe { (self.api.stream_sync)(self.stream) };
+        if rc != 0 {
+            Err(format!("hipStreamSynchronize failed: {}", rc))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    pub unsafe fn raw_launch(
+        &self,
+        func: *mut core::ffi::c_void,
+        gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32,
+        smem: u32,
+        params: &mut [*mut core::ffi::c_void],
+    ) -> i32 {
+        (self.api.launch)(func, gx, gy, gz, bx, by, bz, smem, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
+    }
+
+    pub fn raw_event_create(&self) -> Option<*mut core::ffi::c_void> {
+        let f = self.api.event_create?;
+        let mut ev: *mut core::ffi::c_void = std::ptr::null_mut();
+        if unsafe { f(&mut ev) } == 0 && !ev.is_null() { Some(ev) } else { None }
+    }
+
+    pub fn raw_event_record(&self, ev: *mut core::ffi::c_void) {
+        if let Some(f) = self.api.event_record {
+            unsafe { let _ = f(ev, self.stream); }
+        }
+    }
+
+    pub fn raw_event_elapsed_ms(&self, start: *mut core::ffi::c_void, end: *mut core::ffi::c_void) -> f32 {
+        if let (Some(sync), Some(el)) = (self.api.event_sync, self.api.event_elapsed) {
+            let mut ms = 0.0f32;
+            unsafe {
+                let _ = sync(end);
+                if el(&mut ms, start, end) == 0 { ms } else { 0.0 }
+            }
+        } else {
+            0.0
+        }
+    }
+
+    pub fn raw_event_destroy(&self, ev: *mut core::ffi::c_void) {
+        if let Some(f) = self.api.event_destroy {
+            unsafe { let _ = f(ev); }
+        }
+    }
+
+    pub fn set_device_active(&self) {
+        unsafe { let _ = (self.api.set_device)(self.info.index); }
     }
 
     /// Submit GEMV asynchronously on `compute_stream` so the CPU can compute its
@@ -1000,11 +1214,53 @@ impl RocmBackend {
         let x = vec![0.1f32; cols];
         let mut out = vec![0.0f32; rows];
         let buf = self.upload_buffer(&weights)?;
+        let func = *self
+            .kernels
+            .get(&qtype)
+            .ok_or_else(|| format!("ROCm kernel missing for {:?}", qtype))?;
         let res = (|| {
+            // Warmup once
             self.gemv(qtype, &buf, cols, 0, &x, &mut out)?;
+            // Measure sustained single-stream async throughput (matches multi-layer GPU execution!)
+            let _guard = self.io_lock.lock().unwrap();
+            let grid_x = ((rows + 3) / 4) as u32;
             let t0 = std::time::Instant::now();
-            for _ in 0..iters {
-                self.gemv(qtype, &buf, cols, 0, &x, &mut out)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(x.as_ptr(), self.x_host as *mut f32, x.len());
+                let (x_ptr, y_ptr) = if self.use_mapped {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    (self.x_mapped_dev, self.y_mapped_dev)
+                } else {
+                    let _ = (self.api.memcpy_async)(self.x_dev, self.x_host, x.len() * 4, HIP_MEMCPY_H2D, self.stream);
+                    (self.x_dev, self.y_dev)
+                };
+                for _ in 0..iters {
+                    let mut w_arg = buf.ptr;
+                    let mut x_arg = x_ptr;
+                    let mut y_arg = y_ptr;
+                    let mut c_arg = cols as i32;
+                    let mut r_arg = 0i32;
+                    let mut rc_arg = rows as i32;
+                    let mut params: [*mut core::ffi::c_void; 6] = [
+                        &mut w_arg as *mut _ as *mut core::ffi::c_void,
+                        &mut x_arg as *mut _ as *mut core::ffi::c_void,
+                        &mut y_arg as *mut _ as *mut core::ffi::c_void,
+                        &mut c_arg as *mut _ as *mut core::ffi::c_void,
+                        &mut r_arg as *mut _ as *mut core::ffi::c_void,
+                        &mut rc_arg as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    let rc = (self.api.launch)(func, grid_x, 1, 1, 128u32, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut());
+                    if rc != 0 {
+                        return Err(format!("hipModuleLaunchKernel bench failed: {}", rc));
+                    }
+                }
+                if !self.use_mapped {
+                    let _ = (self.api.memcpy_async)(self.y_host, self.y_dev, rows * 4, HIP_MEMCPY_D2H, self.stream);
+                }
+                let rc = (self.api.stream_sync)(self.stream);
+                if rc != 0 {
+                    return Err(format!("hipStreamSynchronize bench failed: {}", rc));
+                }
             }
             let dt = t0.elapsed().as_secs_f64().max(1e-9);
             Ok((weights.len() as f64 * iters as f64) / dt / 1e9)
@@ -1028,20 +1284,24 @@ impl Drop for RocmBackend {
 }
 
 fn compile_or_load_hsaco(arch: &str) -> Result<Vec<u8>, String> {
+    compile_or_load_hsaco_src(arch, HIP_KERNELS_SRC, "ferrum_rocm")
+}
+
+pub fn compile_or_load_hsaco_src(arch: &str, src: &str, tag: &str) -> Result<Vec<u8>, String> {
     let mut hash = 14695981039346656037u64;
-    for b in HIP_KERNELS_SRC.bytes() {
+    for b in src.bytes() {
         hash ^= b as u64;
         hash = hash.wrapping_mul(1099511628211);
     }
-    let cache_path = cache_dir().join(format!("ferrum_rocm_{}_{:016x}.hsaco", arch, hash));
+    let cache_path = cache_dir().join(format!("{}_{}_{:016x}.hsaco", tag, arch, hash));
     if let Ok(bytes) = std::fs::read(&cache_path) {
         if !bytes.is_empty() {
             return Ok(bytes);
         }
     }
     let rtc = load_hiprtc_api()?;
-    let csrc = CString::new(HIP_KERNELS_SRC).unwrap();
-    let cname = CString::new("ferrum_kernels.hip").unwrap();
+    let csrc = CString::new(src).unwrap();
+    let cname = CString::new(format!("{}.hip", tag)).unwrap();
     let mut prog: *mut core::ffi::c_void = std::ptr::null_mut();
     unsafe {
         if (rtc.create_prog)(&mut prog, csrc.as_ptr(), cname.as_ptr(), 0, std::ptr::null(), std::ptr::null()) != 0 {

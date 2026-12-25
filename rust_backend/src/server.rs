@@ -354,8 +354,21 @@ fn generate_for_prompt(
         )
     };
     let res = (|| {
+        state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
+        state.model.rocm_qwen4_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
-        let mut logits = state.model.eval_tokens(&mut slot, eval_slice);
+        let want_mtp = state.model.opts.spec_type == SpecType::DraftMtp
+            && state.model.cfg.n_nextn_layers > 0
+            && state.model.opts.spec_draft_n_max > 0;
+        let is_greedy = params.temperature <= 1e-5;
+        let use_rocm_fast = state.model.has_rocm_qwen4() && is_greedy;
+
+        let (first_id_opt, mut logits) = state.model.eval_tokens_prefill(
+            &mut slot,
+            eval_slice,
+            !use_rocm_fast,
+            use_rocm_fast && want_mtp,
+        );
         let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
 
         let t_eval0 = Instant::now();
@@ -380,6 +393,96 @@ fn generate_for_prompt(
         let mut draft_accepted = 0usize;
 
         let max_gen = params.max_tokens;
+        if use_rocm_fast {
+            let mut cur_tok = if let Some(forced) = guard.next_forced() {
+                forced
+            } else {
+                first_id_opt.unwrap_or(0)
+            };
+            let emit_tok = |tid: u32, raw_text: &mut String, gen_ids: &mut Vec<u32>, history: &mut Vec<u32>, slot: &mut crate::kv_cache::Slot, guard: &mut ThinkingGuard, on_delta: &mut Option<&mut dyn FnMut(&str)>, finish_reason: &mut &str| -> bool {
+                guard.observe(tid);
+                if state.model.tok.is_stop(tid) {
+                    *finish_reason = "stop";
+                    return true;
+                }
+                let piece = state.model.tok.decode_token(tid);
+                raw_text.push_str(&piece);
+                if let Some(cb) = on_delta.as_deref_mut() {
+                    cb(&piece);
+                }
+                gen_ids.push(tid);
+                history.push(tid);
+                slot.n_decoded += 1;
+                if params.stop.iter().any(|s| !s.is_empty() && raw_text.ends_with(s)) {
+                    for s in &params.stop {
+                        if !s.is_empty() && raw_text.ends_with(s) {
+                            let new_len = raw_text.len() - s.len();
+                            raw_text.truncate(new_len);
+                            break;
+                        }
+                    }
+                    *finish_reason = "stop";
+                    return true;
+                }
+                gen_ids.len() >= max_gen
+            };
+            if max_gen > 0 && !emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
+                while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
+                    if let Some(forced) = guard.next_forced() {
+                        let _ = state.model.eval_single_argmax(&mut slot, cur_tok);
+                        cur_tok = forced;
+                        if emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let step = if want_mtp {
+                        state.model.rocm_mtp_step(&mut slot, cur_tok, state.model.opts.spec_draft_n_max)
+                    } else {
+                        let (no, _) = state.model.eval_single_argmax(&mut slot, cur_tok);
+                        Ok((0, 0, no.into_iter().collect()))
+                    };
+                    match step {
+                        Ok((dp, da, out_toks)) => {
+                            draft_proposed += dp;
+                            draft_accepted += da;
+                            let mut stop = false;
+                            for &tid in &out_toks {
+                                cur_tok = tid;
+                                if emit_tok(tid, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                            if stop || out_toks.is_empty() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("ferrum-rocm-qwen4 step error: {}", e);
+                            break;
+                        }
+                    }
+                }
+            }
+            state.model.rocm_qwen4_print_prof(&format!("task={} gen={}", task_id, gen_ids.len()));
+            let eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+            // Save both prompt-end (N-1) and post-gen recurrent checkpoints outside timing windows.
+            state.model.save_prefill_checkpoint_from_mapped(&mut slot);
+            state.model.save_slot_checkpoint_gpu(&mut slot);
+            return Ok(GenResult {
+                text: raw_text,
+                prompt_n,
+                eval_n: gen_ids.len(),
+                reuse_n,
+                prompt_ms,
+                eval_ms,
+                finish_reason,
+                draft_accepted,
+                draft_proposed,
+            });
+        }
+
         while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
             let next_id = if let Some(forced) = guard.next_forced() {
                 forced
@@ -418,7 +521,6 @@ fn generate_for_prompt(
 
             // Optional lossless speculative lookahead verification (true MTP nextn draft when present, else N-gram)
             logits = state.model.eval_tokens(&mut slot, &[next_id]);
-            let want_mtp = state.model.opts.spec_type == SpecType::DraftMtp && state.model.cfg.n_nextn_layers > 0;
             let use_ngram = state.model.opts.spec_type == SpecType::Ngram
                 || (state.model.opts.spec_type == SpecType::DraftMtp && state.model.cfg.n_nextn_layers == 0);
             if (want_mtp || use_ngram) && state.model.opts.spec_draft_n_max > 0 {
@@ -476,6 +578,8 @@ fn generate_for_prompt(
             }
         }
         let eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+        state.model.save_prefill_checkpoint_from_mapped(&mut slot);
+        state.model.save_slot_checkpoint_gpu(&mut slot);
         Ok(GenResult {
             text: raw_text,
             prompt_n,

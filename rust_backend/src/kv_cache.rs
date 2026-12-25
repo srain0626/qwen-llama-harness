@@ -138,6 +138,22 @@ pub struct LayerSpec {
     pub ple_conv_len: usize,
 }
 
+#[derive(Clone)]
+pub struct RecurrentLayerSnap {
+    pub ssm_state: Vec<f32>,
+    pub conv_state: Vec<f32>,
+    pub ple_conv_state: Vec<f32>,
+}
+
+#[derive(Clone)]
+pub struct SlotCheckpoint {
+    pub pos: usize,
+    pub tokens: Vec<u32>,
+    pub ple_token_hist: Vec<u32>,
+    pub last_h_nextn: Vec<f32>,
+    pub layers: Vec<RecurrentLayerSnap>,
+}
+
 pub struct Slot {
     pub id: usize,
     pub busy: bool,
@@ -149,6 +165,8 @@ pub struct Slot {
     pub layers: Vec<LayerKvCache>,
     pub ple_token_hist: Vec<u32>,
     pub last_h_nextn: Vec<f32>,
+    pub checkpoints: Vec<SlotCheckpoint>,
+    pub pending_mtp_refresh: Vec<(u32, Vec<f32>, usize)>, // (tok, h_trunk, pos)
 }
 
 impl Slot {
@@ -212,6 +230,61 @@ impl Slot {
             layers,
             ple_token_hist: Vec::new(),
             last_h_nextn: Vec::new(),
+            checkpoints: Vec::new(),
+            pending_mtp_refresh: Vec::new(),
+        }
+    }
+
+    pub fn save_checkpoint(&mut self) {
+        if !self.has_recurrent || self.n_past == 0 {
+            return;
+        }
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| RecurrentLayerSnap {
+                ssm_state: l.ssm_state.clone(),
+                conv_state: l.conv_state.clone(),
+                ple_conv_state: l.ple_conv_state.clone(),
+            })
+            .collect();
+        self.save_checkpoint_at(self.n_past, self.last_h_nextn.clone(), layers);
+    }
+
+    pub fn save_checkpoint_at(&mut self, pos: usize, last_h_nextn: Vec<f32>, layers: Vec<RecurrentLayerSnap>) {
+        if !self.has_recurrent || pos == 0 || pos > self.tokens.len() || pos > self.ple_token_hist.len() {
+            return;
+        }
+        if let Some(pos_idx) = self.checkpoints.iter().position(|c| c.pos == pos) {
+            self.checkpoints.remove(pos_idx);
+        }
+        self.checkpoints.push(SlotCheckpoint {
+            pos,
+            tokens: self.tokens[..pos].to_vec(),
+            ple_token_hist: self.ple_token_hist[..pos].to_vec(),
+            last_h_nextn,
+            layers,
+        });
+        // Keep up to 4 checkpoints (prioritize latest prompt-end & turn boundaries).
+        while self.checkpoints.len() > 4 {
+            self.checkpoints.remove(0);
+        }
+    }
+
+    pub fn restore_checkpoint(&mut self, idx: usize) {
+        let Some(ck) = self.checkpoints.get(idx).cloned() else {
+            return;
+        };
+        self.tokens = ck.tokens;
+        self.n_past = ck.pos;
+        self.n_decoded = 0;
+        self.ple_token_hist = ck.ple_token_hist;
+        self.last_h_nextn = ck.last_h_nextn;
+        self.pending_mtp_refresh.clear();
+        for (l, snap) in self.layers.iter_mut().zip(ck.layers.into_iter()) {
+            l.ssm_state = snap.ssm_state;
+            l.conv_state = snap.conv_state;
+            l.ple_conv_state = snap.ple_conv_state;
         }
     }
 
@@ -221,6 +294,8 @@ impl Slot {
         self.n_decoded = 0;
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();
+        self.checkpoints.clear();
+        self.pending_mtp_refresh.clear();
         for l in &mut self.layers {
             l.clear_recurrent();
         }
@@ -284,7 +359,7 @@ impl KvPool {
     /// Select the best idle slot using longest-common-prefix (LCP) similarity.
     /// Returns `(slot_id, reuse_len, lcp_similarity)`.
     pub fn acquire_slot(&mut self, prompt: &[u32]) -> Option<(usize, usize, f32)> {
-        let mut best: Option<(usize, usize, f32)> = None;
+        let mut best: Option<(usize, usize, f32, Option<usize>)> = None;
         for s in &self.slots {
             if s.busy {
                 continue;
@@ -296,11 +371,27 @@ impl KvPool {
             }
             // Leave at least 1 token to evaluate so logits are fresh.
             let usable_lcp = lcp.min(prompt.len().saturating_sub(1));
-            // Recurrent layers (DeltaNet/conv1d) can only resume cleanly at exact prior boundary.
-            let effective = if s.has_recurrent && usable_lcp != s.n_past {
-                0
+            // Recurrent layers (DeltaNet/conv1d/PLE) resume cleanly either at exact n_past
+            // OR from a saved prefix checkpoint whose token sequence matches `prompt[..pos]`.
+            let (effective, ckpt_idx) = if s.has_recurrent && usable_lcp != s.n_past {
+                let mut best_ck: Option<(usize, usize)> = None;
+                for (ci, ck) in s.checkpoints.iter().enumerate() {
+                    if ck.pos <= usable_lcp
+                        && ck.pos > 0
+                        && ck.tokens.len() == ck.pos
+                        && ck.tokens.as_slice() == &prompt[..ck.pos]
+                    {
+                        if best_ck.map(|(_, bp)| ck.pos > bp).unwrap_or(true) {
+                            best_ck = Some((ci, ck.pos));
+                        }
+                    }
+                }
+                match best_ck {
+                    Some((ci, pos)) => (pos, Some(ci)),
+                    None => (0, None),
+                }
             } else {
-                usable_lcp
+                (usable_lcp, None)
             };
             let sim = if prompt.is_empty() {
                 0.0
@@ -309,21 +400,25 @@ impl KvPool {
             };
             let take = match best {
                 None => true,
-                Some((_, b_eff, _)) => effective > b_eff,
+                Some((_, b_eff, _, _)) => effective > b_eff,
             };
             if take {
-                best = Some((s.id, effective, sim));
+                best = Some((s.id, effective, sim, ckpt_idx));
             }
         }
-        let (sid, reuse, sim) = best?;
+        let (sid, reuse, sim, ckpt_idx) = best?;
         let slot = &mut self.slots[sid];
         slot.busy = true;
-        if reuse == 0 {
+        if let Some(ci) = ckpt_idx {
+            slot.restore_checkpoint(ci);
+        } else if reuse == 0 {
             slot.reset();
         } else {
             slot.n_past = reuse;
             slot.tokens.truncate(reuse);
+            slot.ple_token_hist.truncate(reuse);
             slot.n_decoded = 0;
+            slot.pending_mtp_refresh.clear();
         }
         Some((sid, reuse, sim))
     }
@@ -362,5 +457,32 @@ mod tests {
         assert_eq!(sid2, sid);
         assert_eq!(reuse2, 4);
         assert!((sim2 - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn recurrent_checkpoint_prefix_reuse() {
+        let mut pool = KvPool::new(1, 128, true, 1, 16, KvQuant::F16, KvQuant::F16, 4, 4, 4, true);
+        let (sid, reuse0, _) = pool.acquire_slot(&[10, 20, 30, 40]).unwrap();
+        assert_eq!(reuse0, 0);
+        // Simulate prefill of [10, 20, 30, 40], saving prompt-end checkpoint with state = 1.5
+        pool.slots[sid].tokens = vec![10, 20, 30, 40];
+        pool.slots[sid].ple_token_hist = vec![10, 20, 30, 40];
+        pool.slots[sid].n_past = 4;
+        pool.slots[sid].layers[0].ssm_state.fill(1.5);
+        pool.slots[sid].save_checkpoint();
+        // Simulate assistant generation diverging later with state = 9.0
+        pool.slots[sid].tokens.extend_from_slice(&[50, 60]);
+        pool.slots[sid].ple_token_hist.extend_from_slice(&[50, 60]);
+        pool.slots[sid].n_past = 6;
+        pool.slots[sid].layers[0].ssm_state.fill(9.0);
+        pool.release_slot(sid);
+
+        // Next turn keeps prompt [10,20,30,40] but strips `<think>` tokens -> [10,20,30,40,99]
+        let (sid2, reuse2, sim2) = pool.acquire_slot(&[10, 20, 30, 40, 99]).unwrap();
+        assert_eq!(sid2, sid);
+        assert_eq!(reuse2, 4);
+        assert!((sim2 - 0.8).abs() < 1e-4);
+        assert_eq!(pool.slots[sid2].n_past, 4);
+        assert_eq!(pool.slots[sid2].layers[0].ssm_state[0], 1.5);
     }
 }

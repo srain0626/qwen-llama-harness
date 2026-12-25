@@ -11,6 +11,7 @@ mod kv_cache;
 mod model;
 mod os;
 mod quant;
+mod rocm_qwen4;
 mod sampler;
 mod server;
 mod spirv;
@@ -27,7 +28,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.2.0";
+pub const FERRUM_VERSION: &str = "0.3.0";
 
 fn print_help() {
     println!(
@@ -245,22 +246,81 @@ fn main() {
             let mut pool = model.new_kv_pool();
             let ids = model.tok.encode(&prompt, model.tok.add_bos);
             let ids = if ids.is_empty() { vec![0] } else { ids };
-            let (sid, _, _) = pool.acquire_slot(&ids).unwrap();
-            let mut logits = model.eval_tokens(&mut pool.slots[sid], &ids);
-            let mut sampler = Sampler::new(42);
-            let mut sp = SamplingParams::default();
-            sp.max_tokens = max_tokens;
-            let mut history = ids;
-            for _ in 0..max_tokens {
-                let next = sampler.sample(&mut logits, &history, &sp);
-                if model.tok.is_stop(next) {
-                    break;
+            let (sid, reuse_n, _) = pool.acquire_slot(&ids).unwrap();
+            model.sync_gpu_slot_after_acquire(&pool.slots[sid], reuse_n);
+            let want_mtp = model.opts.spec_type == SpecType::DraftMtp
+                && model.cfg.n_nextn_layers > 0
+                && model.opts.spec_draft_n_max > 0;
+            if model.has_rocm_qwen4() {
+                model.rocm_qwen4_reset_prof();
+                let t0 = Instant::now();
+                let (first_opt, _) = model.eval_tokens_prefill(&mut pool.slots[sid], &ids[reuse_n..], false, want_mtp);
+                let pp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mut gen = 0usize;
+                let mut dp_tot = 0usize;
+                let mut da_tot = 0usize;
+                let t1 = Instant::now();
+                if let Some(mut cur_tok) = first_opt {
+                    if !model.tok.is_stop(cur_tok) && gen < max_tokens {
+                        print!("{}", model.tok.decode_token(cur_tok));
+                        gen += 1;
+                        while gen < max_tokens && pool.slots[sid].n_past < pool.slots[sid].n_ctx {
+                            let step = if want_mtp {
+                                model.rocm_mtp_step(&mut pool.slots[sid], cur_tok, model.opts.spec_draft_n_max)
+                            } else {
+                                let (no, _) = model.eval_single_argmax(&mut pool.slots[sid], cur_tok);
+                                Ok((0, 0, no.into_iter().collect()))
+                            };
+                            match step {
+                                Ok((dp, da, toks)) => {
+                                    dp_tot += dp;
+                                    da_tot += da;
+                                    let mut stop = false;
+                                    for &tid in &toks {
+                                        if model.tok.is_stop(tid) || gen >= max_tokens {
+                                            stop = true;
+                                            break;
+                                        }
+                                        print!("{}", model.tok.decode_token(tid));
+                                        gen += 1;
+                                        cur_tok = tid;
+                                    }
+                                    if stop || toks.is_empty() { break; }
+                                }
+                                Err(e) => {
+                                    eprintln!("\nferrum run error: {}", e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-                print!("{}", model.tok.decode_token(next));
-                history.push(next);
-                logits = model.eval_tokens(&mut pool.slots[sid], &[next]);
+                let tg_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                println!();
+                eprintln!(
+                    "ferrum-run: pp={} tok {:.1} ms ({:.2} t/s) | tg={} tok {:.1} ms ({:.2} t/s) | mtp={}/{}",
+                    ids.len(), pp_ms, ids.len() as f64 / (pp_ms / 1000.0).max(1e-6),
+                    gen, tg_ms, gen as f64 / (tg_ms / 1000.0).max(1e-6),
+                    da_tot, dp_tot
+                );
+                model.rocm_qwen4_print_prof("cli-run");
+            } else {
+                let mut logits = model.eval_tokens(&mut pool.slots[sid], &ids);
+                let mut sampler = Sampler::new(42);
+                let mut sp = SamplingParams::default();
+                sp.max_tokens = max_tokens;
+                let mut history = ids;
+                for _ in 0..max_tokens {
+                    let next = sampler.sample(&mut logits, &history, &sp);
+                    if model.tok.is_stop(next) {
+                        break;
+                    }
+                    print!("{}", model.tok.decode_token(next));
+                    history.push(next);
+                    logits = model.eval_tokens(&mut pool.slots[sid], &[next]);
+                }
+                println!();
             }
-            println!();
         }
         _ => {
             if model_path.is_empty() {

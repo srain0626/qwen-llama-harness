@@ -133,7 +133,8 @@ impl GpuBackend {
 pub struct HybridEngine {
     pub gpu: Option<GpuBackend>,
     pub cpu: CpuPool,
-    pub gpu_ratio: f32, // fraction [0..1] of rows computed on GPU during concurrent split
+    pub gpu_ratio: f32, // fraction [0..1] of rows computed on GPU during explicit split
+    pub explicit_split: bool, // true ONLY when user explicitly passed --cpu-gpu-split F
     pub gpu_gbps: f64,
     pub cpu_gbps: f64,
 }
@@ -178,6 +179,7 @@ impl HybridEngine {
             gpu,
             cpu,
             gpu_ratio: gpu_ratio.unwrap_or(1.0).clamp(0.0, 1.0),
+            explicit_split: gpu_ratio.is_some(),
             gpu_gbps: 0.0,
             cpu_gbps: 0.0,
         };
@@ -238,7 +240,9 @@ impl HybridEngine {
             self.cpu.matvec(qtype, host_bytes, cols, 0, x, &mut out[..rows]);
             return;
         };
-        let ratio = ratio_override.unwrap_or(self.gpu_ratio).clamp(0.0, 1.0);
+        let ratio = ratio_override
+            .unwrap_or(if self.explicit_split { self.gpu_ratio } else { 1.0 })
+            .clamp(0.0, 1.0);
         let gpu_rows = ((rows as f32) * ratio).round() as usize;
         if gpu_rows >= rows || rows < 64 {
             if g.submit_gemv_async(qtype, b, cols, 0, rows, x).is_ok()
