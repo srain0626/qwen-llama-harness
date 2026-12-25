@@ -88,18 +88,33 @@ impl KvVec {
 
     pub fn write(&mut self, pos: usize, src: &[f32]) {
         let stride = src.len();
+        if stride == 0 {
+            return;
+        }
         match self {
-            Self::F32(v) => v[pos * stride..(pos + 1) * stride].copy_from_slice(src),
+            Self::F32(v) => {
+                if (pos + 1) * stride <= v.len() {
+                    v[pos * stride..(pos + 1) * stride].copy_from_slice(src);
+                }
+            }
             Self::F16(v) => {
-                let dst = &mut v[pos * stride..(pos + 1) * stride];
-                for (o, &x) in dst.iter_mut().zip(src.iter()) {
-                    *o = f32_to_f16(x);
+                if (pos + 1) * stride <= v.len() {
+                    let dst = &mut v[pos * stride..(pos + 1) * stride];
+                    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+                        *o = f32_to_f16(x);
+                    }
                 }
             }
             Self::Q8 { scales, qs, stride: st } => {
+                if *st == 0 {
+                    return;
+                }
                 let nb = (*st + 31) / 32;
                 let sb = pos * nb;
                 let qb = pos * nb * 32;
+                if sb + nb > scales.len() || qb + nb * 32 > qs.len() {
+                    return;
+                }
                 for bi in 0..nb {
                     let s0 = bi * 32;
                     let s1 = (s0 + 32).min(stride);
@@ -121,21 +136,41 @@ impl KvVec {
     #[inline]
     pub fn read_head_into(&self, pos: usize, stride: usize, off: usize, out: &mut [f32]) {
         let len = out.len();
+        if stride == 0 || len == 0 {
+            out.fill(0.0);
+            return;
+        }
         match self {
             Self::F32(v) => {
                 let base = pos * stride + off;
-                out.copy_from_slice(&v[base..base + len]);
+                if base + len <= v.len() {
+                    out.copy_from_slice(&v[base..base + len]);
+                } else {
+                    out.fill(0.0);
+                }
             }
             Self::F16(v) => {
                 let base = pos * stride + off;
-                for (o, &h) in out.iter_mut().zip(v[base..base + len].iter()) {
-                    *o = f16_to_f32(h);
+                if base + len <= v.len() {
+                    for (o, &h) in out.iter_mut().zip(v[base..base + len].iter()) {
+                        *o = f16_to_f32(h);
+                    }
+                } else {
+                    out.fill(0.0);
                 }
             }
             Self::Q8 { scales, qs, stride: st } => {
+                if *st == 0 {
+                    out.fill(0.0);
+                    return;
+                }
                 let nb = (*st + 31) / 32;
                 let sb = pos * nb;
                 let qb = pos * nb * 32;
+                if sb + nb > scales.len() || qb + nb * 32 > qs.len() {
+                    out.fill(0.0);
+                    return;
+                }
                 for (i, o) in out.iter_mut().enumerate() {
                     let elem = off + i;
                     let bi = elem / 32;
@@ -326,8 +361,9 @@ impl Slot {
         let Some(ck) = self.checkpoints.get(idx).cloned() else {
             return;
         };
+        let pos = ck.pos;
         self.tokens = ck.tokens;
-        self.n_past = ck.pos;
+        self.n_past = pos;
         self.n_decoded = 0;
         self.ple_token_hist = ck.ple_token_hist;
         self.last_h_nextn = ck.last_h_nextn;
@@ -337,6 +373,7 @@ impl Slot {
             l.conv_state = snap.conv_state;
             l.ple_conv_state = snap.ple_conv_state;
         }
+        self.checkpoints.retain(|c| c.pos <= pos);
     }
 
     pub fn reset(&mut self) {
@@ -473,8 +510,46 @@ impl KvPool {
             slot.ple_token_hist.truncate(reuse);
             slot.n_decoded = 0;
             slot.pending_mtp_refresh.clear();
+            slot.checkpoints.retain(|c| c.pos <= reuse);
         }
         Some((sid, reuse, sim))
+    }
+
+    /// Synchronize an idle slot's retained prefix after the unified GPU paged KV pool
+    /// evicts tail pages down to `max_tokens` capacity.
+    pub fn apply_token_cap(&mut self, slot_id: usize, max_tokens: usize) {
+        let Some(slot) = self.slots.get_mut(slot_id) else {
+            return;
+        };
+        if slot.busy {
+            return;
+        }
+        slot.checkpoints.retain(|c| c.pos <= max_tokens);
+        if slot.n_past <= max_tokens {
+            return;
+        }
+        if max_tokens == 0 {
+            slot.reset();
+            return;
+        }
+        if slot.has_recurrent {
+            if let Some((best_ci, _)) = slot
+                .checkpoints
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, ck)| ck.pos)
+            {
+                slot.restore_checkpoint(best_ci);
+            } else {
+                slot.reset();
+            }
+        } else {
+            slot.n_past = max_tokens;
+            slot.tokens.truncate(max_tokens);
+            slot.ple_token_hist.truncate(max_tokens);
+            slot.n_decoded = 0;
+            slot.pending_mtp_refresh.clear();
+        }
     }
 
     #[allow(dead_code)]
@@ -488,6 +563,34 @@ impl KvPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_token_cap_eviction_and_checkpoint_prune() {
+        let mut pool = KvPool::new(2, 1024, true, 1, 16, KvQuant::F16, KvQuant::F16, 4, 4, 4, true);
+        let (sid, _, _) = pool.acquire_slot(&[1, 2, 3, 4]).unwrap();
+        pool.slots[sid].tokens = (0..600).collect();
+        pool.slots[sid].ple_token_hist = (0..600).collect();
+        pool.slots[sid].n_past = 256;
+        pool.slots[sid].layers[0].ssm_state.fill(2.25);
+        pool.slots[sid].save_checkpoint();
+        pool.slots[sid].n_past = 600;
+        pool.slots[sid].layers[0].ssm_state.fill(7.5);
+        pool.slots[sid].save_checkpoint();
+        pool.release_slot(sid);
+
+        // Evict tail pages of idle slot 0 down to 512 tokens: 600-pos checkpoint drops,
+        // 256-pos checkpoint survives and becomes the exact recurrent state.
+        pool.apply_token_cap(sid, 512);
+        assert_eq!(pool.slots[sid].n_past, 256);
+        assert_eq!(pool.slots[sid].tokens.len(), 256);
+        assert_eq!(pool.slots[sid].checkpoints.len(), 1);
+        assert_eq!(pool.slots[sid].layers[0].ssm_state[0], 2.25);
+
+        // Evict below remaining checkpoint -> clean reset to 0.
+        pool.apply_token_cap(sid, 128);
+        assert_eq!(pool.slots[sid].n_past, 0);
+        assert!(pool.slots[sid].checkpoints.is_empty());
+    }
 
     #[test]
     fn kv_quant_roundtrip_and_lcp_reuse() {

@@ -1,6 +1,8 @@
-//! `ferrum` — zero-external-crate pure-Rust hybrid ROCm + Vulkan + CPU LLM engine
-//! and `llama.cpp`-compatible HTTP/CLI server.
+//! `ferrum` — zero-external-crate pure-Rust hybrid ROCm + Vulkan + CPU LLM engine,
+//! `llama.cpp`-compatible HTTP/CLI server, and ultra-lightweight pure-Rust agent harness.
 
+mod agent;
+mod agent_tools;
 mod backend_cpu;
 mod backend_rocm;
 mod backend_vulkan;
@@ -28,7 +30,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.3.2";
+pub const FERRUM_VERSION: &str = "0.4.0";
 
 fn print_help() {
     println!(
@@ -38,6 +40,7 @@ fn print_help() {
            ferrum --version\n\
            ferrum --list-devices\n\
            ferrum serve -m <model.gguf> [options]\n\
+           ferrum agent \"<task>\" [-c qwen-harness.json] [--think auto|low|med|high|xhigh] [--doctor|--chat|--init]\n\
            ferrum bench [--backend auto|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -87,12 +90,19 @@ fn parse_qtype(s: &str) -> GgmlType {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(|s| s.as_str()), Some("agent" | "harness")) {
+        std::process::exit(agent::run_cli(&args[1..]));
+    }
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
         return;
     }
     if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!("ferrum {} (zero-crate pure Rust ROCm/Vulkan/CPU backend)", FERRUM_VERSION);
+        println!(
+            "ferrum {} (zero-crate pure Rust ROCm/Vulkan/CPU backend + agent harness v{})",
+            FERRUM_VERSION,
+            agent::HARNESS_RS_VERSION
+        );
         return;
     }
     if args.iter().any(|a| a == "--list-devices") {

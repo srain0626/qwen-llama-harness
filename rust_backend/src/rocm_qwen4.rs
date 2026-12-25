@@ -27,6 +27,26 @@ use crate::quant::GgmlType;
 pub const MAX_BATCH: usize = 256;
 pub const MAX_LOGIT_B: usize = 4;
 pub const MAX_SPLIT_K: usize = 16;
+pub const PREFILL_SPLIT_K: usize = 4;
+pub const KV_PAGE_SIZE: usize = 256;
+pub const MAX_GPU_TOPK: usize = 64;
+const TOPK_CHUNK_SZ: usize = 4096;
+const MAX_TOPK_BLOCKS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogitMode {
+    None,
+    Argmax,
+    TopK(usize),
+    Full,
+}
+
+#[derive(Default)]
+pub struct TrunkBatchOut {
+    pub argmax_ids: Vec<u32>,
+    pub topk: Vec<Vec<(u32, f32)>>,
+    pub logits: Vec<f32>,
+}
 
 const HIP_QWEN4_SRC: &str = r#"
 typedef unsigned char uint8_t;
@@ -866,6 +886,35 @@ extern "C" __global__ void q4_gemm_bf16(
     }
 }
 
+extern "C" __global__ void q4_gemm_bf16_b8(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    int b0 = (int)blockIdx.y * 8;
+    if (r >= rows || b0 >= b_cnt) return;
+    int bn = b_cnt - b0; if (bn > 8) bn = 8;
+    int lane = threadIdx.x & 31;
+    const uint16_t* row = (const uint16_t*)(w + (size_t)r * cols * 2);
+    float s[8] = {0,0,0,0,0,0,0,0};
+    for (int i = lane; i < cols; i += 32) {
+        float wv = bf16_to_f32(row[i]);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < bn) s[t] += wv * x[(size_t)(b0 + t) * cols + i];
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t < bn) {
+            float sv = warp_sum(s[t]);
+            if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
+        }
+    }
+}
+
 extern "C" __global__ void q4_gemm_f16(
     const uint8_t* __restrict__ w,
     const float* __restrict__ x,
@@ -1588,13 +1637,14 @@ extern "C" __global__ void ssm_norm_gate_k(
     }
 }
 
-// ---- Full-Attention Prep (de-interleave, QK-norm, IMRoPE, KV Cache write) ----
+// ---- Full-Attention Prep (de-interleave, QK-norm, IMRoPE, Paged KV Cache write) ----
 extern "C" __global__ void qkv_prep_imrope_kv_k(
     const float* __restrict__ qg_in,
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
     const float* __restrict__ q_norm_w,
     const float* __restrict__ k_norm_w,
+    const int* __restrict__ page_table,
     float* __restrict__ q_out,
     float* __restrict__ gate_out,
     uint8_t* __restrict__ k_cache,
@@ -1608,6 +1658,7 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
     if (h >= total_h || b >= b_cnt) return;
     int lane = threadIdx.x;
     int pos = pos0 + b;
+    int phys_pos = (page_table[pos >> 8] << 8) | (pos & 255);
 
     if (h < n_heads) {
         // De-interleave Q and gate + RMSNorm + IMRoPE
@@ -1640,7 +1691,7 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
             qo[i + half] = x0 * sn + x1 * cs;
         }
     } else if (h < n_heads + n_kv_heads) {
-        // K head: RMSNorm + IMRoPE + write cache
+        // K head: RMSNorm + IMRoPE + write paged cache (compact 34B Q8_0 = 2B f16 scale + 32B i8)
         int kvh = h - n_heads;
         int kv_dim = n_kv_heads * hd;
         const float* src = k_in + (size_t)b * kv_dim + kvh * hd;
@@ -1667,8 +1718,8 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
         __syncwarp();
         if (kv_is_q8) {
             int nb_h = hd / 32;
-            size_t row_bytes = (size_t)n_kv_heads * nb_h * 36; // 4B float scale + 32B i8
-            uint8_t* dst = k_cache + (size_t)pos * row_bytes + kvh * nb_h * 36;
+            size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
+            uint8_t* dst = k_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
             for (int bi = 0; bi < nb_h; ++bi) {
                 float v = kbuf[bi * 32 + lane];
                 float amax = warp_max_all(v < 0.0f ? -v : v);
@@ -1677,23 +1728,23 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
                 int q = __float2int_rn(v * id);
                 if (q > 127) q = 127;
                 if (q < -127) q = -127;
-                uint8_t* blk = dst + bi * 36;
-                if (lane == 0) *(float*)blk = d;
-                ((int8_t*)(blk + 4))[lane] = (int8_t)q;
+                uint8_t* blk = dst + bi * 34;
+                if (lane == 0) *(uint16_t*)blk = f32_to_f16(d);
+                ((int8_t*)(blk + 2))[lane] = (int8_t)q;
             }
         } else {
-            uint16_t* dst = ((uint16_t*)k_cache) + (size_t)pos * kv_dim + kvh * hd;
+            uint16_t* dst = ((uint16_t*)k_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
             for (int i = lane; i < hd; i += 32) dst[i] = f32_to_f16(kbuf[i]);
         }
     } else {
-        // V head: write cache directly
+        // V head: write paged cache directly
         int kvh = h - n_heads - n_kv_heads;
         int kv_dim = n_kv_heads * hd;
         const float* src = v_in + (size_t)b * kv_dim + kvh * hd;
         if (kv_is_q8) {
             int nb_h = hd / 32;
-            size_t row_bytes = (size_t)n_kv_heads * nb_h * 36;
-            uint8_t* dst = v_cache + (size_t)pos * row_bytes + kvh * nb_h * 36;
+            size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
+            uint8_t* dst = v_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
             for (int bi = 0; bi < nb_h; ++bi) {
                 float v = src[bi * 32 + lane];
                 float amax = warp_max_all(v < 0.0f ? -v : v);
@@ -1702,118 +1753,432 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
                 int q = __float2int_rn(v * id);
                 if (q > 127) q = 127;
                 if (q < -127) q = -127;
-                uint8_t* blk = dst + bi * 36;
-                if (lane == 0) *(float*)blk = d;
-                ((int8_t*)(blk + 4))[lane] = (int8_t)q;
+                uint8_t* blk = dst + bi * 34;
+                if (lane == 0) *(uint16_t*)blk = f32_to_f16(d);
+                ((int8_t*)(blk + 2))[lane] = (int8_t)q;
             }
         } else {
-            uint16_t* dst = ((uint16_t*)v_cache) + (size_t)pos * kv_dim + kvh * hd;
+            uint16_t* dst = ((uint16_t*)v_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
             for (int i = lane; i < hd; i += 32) dst[i] = f32_to_f16(src[i]);
         }
     }
 }
 
-// Split-K Flash-Decoding (1 wave = 32 lanes, head_dim <= 256 -> 8 floats/lane in VGPRs!)
-// grid = (n_heads, split_k, b_cnt), blockDim = 32
-extern "C" __global__ void gqa_flash_decode_k(
+// ---- Qwen4 QSA Lightning Indexer Kernels (kpool=4, top_k=2048 -> O(1) 64K attention!) ----
+extern "C" __global__ void qsa_write_raw_k(
+    const float* __restrict__ k_raw,
+    const int* __restrict__ page_table,
+    uint16_t* __restrict__ idx_raw_pool,
+    int idx_dim, int pos0, int b_cnt
+) {
+    int b = (int)blockIdx.y;
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (b >= b_cnt || i >= idx_dim) return;
+    int pos = pos0 + b;
+    int phys_pos = (page_table[pos >> 8] << 8) | (pos & 255);
+    idx_raw_pool[(size_t)phys_pos * idx_dim + i] = f32_to_f16(k_raw[(size_t)b * idx_dim + i]);
+}
+
+extern "C" __global__ void qsa_pool_blocks_k(
+    const float* __restrict__ k_raw_batch,
+    const uint16_t* __restrict__ idx_raw_pool,
+    const float* __restrict__ k_norm_w,
+    const int* __restrict__ page_table,
+    uint16_t* __restrict__ idx_pool,
+    int idx_dim, int rope_dim, float freq_base, float eps,
+    int kpool, int pos0, int b_cnt, int blk_start, int n_complete
+) {
+    int bi = (int)blockIdx.x;
+    if (bi >= n_complete) return;
+    int blk = blk_start + bi;
+    int lane = threadIdx.x;
+    int first_pos = blk * kpool;
+    float inv_kp = 1.0f / (float)kpool;
+    __shared__ float sbuf[256];
+
+    float ss = 0.0f;
+    for (int i = lane; i < idx_dim; i += 32) {
+        float acc = 0.0f;
+        for (int m = 0; m < kpool; ++m) {
+            int tp = first_pos + m;
+            if (tp >= pos0 && tp < pos0 + b_cnt) {
+                acc += k_raw_batch[(size_t)(tp - pos0) * idx_dim + i];
+            } else {
+                int phys_tp = (page_table[tp >> 8] << 8) | (tp & 255);
+                acc += f16_to_f32(idx_raw_pool[(size_t)phys_tp * idx_dim + i]);
+            }
+        }
+        float avg = acc * inv_kp;
+        sbuf[i] = avg;
+        ss += avg * avg;
+    }
+    ss = warp_sum_all(ss);
+    float inv = rsqrtf((ss / (float)idx_dim) + eps);
+    for (int i = lane; i < idx_dim; i += 32) {
+        float w = k_norm_w ? k_norm_w[i] : 1.0f;
+        sbuf[i] = sbuf[i] * inv * w;
+    }
+    __syncwarp();
+    int rdim = (rope_dim < idx_dim) ? rope_dim : idx_dim;
+    int half = rdim / 2;
+    for (int i = lane; i < half; i += 32) {
+        float theta = (float)first_pos * powf(freq_base, -2.0f * (float)i / (float)rdim);
+        float sn, cs;
+        __sincosf(theta, &sn, &cs);
+        float x0 = sbuf[i];
+        float x1 = sbuf[i + half];
+        sbuf[i]        = x0 * cs - x1 * sn;
+        sbuf[i + half] = x0 * sn + x1 * cs;
+    }
+    __syncwarp();
+    int blks_per_page = 256 / kpool;
+    int phys_blk = page_table[first_pos >> 8] * blks_per_page + ((first_pos & 255) / kpool);
+    uint16_t* dst = idx_pool + (size_t)phys_blk * idx_dim;
+    for (int i = lane; i < idx_dim; i += 32) {
+        dst[i] = f32_to_f16(sbuf[i]);
+    }
+}
+
+extern "C" __global__ void qsa_q_norm_rope_k(
+    float* __restrict__ q_all,
+    const float* __restrict__ q_norm_w,
+    int idx_heads, int idx_dim, int rope_dim, float freq_base, float eps,
+    int pos0, int b_cnt
+) {
+    int ih = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    if (ih >= idx_heads || b >= b_cnt) return;
+    int lane = threadIdx.x;
+    int pos = pos0 + b;
+    float* qh = q_all + ((size_t)b * idx_heads + ih) * idx_dim;
+    __shared__ float sbuf[256];
+    float ss = 0.0f;
+    for (int i = lane; i < idx_dim; i += 32) {
+        float v = qh[i];
+        sbuf[i] = v;
+        ss += v * v;
+    }
+    ss = warp_sum_all(ss);
+    float inv = rsqrtf((ss / (float)idx_dim) + eps);
+    float q_scale = rsqrtf((float)idx_dim);
+    for (int i = lane; i < idx_dim; i += 32) {
+        float w = q_norm_w ? q_norm_w[i] : 1.0f;
+        sbuf[i] = sbuf[i] * inv * w * q_scale;
+    }
+    __syncwarp();
+    int rdim = (rope_dim < idx_dim) ? rope_dim : idx_dim;
+    int half = rdim / 2;
+    for (int i = lane; i < half; i += 32) {
+        float theta = (float)pos * powf(freq_base, -2.0f * (float)i / (float)rdim);
+        float sn, cs;
+        __sincosf(theta, &sn, &cs);
+        float x0 = sbuf[i];
+        float x1 = sbuf[i + half];
+        sbuf[i]        = x0 * cs - x1 * sn;
+        sbuf[i + half] = x0 * sn + x1 * cs;
+    }
+    __syncwarp();
+    for (int i = lane; i < idx_dim; i += 32) {
+        qh[i] = sbuf[i];
+    }
+}
+
+extern "C" __global__ void qsa_score_pools_tiled_k(
+    const float* __restrict__ q_all,
+    const uint16_t* __restrict__ idx_pool,
+    const int* __restrict__ page_table,
+    float* __restrict__ scores_out,
+    int idx_heads, int idx_dim, int kpool,
+    int pos0, int b_cnt, int max_vis_pools, int score_stride
+) {
+    __shared__ float sq[8 * 512];
+    int b0 = (int)blockIdx.y * 8;
+    if (b0 >= b_cnt) return;
+    int bn = b_cnt - b0; if (bn > 8) bn = 8;
+    int q_tot = idx_heads * idx_dim;
+    for (int i = threadIdx.x; i < bn * q_tot; i += 128) {
+        sq[i] = q_all[(size_t)b0 * q_tot + i];
+    }
+    __syncthreads();
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int blk = (int)blockIdx.x * 4 + wid;
+    if (blk >= max_vis_pools) return;
+
+    int first_pos = blk * kpool;
+    int blks_per_page = 256 / kpool;
+    int phys_blk = page_table[first_pos >> 8] * blks_per_page + ((first_pos & 255) / kpool);
+    const uint16_t* kp = idx_pool + (size_t)phys_blk * idx_dim;
+
+    float kreg[8] = {0,0,0,0,0,0,0,0};
+    int per_lane = (idx_dim + 31) / 32;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        int d = c * 32 + lane;
+        if (c < per_lane && d < idx_dim) kreg[c] = f16_to_f32(kp[d]);
+    }
+
+    for (int t = 0; t < bn; ++t) {
+        int pos_q = pos0 + b0 + t;
+        int n_vis = (pos_q + 1) / kpool;
+        if (blk >= n_vis) continue;
+        const float* qt = sq + t * q_tot;
+        float sum_relu = 0.0f;
+        for (int ih = 0; ih < idx_heads; ++ih) {
+            const float* qh = qt + ih * idx_dim;
+            float dot = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                int d = c * 32 + lane;
+                if (c < per_lane && d < idx_dim) dot += qh[d] * kreg[c];
+            }
+            dot = warp_sum(dot);
+            if (lane == 0 && dot > 0.0f) sum_relu += dot;
+        }
+        if (lane == 0) {
+            scores_out[(size_t)(b0 + t) * score_stride + blk] = sum_relu;
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t qsa_score_bits(float s) {
+    return (s > 0.0f) ? __float_as_uint(s) : 0u;
+}
+
+extern "C" __global__ void qsa_select_topk_k(
+    const float* __restrict__ scores_all,
+    int* __restrict__ sel_pos_all,
+    int* __restrict__ sel_len_out,
+    int kpool, int idx_top_k, int pos0, int b_cnt, int score_stride, int sel_stride
+) {
+    int b = (int)blockIdx.x;
+    if (b >= b_cnt) return;
+    int tid = threadIdx.x;
+    int pos_q = pos0 + b;
+    int n_vis = (pos_q + 1) / kpool;
+    int n_top = idx_top_k / kpool;
+    if (n_vis <= n_top) {
+        if (tid == 0) sel_len_out[b] = -1;
+        return;
+    }
+    const float* scores = scores_all + (size_t)b * score_stride;
+    int* out_pos = sel_pos_all + (size_t)b * sel_stride;
+
+    __shared__ int hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int s_rem;
+    __shared__ int s_out_cnt;
+    __shared__ uint8_t s_eq[256];
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_rem = n_top;
+        s_out_cnt = 0;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        int shift = 24 - pass * 8;
+        hist[tid] = 0;
+        __syncthreads();
+        uint32_t pref = s_prefix;
+        uint32_t msk = s_mask;
+        for (int blk = tid; blk < n_vis; blk += 256) {
+            uint32_t u = qsa_score_bits(scores[blk]);
+            if ((u & msk) == pref) {
+                atomicAdd(&hist[(u >> shift) & 0xffu], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = s_rem;
+            int chosen = 0;
+            for (int d = 255; d >= 0; --d) {
+                int c = hist[d];
+                if (c >= rem) {
+                    chosen = d;
+                    break;
+                }
+                rem -= c;
+            }
+            s_rem = rem;
+            s_prefix = pref | ((uint32_t)chosen << shift);
+            s_mask = msk | (0xffu << shift);
+        }
+        __syncthreads();
+    }
+
+    uint32_t thresh = s_prefix;
+    for (int blk = tid; blk < n_vis; blk += 256) {
+        uint32_t u = qsa_score_bits(scores[blk]);
+        if (u > thresh) {
+            int slot = atomicAdd(&s_out_cnt, 1);
+            int base_tok = blk * kpool;
+            for (int m = 0; m < kpool; ++m) {
+                out_pos[slot * kpool + m] = base_tok + m;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n_vis && s_out_cnt < n_top; base += 256) {
+        int blk = base + tid;
+        uint8_t eq = (blk < n_vis && qsa_score_bits(scores[blk]) == thresh) ? 1u : 0u;
+        s_eq[tid] = eq;
+        if (__syncthreads_or((int)eq)) {
+            if (tid == 0) {
+                for (int j = 0; j < 256 && s_out_cnt < n_top; ++j) {
+                    if (s_eq[j]) {
+                        int slot = s_out_cnt++;
+                        int base_tok = (base + j) * kpool;
+                        for (int m = 0; m < kpool; ++m) {
+                            out_pos[slot * kpool + m] = base_tok + m;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int base_out = n_top * kpool;
+        int tail_start = n_vis * kpool;
+        int tail_cnt = (pos_q + 1) - tail_start;
+        for (int m = 0; m < tail_cnt; ++m) {
+            out_pos[base_out + m] = tail_start + m;
+        }
+        sel_len_out[b] = base_out + tail_cnt;
+    }
+}
+
+// Shared-KV Split-K Paged + QSA Flash-Attention:
+// All Q heads sharing a KV head (8 waves = 256 threads on Qwen4 8:1 GQA) cooperatively load
+// and dequantize K & V ONCE into ping-pong LDS (`4 KB`, 1 barrier/token -> 8x fewer KV reads!).
+extern "C" __global__ void gqa_paged_shared_decode_k(
     const float* __restrict__ q_all,
     const uint8_t* __restrict__ k_cache,
     const uint8_t* __restrict__ v_cache,
     const float* __restrict__ gate_all,
-    float* __restrict__ part_m,   // [b_cnt, n_heads, split_k]
+    const int* __restrict__ page_table,
+    const int* __restrict__ sel_pos_all,
+    const int* __restrict__ sel_len_all,
+    float* __restrict__ part_m,
     float* __restrict__ part_l,
-    float* __restrict__ part_acc, // [b_cnt, n_heads, split_k, hd]
-    float* __restrict__ out_direct, // used when split_k == 1
-    int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_is_q8
+    float* __restrict__ part_acc,
+    float* __restrict__ out_direct,
+    int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_is_q8, int sel_stride
 ) {
-    int h = blockIdx.x;
-    int sk = blockIdx.y;
-    int b = blockIdx.z;
-    int lane = threadIdx.x;
-    int group = n_heads / n_kv_heads;
-    int kvh = h / group;
-    int n_pos = pos0 + b + 1;
-    int chunk = (n_pos + split_k - 1) / split_k;
-    int t0 = sk * chunk;
-    int t1 = t0 + chunk; if (t1 > n_pos) t1 = n_pos;
-    float scale = rsqrtf((float)hd);
-    const float* qh = q_all + ((size_t)b * n_heads + h) * hd;
+    __shared__ float sk_lds[2][256];
+    __shared__ float sv_lds[2][256];
 
-    int per_lane = hd / 32; // 8 when hd=256
-    float qreg[8];
-    float acc[8];
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        qreg[k] = (k < per_lane) ? qh[k * 32 + lane] : 0.0f;
-        acc[k] = 0.0f;
+    int group = n_heads / n_kv_heads;
+    int g_tile = (group < 16) ? group : 16;
+    int n_gtiles = (group + g_tile - 1) / g_tile;
+    int kvh = (int)blockIdx.x / n_gtiles;
+    int g0 = ((int)blockIdx.x % n_gtiles) * g_tile;
+    int sk = (int)blockIdx.y;
+    int b = (int)blockIdx.z;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int h = kvh * group + g0 + wid;
+    bool valid_h = ((g0 + wid) < group) && (h < n_heads);
+
+    int sel_n = (sel_pos_all && sel_len_all) ? sel_len_all[b] : -1;
+    bool use_sel = (sel_n >= 0);
+    int n_attend = use_sel ? sel_n : (pos0 + b + 1);
+    const int* sel_b = use_sel ? (sel_pos_all + (size_t)b * sel_stride) : nullptr;
+
+    int chunk = (n_attend + split_k - 1) / split_k;
+    int i0 = sk * chunk;
+    int i1 = i0 + chunk; if (i1 > n_attend) i1 = n_attend;
+
+    float scale = rsqrtf((float)hd);
+    int per_lane = (hd + 31) / 32;
+    float qreg[8] = {0,0,0,0,0,0,0,0};
+    float acc[8]  = {0,0,0,0,0,0,0,0};
+    if (valid_h) {
+        const float* qh = q_all + ((size_t)b * n_heads + h) * hd;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int d = k * 32 + lane;
+            if (k < per_lane && d < hd) qreg[k] = qh[d];
+        }
     }
     float m = -1e30f;
     float l = 0.0f;
     int nb_h = hd / 32;
-    size_t q8_stride = (size_t)n_kv_heads * nb_h * 36;
+    size_t q8_stride = (size_t)n_kv_heads * nb_h * 34;
     int kv_dim = n_kv_heads * hd;
 
-    for (int t = t0; t < t1; ++t) {
-        float dot = 0.0f;
+    for (int idx = i0; idx < i1; ++idx) {
+        int buf = (idx - i0) & 1;
+        int t = use_sel ? sel_b[idx] : idx;
+        int phys_pos = (page_table[t >> 8] << 8) | (t & 255);
         if (kv_is_q8) {
-            const uint8_t* kp = k_cache + (size_t)t * q8_stride + kvh * nb_h * 36;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                if (k < per_lane) {
-                    const uint8_t* blk = kp + k * 36;
-                    float kd = *(const float*)blk;
-                    int8_t kq = ((const int8_t*)(blk + 4))[lane];
-                    dot += qreg[k] * kd * (float)kq;
-                }
+            const uint8_t* kp = k_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
+            const uint8_t* vp = v_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
+            for (int d = tid; d < hd; d += blockDim.x) {
+                int bi = d >> 5;
+                int j = d & 31;
+                const uint8_t* kblk = kp + bi * 34;
+                const uint8_t* vblk = vp + bi * 34;
+                sk_lds[buf][d] = f16_to_f32(*(const uint16_t*)kblk) * (float)((const int8_t*)(kblk + 2))[j];
+                sv_lds[buf][d] = f16_to_f32(*(const uint16_t*)vblk) * (float)((const int8_t*)(vblk + 2))[j];
             }
         } else {
-            const uint16_t* kp = ((const uint16_t*)k_cache) + (size_t)t * kv_dim + kvh * hd;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                if (k < per_lane) dot += qreg[k] * f16_to_f32(kp[k * 32 + lane]);
+            const uint16_t* kp = ((const uint16_t*)k_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+            const uint16_t* vp = ((const uint16_t*)v_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+            for (int d = tid; d < hd; d += blockDim.x) {
+                sk_lds[buf][d] = f16_to_f32(kp[d]);
+                sv_lds[buf][d] = f16_to_f32(vp[d]);
             }
         }
-        float sc = warp_sum_all(dot) * scale;
-        float m_new = (sc > m) ? sc : m;
-        float alpha = (m > -1e29f) ? __expf(m - m_new) : 0.0f;
-        float p = __expf(sc - m_new);
-        l = l * alpha + p;
-        m = m_new;
-        if (kv_is_q8) {
-            const uint8_t* vp = v_cache + (size_t)t * q8_stride + kvh * nb_h * 36;
+        __syncthreads();
+
+        if (valid_h) {
+            float dot = 0.0f;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                if (k < per_lane) {
-                    const uint8_t* blk = vp + k * 36;
-                    float vd = *(const float*)blk;
-                    int8_t vq = ((const int8_t*)(blk + 4))[lane];
-                    acc[k] = acc[k] * alpha + p * vd * (float)vq;
-                }
+                int d = k * 32 + lane;
+                if (k < per_lane && d < hd) dot += qreg[k] * sk_lds[buf][d];
             }
-        } else {
-            const uint16_t* vp = ((const uint16_t*)v_cache) + (size_t)t * kv_dim + kvh * hd;
+            float sc = warp_sum_all(dot) * scale;
+            float m_new = (sc > m) ? sc : m;
+            float alpha = (m > -1e29f) ? __expf(m - m_new) : 0.0f;
+            float p = __expf(sc - m_new);
+            l = l * alpha + p;
+            m = m_new;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                if (k < per_lane) acc[k] = acc[k] * alpha + p * f16_to_f32(vp[k * 32 + lane]);
+                int d = k * 32 + lane;
+                if (k < per_lane && d < hd) acc[k] = acc[k] * alpha + p * sv_lds[buf][d];
             }
         }
     }
 
+    if (!valid_h) return;
     if (split_k == 1) {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         float* od = out_direct + ((size_t)b * n_heads + h) * hd;
         const float* gd = gate_all + ((size_t)b * n_heads + h) * hd;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            if (k < per_lane) od[k * 32 + lane] = acc[k] * inv_l * sigmoid_f(gd[k * 32 + lane]);
+            int d = k * 32 + lane;
+            if (k < per_lane && d < hd) od[d] = acc[k] * inv_l * sigmoid_f(gd[d]);
         }
     } else {
-        size_t idx = ((size_t)b * n_heads + h) * split_k + sk;
-        if (lane == 0) { part_m[idx] = m; part_l[idx] = l; }
-        float* pa = part_acc + idx * hd;
+        size_t oidx = ((size_t)b * n_heads + h) * split_k + sk;
+        if (lane == 0) { part_m[oidx] = m; part_l[oidx] = l; }
+        float* pa = part_acc + oidx * hd;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            if (k < per_lane) pa[k * 32 + lane] = acc[k];
+            int d = k * 32 + lane;
+            if (k < per_lane && d < hd) pa[d] = acc[k];
         }
     }
 }
@@ -1836,7 +2201,7 @@ extern "C" __global__ void gqa_splitk_reduce_gate_k(
         if (part_l[base + s] > 0.0f && ms > m) m = ms;
     }
     float l = 0.0f;
-    int per_lane = hd / 32;
+    int per_lane = (hd + 31) / 32;
     float acc[8] = {0,0,0,0,0,0,0,0};
     for (int s = 0; s < split_k; ++s) {
         float ls = part_l[base + s];
@@ -1846,7 +2211,8 @@ extern "C" __global__ void gqa_splitk_reduce_gate_k(
         const float* pa = part_acc + (base + s) * hd;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            if (k < per_lane) acc[k] += pa[k * 32 + lane] * w;
+            int d = k * 32 + lane;
+            if (k < per_lane && d < hd) acc[k] += pa[d] * w;
         }
     }
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
@@ -1854,7 +2220,8 @@ extern "C" __global__ void gqa_splitk_reduce_gate_k(
     const float* gd = gate_all + ((size_t)b * n_heads + h) * hd;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        if (k < per_lane) od[k * 32 + lane] = acc[k] * inv_l * sigmoid_f(gd[k * 32 + lane]);
+        int d = k * 32 + lane;
+        if (k < per_lane && d < hd) od[d] = acc[k] * inv_l * sigmoid_f(gd[d]);
     }
 }
 
@@ -1944,7 +2311,190 @@ extern "C" __global__ void argmax_stage2_k(
     }
     if (lane == 0) out_ids[b] = bi;
 }
+
+// ---- Two-Stage On-GPU Exact Top-K (K <= 64 -> transfers 480 B instead of 3 MB logits!) ----
+struct __attribute__((aligned(8))) topk_pair_t {
+    uint32_t id;
+    float val;
+};
+
+extern "C" __global__ void topk_stage1_k(
+    const float* __restrict__ logits,
+    float* __restrict__ part_val,
+    uint32_t* __restrict__ part_id,
+    int vocab, int chunk_sz, int n_blk, int k, int b_cnt
+) {
+    __shared__ float s_val[4096];
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+
+    int blk = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    if (blk >= n_blk || b >= b_cnt) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+
+    int base = blk * chunk_sz;
+    int cnt = vocab - base;
+    if (cnt > chunk_sz) cnt = chunk_sz;
+    if (cnt < 0) cnt = 0;
+
+    const float* row = logits + (size_t)b * vocab;
+    for (int j = tid; j < cnt; j += 256) {
+        float v = row[base + j];
+        s_val[j] = (v == v && v > -1e30f) ? v : -1e30f;
+    }
+    __syncthreads();
+
+    float* out_v = part_val + ((size_t)b * n_blk + blk) * k;
+    uint32_t* out_i = part_id + ((size_t)b * n_blk + blk) * k;
+
+    for (int r = 0; r < k; ++r) {
+        if (r >= cnt) {
+            if (tid == 0) {
+                out_v[r] = -3.4e38f;
+                out_i[r] = 0xffffffffu;
+            }
+            continue;
+        }
+        float bv = -3.4e38f;
+        int bj = -1;
+        for (int j = tid; j < cnt; j += 256) {
+            float v = s_val[j];
+            if (v < -1e35f) continue;
+            if (bj < 0 || v > bv || (v == bv && j < bj)) {
+                bv = v;
+                bj = j;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            int oj = __shfl_xor(bj, off, 32);
+            if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oj < bj))) {
+                bv = ov;
+                bj = oj;
+            }
+        }
+        if (lane == 0) { wv[wid] = bv; wi[wid] = bj; }
+        __syncthreads();
+        if (wid == 0) {
+            bv = (lane < 8) ? wv[lane] : -3.4e38f;
+            bj = (lane < 8) ? wi[lane] : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor(bv, off, 32);
+                int oj = __shfl_xor(bj, off, 32);
+                if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oj < bj))) {
+                    bv = ov;
+                    bj = oj;
+                }
+            }
+            if (lane == 0) {
+                if (bj >= 0) {
+                    out_v[r] = bv;
+                    out_i[r] = (uint32_t)(base + bj);
+                    s_val[bj] = -3.4e38f;
+                } else {
+                    out_v[r] = -3.4e38f;
+                    out_i[r] = 0xffffffffu;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void topk_stage2_k(
+    const float* __restrict__ part_val,
+    const uint32_t* __restrict__ part_id,
+    topk_pair_t* __restrict__ out_pairs,
+    int total_cands, int k, int b_cnt
+) {
+    __shared__ float s_val[4096];
+    __shared__ uint32_t s_id[4096];
+    __shared__ float wv[8];
+    __shared__ uint32_t wid_arr[8];
+    __shared__ int wpos[8];
+
+    int b = (int)blockIdx.x;
+    if (b >= b_cnt) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+
+    const float* pv = part_val + (size_t)b * total_cands;
+    const uint32_t* pi = part_id + (size_t)b * total_cands;
+    for (int j = tid; j < total_cands; j += 256) {
+        s_val[j] = pv[j];
+        s_id[j] = pi[j];
+    }
+    __syncthreads();
+
+    topk_pair_t* dst = out_pairs + (size_t)b * k;
+    for (int r = 0; r < k; ++r) {
+        float bv = -3.4e38f;
+        uint32_t bid = 0xffffffffu;
+        int bj = -1;
+        for (int j = tid; j < total_cands; j += 256) {
+            uint32_t cid = s_id[j];
+            if (cid == 0xffffffffu) continue;
+            float v = s_val[j];
+            if (bj < 0 || v > bv || (v == bv && cid < bid)) {
+                bv = v;
+                bid = cid;
+                bj = j;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            uint32_t oid = __shfl_xor(bid, off, 32);
+            int oj = __shfl_xor(bj, off, 32);
+            if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oid < bid))) {
+                bv = ov;
+                bid = oid;
+                bj = oj;
+            }
+        }
+        if (lane == 0) { wv[wid] = bv; wid_arr[wid] = bid; wpos[wid] = bj; }
+        __syncthreads();
+        if (wid == 0) {
+            bv = (lane < 8) ? wv[lane] : -3.4e38f;
+            bid = (lane < 8) ? wid_arr[lane] : 0xffffffffu;
+            bj = (lane < 8) ? wpos[lane] : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_xor(bv, off, 32);
+                uint32_t oid = __shfl_xor(bid, off, 32);
+                int oj = __shfl_xor(bj, off, 32);
+                if (oj >= 0 && (bj < 0 || ov > bv || (ov == bv && oid < bid))) {
+                    bv = ov;
+                    bid = oid;
+                    bj = oj;
+                }
+            }
+            if (lane == 0) {
+                dst[r].id = (bid != 0xffffffffu) ? bid : 0u;
+                dst[r].val = bv;
+                if (bj >= 0) {
+                    s_id[bj] = 0xffffffffu;
+                    s_val[bj] = -3.4e38f;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
 "#;
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Default)]
+struct TopKPair {
+    id: u32,
+    val: f32,
+}
 
 #[derive(Clone, Copy)]
 struct GpuWeight {
@@ -1958,9 +2508,19 @@ struct GpuWeight {
 unsafe impl Send for GpuWeight {}
 unsafe impl Sync for GpuWeight {}
 
+struct SharedLayerPool {
+    k_pool_ptr: *mut core::ffi::c_void,
+    v_pool_ptr: *mut core::ffi::c_void,
+    idx_pool_ptr: *mut core::ffi::c_void,
+    idx_raw_host: *mut core::ffi::c_void,
+    idx_raw_dev: *mut core::ffi::c_void,
+    qsa_kpool: usize,
+}
+
+unsafe impl Send for SharedLayerPool {}
+unsafe impl Sync for SharedLayerPool {}
+
 struct LayerKvGpu {
-    k_ptr: *mut core::ffi::c_void,
-    v_ptr: *mut core::ffi::c_void,
     ssm_ptr: *mut core::ffi::c_void,
     ssm_bytes: usize,
     conv_ptr: *mut core::ffi::c_void,
@@ -1978,10 +2538,127 @@ unsafe impl Sync for LayerKvGpu {}
 struct GpuSlot {
     layers: Vec<LayerKvGpu>,
     h_trunk_ptr: *mut core::ffi::c_void, // [n_embd * hc] latest trunk residual for MTP
+    pt_host: *mut core::ffi::c_void,     // [max_pages_per_slot] i32 pinned host staging
+    pt_dev: *mut core::ffi::c_void,      // [max_pages_per_slot] i32 in VRAM
 }
 
 unsafe impl Send for GpuSlot {}
 unsafe impl Sync for GpuSlot {}
+
+pub struct PageAllocState {
+    pub total_pages: usize,
+    pub max_pages_per_slot: usize,
+    pub free_pages: Vec<i32>,
+    pub slot_pages: Vec<Vec<i32>>,
+    pub slot_busy: Vec<bool>,
+    pub slot_last_used: Vec<u64>,
+    pub slot_pt_dirty: Vec<bool>,
+    pub slot_evicted_cap: Vec<Option<usize>>,
+    pub clock: u64,
+}
+
+impl PageAllocState {
+    pub fn new(n_slots: usize, total_pages: usize, max_pages_per_slot: usize) -> Self {
+        Self {
+            total_pages,
+            max_pages_per_slot,
+            free_pages: (0..total_pages as i32).rev().collect(),
+            slot_pages: vec![Vec::with_capacity(max_pages_per_slot); n_slots],
+            slot_busy: vec![false; n_slots],
+            slot_last_used: vec![0; n_slots],
+            slot_pt_dirty: vec![true; n_slots],
+            slot_evicted_cap: vec![None; n_slots],
+            clock: 0,
+        }
+    }
+
+    pub fn take_evicted_caps(&mut self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (sid, cap_opt) in self.slot_evicted_cap.iter_mut().enumerate() {
+            if let Some(cap) = cap_opt.take() {
+                out.push((sid, cap));
+            }
+        }
+        out
+    }
+
+    pub fn on_slot_acquired(&mut self, sid: usize, reuse_tokens: usize) {
+        if sid >= self.slot_pages.len() {
+            return;
+        }
+        self.clock += 1;
+        self.slot_last_used[sid] = self.clock;
+        self.slot_busy[sid] = true;
+        self.slot_evicted_cap[sid] = None;
+        let keep_pages = (reuse_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+        while self.slot_pages[sid].len() > keep_pages {
+            if let Some(p) = self.slot_pages[sid].pop() {
+                self.free_pages.push(p);
+                self.slot_pt_dirty[sid] = true;
+            }
+        }
+    }
+
+    pub fn on_slot_released(&mut self, sid: usize) {
+        if sid >= self.slot_pages.len() {
+            return;
+        }
+        self.clock += 1;
+        self.slot_last_used[sid] = self.clock;
+        self.slot_busy[sid] = false;
+    }
+
+    pub fn release_all_slot_pages(&mut self, sid: usize) {
+        if sid >= self.slot_pages.len() {
+            return;
+        }
+        while let Some(p) = self.slot_pages[sid].pop() {
+            self.free_pages.push(p);
+            self.slot_pt_dirty[sid] = true;
+        }
+    }
+
+    pub fn ensure_pages(&mut self, sid: usize, needed_tokens: usize) -> Result<bool, String> {
+        if sid >= self.slot_pages.len() {
+            return Err(format!("invalid slot_id {}", sid));
+        }
+        self.clock += 1;
+        self.slot_last_used[sid] = self.clock;
+        let need_pages = (needed_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+        if need_pages > self.max_pages_per_slot {
+            return Err(format!(
+                "slot {} requested {} pages > max_pages_per_slot {}",
+                sid, need_pages, self.max_pages_per_slot
+            ));
+        }
+        while self.slot_pages[sid].len() < need_pages {
+            let phys = if let Some(p) = self.free_pages.pop() {
+                p
+            } else {
+                let victim = (0..self.slot_pages.len())
+                    .filter(|&v| v != sid && !self.slot_busy[v] && !self.slot_pages[v].is_empty())
+                    .min_by_key(|&v| self.slot_last_used[v]);
+                if let Some(v) = victim {
+                    let p = self.slot_pages[v].pop().unwrap();
+                    self.slot_pt_dirty[v] = true;
+                    let new_cap = self.slot_pages[v].len() * KV_PAGE_SIZE;
+                    self.slot_evicted_cap[v] = Some(
+                        self.slot_evicted_cap[v].map_or(new_cap, |old| old.min(new_cap)),
+                    );
+                    p
+                } else {
+                    return Err(format!(
+                        "unified KV pool exhausted: slot {} needs {} pages ({} total pages in pool)",
+                        sid, need_pages, self.total_pages
+                    ));
+                }
+            };
+            self.slot_pages[sid].push(phys);
+            self.slot_pt_dirty[sid] = true;
+        }
+        Ok(std::mem::replace(&mut self.slot_pt_dirty[sid], false))
+    }
+}
 
 pub struct StageProfiler {
     enabled: bool,
@@ -2037,6 +2714,7 @@ struct Kernels {
     gemm_q8_0_row1: *mut core::ffi::c_void,
     gemm_q8_0_b8: *mut core::ffi::c_void,
     gemm_bf16: *mut core::ffi::c_void,
+    gemm_bf16_b8: *mut core::ffi::c_void,
     gemm_f16: *mut core::ffi::c_void,
     gemm_f32: *mut core::ffi::c_void,
     gemm_f32_row1: *mut core::ffi::c_void,
@@ -2072,11 +2750,18 @@ struct Kernels {
     deltanet_step: *mut core::ffi::c_void,
     ssm_norm_gate: *mut core::ffi::c_void,
     qkv_prep_imrope_kv: *mut core::ffi::c_void,
-    gqa_flash_decode: *mut core::ffi::c_void,
+    qsa_write_raw: *mut core::ffi::c_void,
+    qsa_pool_blocks: *mut core::ffi::c_void,
+    qsa_q_norm_rope: *mut core::ffi::c_void,
+    qsa_score_pools: *mut core::ffi::c_void,
+    qsa_select_topk: *mut core::ffi::c_void,
+    gqa_paged_shared_decode: *mut core::ffi::c_void,
     gqa_splitk_reduce: *mut core::ffi::c_void,
     mtp_concat_eh: *mut core::ffi::c_void,
     argmax_stage1: *mut core::ffi::c_void,
     argmax_stage2: *mut core::ffi::c_void,
+    topk_stage1: *mut core::ffi::c_void,
+    topk_stage2: *mut core::ffi::c_void,
 }
 
 unsafe impl Send for Kernels {}
@@ -2113,7 +2798,7 @@ struct ScratchBufs {
     dn_core: *mut core::ffi::c_void,
     dn_norm: *mut core::ffi::c_void,
     dn_norm_q: *mut core::ffi::c_void,
-    // Full Attn
+    // Full Attn + QSA Lightning Indexer
     fa_qg: *mut core::ffi::c_void,
     fa_q: *mut core::ffi::c_void,
     fa_gate: *mut core::ffi::c_void,
@@ -2121,6 +2806,13 @@ struct ScratchBufs {
     fa_v: *mut core::ffi::c_void,
     fa_out: *mut core::ffi::c_void,
     fa_out_q: *mut core::ffi::c_void,
+    qsa_sel_pos: *mut core::ffi::c_void,
+    qsa_sel_len: *mut core::ffi::c_void,
+    qsa_k_raw: *mut core::ffi::c_void,
+    qsa_q: *mut core::ffi::c_void,
+    qsa_scores: *mut core::ffi::c_void,
+    qsa_score_stride: usize,
+    qsa_sel_stride: usize,
     fa_pm: *mut core::ffi::c_void,
     fa_pl: *mut core::ffi::c_void,
     fa_pa: *mut core::ffi::c_void,
@@ -2152,13 +2844,17 @@ struct ScratchBufs {
     mtp_eh_q: *mut core::ffi::c_void,
     mtp_res_hc: *mut core::ffi::c_void,
     h_batch_dev: *mut core::ffi::c_void, // [MAX_BATCH * hc_dim]
-    // Logits & argmax
+    // Logits, argmax & on-GPU Top-K
     logits: *mut core::ffi::c_void,
     logits_host: *mut core::ffi::c_void,
     argmax_pv: *mut core::ffi::c_void,
     argmax_pi: *mut core::ffi::c_void,
     argmax_out_host: *mut core::ffi::c_void,
     argmax_out_dev: *mut core::ffi::c_void,
+    topk_pv: *mut core::ffi::c_void,
+    topk_pi: *mut core::ffi::c_void,
+    topk_out_host: *mut core::ffi::c_void,
+    topk_out_dev: *mut core::ffi::c_void,
     draft_tok_dev: *mut core::ffi::c_void,
     draft_out_host: *mut core::ffi::c_void,
     draft_out_dev: *mut core::ffi::c_void,
@@ -2172,7 +2868,9 @@ pub struct RocmQwen4Plan {
     k: Kernels,
     weights: HashMap<String, GpuWeight>,
     owned_bufs: Vec<RocmBuffer>,
+    shared_layers: Vec<SharedLayerPool>,
     slots: Vec<GpuSlot>,
+    page_alloc: Mutex<PageAllocState>,
     snap_bufs: [*mut core::ffi::c_void; 2],
     snap_prefill_host: *mut core::ffi::c_void,
     prefill_snap: Mutex<Option<(usize, usize)>>,
@@ -2183,6 +2881,7 @@ pub struct RocmQwen4Plan {
     kv_is_q8: bool,
     slot_ctx: usize,
     hc_dim: usize,
+    mtp_p_min: f32,
     pub vram_used_bytes: u64,
     pub mapped_used_bytes: u64,
     prof: Mutex<StageProfiler>,
@@ -2193,12 +2892,15 @@ unsafe impl Send for RocmQwen4Plan {}
 unsafe impl Sync for RocmQwen4Plan {}
 
 impl RocmQwen4Plan {
+    #[allow(clippy::too_many_arguments)]
     pub fn try_build(
         rocm: &RocmBackend,
         gguf: &GgufModelFile,
         cfg: &ModelConfig,
         n_slots: usize,
         slot_ctx: usize,
+        total_ctx: usize,
+        unified_kv: bool,
         ctk: KvQuant,
         ctv: KvQuant,
         vram_reserve_mb: u64,
@@ -2227,6 +2929,7 @@ impl RocmQwen4Plan {
             gemm_q8_0_row1: get_k("q4_gemm_q8_0_row1")?,
             gemm_q8_0_b8: get_k("q4_gemm_q8_0_b8")?,
             gemm_bf16: get_k("q4_gemm_bf16")?,
+            gemm_bf16_b8: get_k("q4_gemm_bf16_b8")?,
             gemm_f16: get_k("q4_gemm_f16")?,
             gemm_f32: get_k("q4_gemm_f32")?,
             gemm_f32_row1: get_k("q4_gemm_f32_row1")?,
@@ -2262,49 +2965,122 @@ impl RocmQwen4Plan {
             deltanet_step: get_k("gated_deltanet_step_vgpr")?,
             ssm_norm_gate: get_k("ssm_norm_gate_k")?,
             qkv_prep_imrope_kv: get_k("qkv_prep_imrope_kv_k")?,
-            gqa_flash_decode: get_k("gqa_flash_decode_k")?,
+            qsa_write_raw: get_k("qsa_write_raw_k")?,
+            qsa_pool_blocks: get_k("qsa_pool_blocks_k")?,
+            qsa_q_norm_rope: get_k("qsa_q_norm_rope_k")?,
+            qsa_score_pools: get_k("qsa_score_pools_tiled_k")?,
+            qsa_select_topk: get_k("qsa_select_topk_k")?,
+            gqa_paged_shared_decode: get_k("gqa_paged_shared_decode_k")?,
             gqa_splitk_reduce: get_k("gqa_splitk_reduce_gate_k")?,
             mtp_concat_eh: get_k("mtp_concat_eh_k")?,
             argmax_stage1: get_k("argmax_stage1_k")?,
             argmax_stage2: get_k("argmax_stage2_k")?,
+            topk_stage1: get_k("topk_stage1_k")?,
+            topk_stage2: get_k("topk_stage2_k")?,
         };
 
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
-        let kv_is_q8 = ctk == KvQuant::Q8_0 && ctv == KvQuant::Q8_0;
+        let kv_is_q8 = ctk == KvQuant::Q8_0
+            && ctv == KvQuant::Q8_0
+            && cfg.head_dim >= 32
+            && cfg.head_dim % 32 == 0;
         let kv_dim = cfg.kv_dim();
         let kv_row_bytes = if kv_is_q8 {
-            cfg.n_kv_heads * (cfg.head_dim / 32) * 36
+            cfg.n_kv_heads * (cfg.head_dim / 32) * 34
         } else {
             kv_dim * 2
         };
 
-        // 1. Allocate GPU KV + recurrent states FIRST, plus ONE shared rollback snapshot pair across slots!
+        // 1. Allocate ONE unified paged KV + QSA pool across all slots (`-kvu` reclaims ~792 MiB VRAM!),
+        //    per-slot recurrent states, and ONE shared rollback snapshot pair!
+        let ns = n_slots.max(1);
+        let max_pages_per_slot = ((slot_ctx + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE).max(1);
+        let pool_tokens = if unified_kv {
+            total_ctx.max(slot_ctx)
+        } else {
+            max_pages_per_slot * KV_PAGE_SIZE * ns
+        };
+        let total_pages = ((pool_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE).max(1);
+        let pool_cap_tokens = total_pages * KV_PAGE_SIZE;
+
         let total_layers = cfg.n_layers + cfg.n_nextn_layers;
-        let mut slots = Vec::with_capacity(n_slots);
+        let mut shared_layers = Vec::with_capacity(total_layers);
         let mut state_bytes_total = 0u64;
+        let mut mapped_state_bytes = 0u64;
+        let idx_dim = cfg.idx_key_length.max(16);
+
+        for l in 0..total_layers {
+            let is_recr = l < cfg.n_layers && cfg.is_recurrent_layer(l);
+            if is_recr {
+                shared_layers.push(SharedLayerPool {
+                    k_pool_ptr: std::ptr::null_mut(),
+                    v_pool_ptr: std::ptr::null_mut(),
+                    idx_pool_ptr: std::ptr::null_mut(),
+                    idx_raw_host: std::ptr::null_mut(),
+                    idx_raw_dev: std::ptr::null_mut(),
+                    qsa_kpool: 0,
+                });
+                continue;
+            }
+            let k_bytes = pool_cap_tokens * kv_row_bytes;
+            let kp = rocm.raw_alloc_dev(k_bytes)?;
+            let vp = rocm.raw_alloc_dev(k_bytes)?;
+            unsafe {
+                let _ = rocm.raw_memset_async(kp, 0, k_bytes);
+                let _ = rocm.raw_memset_async(vp, 0, k_bytes);
+            }
+            state_bytes_total += (k_bytes * 2) as u64;
+
+            let raw_kpool = cfg.layer_qsa_kpool(l);
+            let has_idx_tensors = gguf.tensors.contains_key(&format!("blk.{}.indexer.k_proj.weight", l))
+                && gguf.tensors.contains_key(&format!("blk.{}.indexer.q_proj.weight", l));
+            let qsa_kpool = if raw_kpool >= 2
+                && KV_PAGE_SIZE % raw_kpool == 0
+                && has_idx_tensors
+                && cfg.idx_key_length <= 256
+                && cfg.idx_head_count * cfg.idx_key_length <= 512
+            {
+                raw_kpool
+            } else {
+                0
+            };
+            let (idx_pool_ptr, idx_raw_host, idx_raw_dev) = if qsa_kpool > 0 {
+                let pool_blks = total_pages * (KV_PAGE_SIZE / qsa_kpool);
+                let ip_bytes = pool_blks * idx_dim * 2;
+                let ip = rocm.raw_alloc_dev(ip_bytes)?;
+                unsafe { let _ = rocm.raw_memset_async(ip, 0, ip_bytes); }
+                state_bytes_total += ip_bytes as u64;
+
+                let ir_bytes = pool_cap_tokens * idx_dim * 2;
+                let (ir_h, ir_d) = rocm.raw_alloc_mapped(ir_bytes)?;
+                unsafe { std::ptr::write_bytes(ir_h as *mut u8, 0, ir_bytes); }
+                mapped_state_bytes += ir_bytes as u64;
+                (ip, ir_h, ir_d)
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            shared_layers.push(SharedLayerPool {
+                k_pool_ptr: kp,
+                v_pool_ptr: vp,
+                idx_pool_ptr,
+                idx_raw_host,
+                idx_raw_dev,
+                qsa_kpool,
+            });
+        }
+
+        let mut slots = Vec::with_capacity(ns);
         let mut shared_snap_total = 0usize;
-        for _ in 0..n_slots {
+        let pt_bytes = (max_pages_per_slot * 4).max(16);
+        for _ in 0..ns {
             let mut layers_gpu = Vec::with_capacity(total_layers);
             let mut snap_total = 0usize;
             for l in 0..total_layers {
                 let is_recr = l < cfg.n_layers && cfg.is_recurrent_layer(l);
                 let has_ple = l < cfg.n_layers
                     && (cfg.is_ple_layer(l) || gguf.tensors.contains_key(&format!("blk.{}.ple_key.weight", l)));
-                let k_bytes = if is_recr { 0 } else { slot_ctx * kv_row_bytes };
-                let (k_ptr, v_ptr) = if k_bytes > 0 {
-                    let kp = rocm.raw_alloc_dev(k_bytes)?;
-                    let vp = rocm.raw_alloc_dev(k_bytes)?;
-                    unsafe {
-                        let _ = rocm.raw_memset_async(kp, 0, k_bytes);
-                        let _ = rocm.raw_memset_async(vp, 0, k_bytes);
-                    }
-                    state_bytes_total += (k_bytes * 2) as u64;
-                    (kp, vp)
-                } else {
-                    (std::ptr::null_mut(), std::ptr::null_mut())
-                };
                 let ssm_bytes = if is_recr { cfg.ssm_state_len() * 4 } else { 0 };
                 let conv_bytes = if is_recr { cfg.conv_state_len() * 4 } else { 0 };
                 let ple_conv_bytes = if has_ple { cfg.ple_conv_len() * 4 } else { 0 };
@@ -2333,16 +3109,24 @@ impl RocmQwen4Plan {
                 let snap_ple_off = snap_total;
                 snap_total += ple_conv_bytes;
                 layers_gpu.push(LayerKvGpu {
-                    k_ptr, v_ptr, ssm_ptr, ssm_bytes, conv_ptr, conv_bytes,
+                    ssm_ptr, ssm_bytes, conv_ptr, conv_bytes,
                     ple_conv_ptr, ple_conv_bytes, snap_ssm_off, snap_conv_off, snap_ple_off,
                 });
             }
             shared_snap_total = shared_snap_total.max(snap_total);
             let h_trunk_ptr = rocm.raw_alloc_dev(hc_dim * 4)?;
-            state_bytes_total += (hc_dim * 4) as u64;
+            let (pt_host, _) = rocm.raw_alloc_mapped(pt_bytes)?;
+            let pt_dev = rocm.raw_alloc_dev(pt_bytes)?;
+            unsafe {
+                std::ptr::write_bytes(pt_host as *mut u8, 0, pt_bytes);
+                let _ = rocm.raw_memset_async(pt_dev, 0, pt_bytes);
+            }
+            state_bytes_total += (hc_dim * 4 + pt_bytes) as u64;
             slots.push(GpuSlot {
                 layers: layers_gpu,
                 h_trunk_ptr,
+                pt_host,
+                pt_dev,
             });
         }
         let snap0 = if shared_snap_total > 0 {
@@ -2385,10 +3169,32 @@ impl RocmQwen4Plan {
         let b_down = align256(mb * top_k * d * 4);
         let b_sh = align256(mb * max_ff * 4);
         let b_mtp_eh = align256(mb * d * 2 * hc * 4);
+
+        let min_kpool = shared_layers
+            .iter()
+            .filter_map(|lp| if lp.qsa_kpool > 0 { Some(lp.qsa_kpool) } else { None })
+            .min()
+            .unwrap_or(4);
+        let qsa_score_stride = ((slot_ctx + min_kpool - 1) / min_kpool).max(16);
+        let qsa_sel_stride = (cfg.idx_top_k + min_kpool + 8).max(32);
+        let idx_heads = cfg.idx_head_count.max(1);
+        let b_qsa_sel = align256(mb * qsa_sel_stride * 4);
+        let b_qsa_len = align256(mb * 4);
+        let b_qsa_k = align256(mb * idx_dim * 4);
+        let b_qsa_q = align256(mb * idx_heads * idx_dim * 4);
+        let b_qsa_scores = align256(mb * qsa_score_stride * 4);
+        let max_sk_slots = (MAX_LOGIT_B * MAX_SPLIT_K).max(mb * PREFILL_SPLIT_K);
+        let b_sk_m = align256(max_sk_slots * cfg.n_heads * 4);
+        let b_sk_a = align256(max_sk_slots * cfg.n_heads * cfg.head_dim * 4);
+
         let hc_need = 2 * b_hc;
         let ple_need = 4 * b_hc + b_d;
         let dn_need = b_max_q + b_conv + 2 * b_v;
-        let fa_need = 5 * b_q + 2 * b_kv;
+        let fa_base = 5 * b_q + 2 * b_kv;
+        let fa_union_off = fa_base + b_qsa_sel + b_qsa_len;
+        let qsa_union = b_qsa_k + b_qsa_q + b_qsa_scores;
+        let sk_union = 2 * b_sk_m + b_sk_a;
+        let fa_need = fa_union_off + qsa_union.max(sk_union);
         let moe_need = b_moe_h + b_down + 3 * b_sh + b_d;
         let mtp_need = 2 * b_hc + b_mtp_eh;
         let arena_bytes = hc_need.max(ple_need).max(dn_need).max(fa_need).max(moe_need).max(mtp_need);
@@ -2406,6 +3212,7 @@ impl RocmQwen4Plan {
         let (ple_emb_host, ple_emb_mapped_dev) = rocm.raw_alloc_mapped(mb * ple_in_dim.max(16) * 4)?;
         let (logits_host, _) = rocm.raw_alloc_mapped(MAX_LOGIT_B * cfg.vocab_size * 4)?;
         let (argmax_out_host, argmax_out_dev) = rocm.raw_alloc_mapped(mb * 4)?;
+        let (topk_out_host, topk_out_dev) = rocm.raw_alloc_mapped(MAX_LOGIT_B * MAX_GPU_TOPK * std::mem::size_of::<TopKPair>())?;
         let (draft_out_host, draft_out_dev) = rocm.raw_alloc_mapped(4 * 4)?;
         let sc = ScratchBufs {
             emb: alloc_f(mb * d)?,
@@ -2444,9 +3251,16 @@ impl RocmQwen4Plan {
             fa_v: at(arena, 4 * b_q + b_kv),
             fa_out: at(arena, 4 * b_q + 2 * b_kv),
             fa_out_q: q_arena,
-            fa_pm: alloc_f(MAX_LOGIT_B * cfg.n_heads * MAX_SPLIT_K)?,
-            fa_pl: alloc_f(MAX_LOGIT_B * cfg.n_heads * MAX_SPLIT_K)?,
-            fa_pa: alloc_f(MAX_LOGIT_B * cfg.n_heads * MAX_SPLIT_K * cfg.head_dim)?,
+            qsa_sel_pos: at(arena, fa_base),
+            qsa_sel_len: at(arena, fa_base + b_qsa_sel),
+            qsa_k_raw: at(arena, fa_union_off),
+            qsa_q: at(arena, fa_union_off + b_qsa_k),
+            qsa_scores: at(arena, fa_union_off + b_qsa_k + b_qsa_q),
+            qsa_score_stride,
+            qsa_sel_stride,
+            fa_pm: at(arena, fa_union_off),
+            fa_pl: at(arena, fa_union_off + b_sk_m),
+            fa_pa: at(arena, fa_union_off + 2 * b_sk_m),
             router: alloc_f(mb * cfg.n_experts.max(4))?,
             exp_ids: rocm.raw_alloc_dev(mb * top_k * 4)?,
             exp_w: alloc_f(mb * top_k)?,
@@ -2475,6 +3289,9 @@ impl RocmQwen4Plan {
             argmax_pv: alloc_f(MAX_LOGIT_B * 256)?,
             argmax_pi: rocm.raw_alloc_dev(MAX_LOGIT_B * 256 * 4)?,
             argmax_out_host, argmax_out_dev,
+            topk_pv: alloc_f(MAX_LOGIT_B * MAX_TOPK_BLOCKS * MAX_GPU_TOPK)?,
+            topk_pi: rocm.raw_alloc_dev(MAX_LOGIT_B * MAX_TOPK_BLOCKS * MAX_GPU_TOPK * 4)?,
+            topk_out_host, topk_out_dev,
             draft_tok_dev: rocm.raw_alloc_dev(16)?,
             draft_out_host, draft_out_dev,
         };
@@ -2495,7 +3312,7 @@ impl RocmQwen4Plan {
         let mut weights = HashMap::with_capacity(names.len());
         let mut owned_bufs = Vec::with_capacity(names.len());
         let mut vram_used_bytes = state_bytes_total;
-        let mut mapped_used_bytes = 0u64;
+        let mut mapped_used_bytes = mapped_state_bytes;
         let mut vram_moe_set = std::collections::HashSet::new();
         let mut pcie_moe_set = std::collections::HashSet::new();
 
@@ -2537,20 +3354,31 @@ impl RocmQwen4Plan {
 
         let ev_a = rocm.raw_event_create();
         let ev_b = rocm.raw_event_create();
+        let qsa_layers = shared_layers.iter().filter(|lp| lp.qsa_kpool > 0).count();
+        let mtp_p_min = std::env::var("FERRUM_MTP_PMIN")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
         eprintln!(
-            "ferrum-rocm-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, moe_layers={} vram / {} pcie, kv={})",
+            "ferrum-rocm-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
             vram_used_bytes as f64 / (1024.0 * 1024.0),
             mapped_used_bytes as f64 / (1024.0 * 1024.0),
             vram_moe_set.len(),
             pcie_moe_set.len(),
-            if kv_is_q8 { "q8_0" } else { "f16" }
+            if kv_is_q8 { "q8_0" } else { "f16" },
+            total_pages,
+            KV_PAGE_SIZE,
+            qsa_layers,
         );
 
         let plan = Self {
-            module, k, weights, owned_bufs, slots, snap_bufs, snap_prefill_host,
+            module, k, weights, owned_bufs, shared_layers, slots,
+            page_alloc: Mutex::new(PageAllocState::new(ns, total_pages, max_pages_per_slot)),
+            snap_bufs, snap_prefill_host,
             prefill_snap: Mutex::new(None),
             snap_total_bytes: shared_snap_total, sc, ev_a, ev_b, kv_is_q8,
-            slot_ctx, hc_dim,
+            slot_ctx, hc_dim, mtp_p_min,
             vram_used_bytes, mapped_used_bytes,
             prof: Mutex::new(StageProfiler::new()),
             mu: Mutex::new(()),
@@ -2560,15 +3388,41 @@ impl RocmQwen4Plan {
         if plan.vram_used_bytes > 512 * 1024 * 1024 {
             let emb0 = vec![0.0f32; d];
             let ple0 = vec![0.0f32; ple_in_dim];
-            let _ = plan.forward_trunk_batch(rocm, cfg, 0, 0, 1, &emb0, &ple0, -1, -1, false, false, true, false, true);
+            let _ = plan.forward_trunk_batch(rocm, cfg, 0, 0, 1, &emb0, &ple0, -1, -1, false, LogitMode::Argmax, true, false, true);
             plan.reset_slot_state(rocm, 0);
         }
         Ok(plan)
     }
 
+    pub fn take_evicted_caps(&self) -> Vec<(usize, usize)> {
+        self.page_alloc.lock().unwrap().take_evicted_caps()
+    }
+
+    pub fn on_slot_acquired(&self, sid: usize, reuse_tokens: usize) {
+        self.page_alloc.lock().unwrap().on_slot_acquired(sid, reuse_tokens);
+    }
+
+    pub fn on_slot_released(&self, sid: usize) {
+        self.page_alloc.lock().unwrap().on_slot_released(sid);
+    }
+
+    unsafe fn ensure_and_sync_slot_pt(&self, rocm: &RocmBackend, sid: usize, needed_tokens: usize) -> Result<(), String> {
+        let sl = &self.slots[sid];
+        let mut pa = self.page_alloc.lock().unwrap();
+        let dirty = pa.ensure_pages(sid, needed_tokens)?;
+        if dirty && !pa.slot_pages[sid].is_empty() {
+            let pages = &pa.slot_pages[sid];
+            std::ptr::copy_nonoverlapping(pages.as_ptr(), sl.pt_host as *mut i32, pages.len());
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            let _ = rocm.raw_h2d_async(sl.pt_dev, sl.pt_host, pages.len() * 4);
+        }
+        Ok(())
+    }
+
     pub fn reset_slot_state(&self, rocm: &RocmBackend, sid: usize) {
         let Some(sl) = self.slots.get(sid) else { return };
         let _g = self.mu.lock().unwrap();
+        self.page_alloc.lock().unwrap().release_all_slot_pages(sid);
         rocm.set_device_active();
         unsafe {
             for l in &sl.layers {
@@ -2809,7 +3663,13 @@ impl RocmQwen4Plan {
                     (self.k.gemm_q8_0, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 }
             }
-            GgmlType::BF16 => (self.k.gemm_bf16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32),
+            GgmlType::BF16 => {
+                if use_b8 {
+                    (self.k.gemm_bf16_b8, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                } else {
+                    (self.k.gemm_bf16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                }
+            }
             GgmlType::F16 => (self.k.gemm_f16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32),
             _ => {
                 if !use_b8 && w.rows <= 320 {
@@ -2995,16 +3855,22 @@ impl RocmQwen4Plan {
         let _ = rocm.raw_launch(self.k.hc_combine, ((cfg.n_embd as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn launch_full_attn_layer(
         &self,
         rocm: &RocmBackend,
         cfg: &ModelConfig,
+        layer_idx: usize,
         pre: &str,
-        lkv: &LayerKvGpu,
+        pt_dev: *mut core::ffi::c_void,
         pos0: usize,
         b_cnt: usize,
         kv_only: bool,
     ) {
+        let slp = &self.shared_layers[layer_idx];
+        if slp.k_pool_ptr.is_null() {
+            return;
+        }
         let Some(&wk) = self.weights.get(&format!("{}.attn_k.weight", pre)) else { return };
         let Some(&wv) = self.weights.get(&format!("{}.attn_v.weight", pre)) else { return };
         let q_dim = cfg.n_heads * cfg.head_dim;
@@ -3026,10 +3892,11 @@ impl RocmQwen4Plan {
             let mut vi = self.sc.fa_v;
             let mut qnp = qnw;
             let mut knp = knw;
+            let mut ptp = pt_dev;
             let mut qo = self.sc.fa_q;
             let mut go = self.sc.fa_gate;
-            let mut kc = lkv.k_ptr;
-            let mut vc = lkv.v_ptr;
+            let mut kc = slp.k_pool_ptr;
+            let mut vc = slp.v_pool_ptr;
             let mut nh = cfg.n_heads as i32;
             let mut nkv = cfg.n_kv_heads as i32;
             let mut hd = cfg.head_dim as i32;
@@ -3041,9 +3908,9 @@ impl RocmQwen4Plan {
             let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
             let mut qhg = q_has_gate;
             let mut kvo = if kv_only { 1i32 } else { 0i32 };
-            let mut ps: [*mut core::ffi::c_void; 20] = [
+            let mut ps: [*mut core::ffi::c_void; 21] = [
                 &mut qg as *mut _ as *mut _, &mut ki as *mut _ as *mut _, &mut vi as *mut _ as *mut _,
-                &mut qnp as *mut _ as *mut _, &mut knp as *mut _ as *mut _,
+                &mut qnp as *mut _ as *mut _, &mut knp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
                 &mut qo as *mut _ as *mut _, &mut go as *mut _ as *mut _,
                 &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
                 &mut nh as *mut _ as *mut _, &mut nkv as *mut _ as *mut _, &mut hd as *mut _ as *mut _,
@@ -3054,23 +3921,170 @@ impl RocmQwen4Plan {
             let gx = if kv_only { 2 * cfg.n_kv_heads } else { cfg.n_heads + 2 * cfg.n_kv_heads } as u32;
             let _ = rocm.raw_launch(self.k.qkv_prep_imrope_kv, gx, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
+
+        // QSA Lightning Indexer Step 1: project `index_k`, store raw key, and pool completed 4-token blocks
+        // (runs even when `kv_only == true` so `blk.40` MTP prefill/refresh populates `idx_pool_ptr`!).
+        let kpool = slp.qsa_kpool;
+        if kpool > 0 {
+            if let Some(&wk_idx) = self.weights.get(&format!("{}.indexer.k_proj.weight", pre)) {
+                let idx_dim = cfg.idx_key_length;
+                self.launch_gemm(rocm, wk_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_k_raw, b_cnt, idx_dim);
+                {
+                    let mut kr = self.sc.qsa_k_raw;
+                    let mut ptp = pt_dev;
+                    let mut irp = slp.idx_raw_dev;
+                    let mut idi = idx_dim as i32;
+                    let mut p0 = pos0 as i32;
+                    let mut bc = b_cnt as i32;
+                    let mut ps: [*mut core::ffi::c_void; 6] = [
+                        &mut kr as *mut _ as *mut _, &mut ptp as *mut _ as *mut _, &mut irp as *mut _ as *mut _,
+                        &mut idi as *mut _ as *mut _, &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(self.k.qsa_write_raw, ((idx_dim as u32) + 127) / 128, b_cnt as u32, 1, 128, 1, 1, 0, &mut ps);
+                }
+                let blk_start = pos0 / kpool;
+                let blk_end = (pos0 + b_cnt) / kpool;
+                let n_complete = blk_end.saturating_sub(blk_start);
+                if n_complete > 0 {
+                    let knw_idx = self.weights.get(&format!("{}.indexer.k_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+                    let mut kr = self.sc.qsa_k_raw;
+                    let mut irp = slp.idx_raw_dev;
+                    let mut knp = knw_idx;
+                    let mut ptp = pt_dev;
+                    let mut ipp = slp.idx_pool_ptr;
+                    let mut idi = idx_dim as i32;
+                    let mut rd = cfg.rope_dim as i32;
+                    let mut fb = cfg.rope_freq_base;
+                    let mut ep = cfg.rms_eps;
+                    let mut kpi = kpool as i32;
+                    let mut p0 = pos0 as i32;
+                    let mut bc = b_cnt as i32;
+                    let mut bs = blk_start as i32;
+                    let mut nc = n_complete as i32;
+                    let mut ps: [*mut core::ffi::c_void; 14] = [
+                        &mut kr as *mut _ as *mut _, &mut irp as *mut _ as *mut _, &mut knp as *mut _ as *mut _,
+                        &mut ptp as *mut _ as *mut _, &mut ipp as *mut _ as *mut _,
+                        &mut idi as *mut _ as *mut _, &mut rd as *mut _ as *mut _,
+                        &mut fb as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
+                        &mut kpi as *mut _ as *mut _, &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                        &mut bs as *mut _ as *mut _, &mut nc as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(self.k.qsa_pool_blocks, n_complete as u32, 1, 1, 32, 1, 1, 0, &mut ps);
+                }
+            }
+        }
+
         if kv_only {
             return;
         }
         let Some(&wo) = self.weights.get(&format!("{}.attn_output.weight", pre)) else { return };
+
+        // QSA Lightning Indexer Step 2: when `pos0 + b_cnt >= idx_top_k + kpool`, select top-512 blocks (`<= 2051` tokens)!
         let max_pos = pos0 + b_cnt;
-        let split_k = if max_pos >= 512 && b_cnt <= 4 {
-            16usize
-        } else if max_pos >= 256 && b_cnt <= 4 {
-            8usize
+        let mut use_qsa_sel = false;
+        if kpool > 0 && max_pos >= cfg.idx_top_k + kpool {
+            if let Some(&wq_idx) = self.weights.get(&format!("{}.indexer.q_proj.weight", pre)) {
+                let idx_heads = cfg.idx_head_count;
+                let idx_dim = cfg.idx_key_length;
+                self.launch_gemm(rocm, wq_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_q, b_cnt, idx_heads * idx_dim);
+                let qnw_idx = self.weights.get(&format!("{}.indexer.q_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+                {
+                    let mut qp = self.sc.qsa_q;
+                    let mut qnp = qnw_idx;
+                    let mut ihi = idx_heads as i32;
+                    let mut idi = idx_dim as i32;
+                    let mut rd = cfg.rope_dim as i32;
+                    let mut fb = cfg.rope_freq_base;
+                    let mut ep = cfg.rms_eps;
+                    let mut p0 = pos0 as i32;
+                    let mut bc = b_cnt as i32;
+                    let mut ps: [*mut core::ffi::c_void; 9] = [
+                        &mut qp as *mut _ as *mut _, &mut qnp as *mut _ as *mut _,
+                        &mut ihi as *mut _ as *mut _, &mut idi as *mut _ as *mut _, &mut rd as *mut _ as *mut _,
+                        &mut fb as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
+                        &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(self.k.qsa_q_norm_rope, idx_heads as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+                }
+                let max_vis_pools = max_pos / kpool;
+                {
+                    let mut qp = self.sc.qsa_q;
+                    let mut ipp = slp.idx_pool_ptr;
+                    let mut ptp = pt_dev;
+                    let mut scp = self.sc.qsa_scores;
+                    let mut ihi = idx_heads as i32;
+                    let mut idi = idx_dim as i32;
+                    let mut kpi = kpool as i32;
+                    let mut p0 = pos0 as i32;
+                    let mut bc = b_cnt as i32;
+                    let mut mvp = max_vis_pools as i32;
+                    let mut sst = self.sc.qsa_score_stride as i32;
+                    let mut ps: [*mut core::ffi::c_void; 11] = [
+                        &mut qp as *mut _ as *mut _, &mut ipp as *mut _ as *mut _,
+                        &mut ptp as *mut _ as *mut _, &mut scp as *mut _ as *mut _,
+                        &mut ihi as *mut _ as *mut _, &mut idi as *mut _ as *mut _, &mut kpi as *mut _ as *mut _,
+                        &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                        &mut mvp as *mut _ as *mut _, &mut sst as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(
+                        self.k.qsa_score_pools,
+                        ((max_vis_pools as u32) + 3) / 4,
+                        ((b_cnt as u32) + 7) / 8,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        &mut ps,
+                    );
+                }
+                {
+                    let mut scp = self.sc.qsa_scores;
+                    let mut spp = self.sc.qsa_sel_pos;
+                    let mut slp_out = self.sc.qsa_sel_len;
+                    let mut kpi = kpool as i32;
+                    let mut tk = cfg.idx_top_k as i32;
+                    let mut p0 = pos0 as i32;
+                    let mut bc = b_cnt as i32;
+                    let mut sst = self.sc.qsa_score_stride as i32;
+                    let mut sel_st = self.sc.qsa_sel_stride as i32;
+                    let mut ps: [*mut core::ffi::c_void; 9] = [
+                        &mut scp as *mut _ as *mut _, &mut spp as *mut _ as *mut _, &mut slp_out as *mut _ as *mut _,
+                        &mut kpi as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
+                        &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                        &mut sst as *mut _ as *mut _, &mut sel_st as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(self.k.qsa_select_topk, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+                }
+                use_qsa_sel = true;
+            }
+        }
+
+        let eff_attend = if use_qsa_sel { cfg.idx_top_k + kpool } else { max_pos };
+        let split_k = if b_cnt <= 4 {
+            if eff_attend >= 512 {
+                16usize
+            } else if eff_attend >= 256 {
+                8usize
+            } else {
+                1usize
+            }
+        } else if eff_attend >= 256 {
+            PREFILL_SPLIT_K
         } else {
             1usize
         };
+        let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
+        let g_tile = group.min(16);
+        let n_gtiles = (group + g_tile - 1) / g_tile;
         {
             let mut qp = self.sc.fa_q;
-            let mut kc = lkv.k_ptr;
-            let mut vc = lkv.v_ptr;
+            let mut kc = slp.k_pool_ptr;
+            let mut vc = slp.v_pool_ptr;
             let mut gp = self.sc.fa_gate;
+            let mut ptp = pt_dev;
+            let mut spp = if use_qsa_sel { self.sc.qsa_sel_pos } else { std::ptr::null_mut() };
+            let mut slen = if use_qsa_sel { self.sc.qsa_sel_len } else { std::ptr::null_mut() };
             let mut pm = self.sc.fa_pm;
             let mut pl = self.sc.fa_pl;
             let mut pa = self.sc.fa_pa;
@@ -3081,14 +4095,28 @@ impl RocmQwen4Plan {
             let mut p0 = pos0 as i32;
             let mut ski = split_k as i32;
             let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
-            let mut ps: [*mut core::ffi::c_void; 14] = [
+            let mut sel_st = self.sc.qsa_sel_stride as i32;
+            let mut ps: [*mut core::ffi::c_void; 18] = [
                 &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
-                &mut gp as *mut _ as *mut _, &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _,
+                &mut gp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
+                &mut spp as *mut _ as *mut _, &mut slen as *mut _ as *mut _,
+                &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _,
                 &mut pa as *mut _ as *mut _, &mut od as *mut _ as *mut _,
                 &mut nh as *mut _ as *mut _, &mut nkv as *mut _ as *mut _, &mut hd as *mut _ as *mut _,
                 &mut p0 as *mut _ as *mut _, &mut ski as *mut _ as *mut _, &mut q8f as *mut _ as *mut _,
+                &mut sel_st as *mut _ as *mut _,
             ];
-            let _ = rocm.raw_launch(self.k.gqa_flash_decode, cfg.n_heads as u32, split_k as u32, b_cnt as u32, 32, 1, 1, 0, &mut ps);
+            let _ = rocm.raw_launch(
+                self.k.gqa_paged_shared_decode,
+                (cfg.n_kv_heads * n_gtiles) as u32,
+                split_k as u32,
+                b_cnt as u32,
+                (g_tile * 32) as u32,
+                1,
+                1,
+                0,
+                &mut ps,
+            );
         }
         if split_k > 1 {
             let mut pm = self.sc.fa_pm;
@@ -3475,10 +4503,55 @@ impl RocmQwen4Plan {
         }
     }
 
+    unsafe fn launch_topk(
+        &self,
+        rocm: &RocmBackend,
+        vocab: usize,
+        b_cnt: usize,
+        k: usize,
+        out_dev: *mut core::ffi::c_void,
+    ) -> Option<usize> {
+        let n_blk = (vocab + TOPK_CHUNK_SZ - 1) / TOPK_CHUNK_SZ;
+        if k == 0 || k > MAX_GPU_TOPK || n_blk == 0 || n_blk > MAX_TOPK_BLOCKS || b_cnt > MAX_LOGIT_B {
+            return None;
+        }
+        let k_eff = k.min(vocab);
+        let total_cands = n_blk * k_eff;
+        {
+            let mut lp = self.sc.logits;
+            let mut pv = self.sc.topk_pv;
+            let mut pi = self.sc.topk_pi;
+            let mut vi = vocab as i32;
+            let mut csz = TOPK_CHUNK_SZ as i32;
+            let mut nbi = n_blk as i32;
+            let mut ki = k_eff as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
+                &mut lp as *mut _ as *mut _, &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                &mut vi as *mut _ as *mut _, &mut csz as *mut _ as *mut _, &mut nbi as *mut _ as *mut _,
+                &mut ki as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.topk_stage1, n_blk as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+        }
+        {
+            let mut pv = self.sc.topk_pv;
+            let mut pi = self.sc.topk_pi;
+            let mut op = out_dev;
+            let mut tc = total_cands as i32;
+            let mut ki = k_eff as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _, &mut op as *mut _ as *mut _,
+                &mut tc as *mut _ as *mut _, &mut ki as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.topk_stage2, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+        }
+        Some(k_eff)
+    }
+
     /// Execute a trunk batch `[0..b_cnt)` starting at `pos0` inside `slot_id`.
     /// `emb_batch`: `[b_cnt * n_embd]`, `ple_batch`: `[b_cnt * ple_in_dim]` (empty if no PLE layer).
-    /// Returns either `argmax_ids[0..b_cnt]` (when `want_logits == false`, 4*B bytes sync!)
-    /// OR full `logits[b_cnt * vocab]` (only last token when `last_logit_only`).
+    /// Supports 1-sync `LogitMode::Argmax` (12B), `LogitMode::TopK(k)` (480B), and `LogitMode::Full`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_trunk_batch(
         &self,
@@ -3492,11 +4565,11 @@ impl RocmQwen4Plan {
         snap0_b: i32,
         snap1_b: i32,
         copy_snap0_to_host: bool,
-        need_logits: bool,
+        logit_mode: LogitMode,
         last_logit_only: bool,
         record_h_batch: bool,
         sync_now: bool,
-    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+    ) -> Result<TrunkBatchOut, String> {
         if b_cnt == 0 || b_cnt > MAX_BATCH || pos0 + b_cnt > self.slot_ctx {
             return Err(format!("invalid batch b_cnt={} pos0={} ctx={}", b_cnt, pos0, self.slot_ctx));
         }
@@ -3508,6 +4581,7 @@ impl RocmQwen4Plan {
         let hc_dim = d * hc;
 
         unsafe {
+            self.ensure_and_sync_slot_pt(rocm, slot_id, pos0 + b_cnt)?;
             std::ptr::copy_nonoverlapping(emb_batch.as_ptr(), self.sc.emb_host as *mut f32, b_cnt * d);
             if !ple_batch.is_empty() {
                 std::ptr::copy_nonoverlapping(ple_batch.as_ptr(), self.sc.ple_emb_host as *mut f32, ple_batch.len());
@@ -3611,7 +4685,7 @@ impl RocmQwen4Plan {
                 let is_recr = cfg.is_recurrent_layer(l);
                 if !is_recr {
                     let pt = self.prof_start(rocm);
-                    self.launch_full_attn_layer(rocm, cfg, &pre, lkv, pos0, b_cnt, false);
+                    self.launch_full_attn_layer(rocm, cfg, l, &pre, sl.pt_dev, pos0, b_cnt, false);
                     self.prof_end(rocm, pt, 3);
                 } else {
                     let pt = self.prof_start(rocm);
@@ -3653,8 +4727,8 @@ impl RocmQwen4Plan {
             }
 
             // Output head (only if requested)
-            if !sync_now {
-                return Ok((Vec::new(), Vec::new()));
+            if !sync_now || logit_mode == LogitMode::None {
+                return Ok(TrunkBatchOut::default());
             }
             let p_lm = self.prof_start(rocm);
             let res_head_src = if last_logit_only && b_cnt > 1 {
@@ -3671,31 +4745,58 @@ impl RocmQwen4Plan {
             if let Some(&wout) = self.weights.get("output.weight") {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
             }
-            if !need_logits {
-                self.launch_argmax(rocm, cfg.vocab_size, head_b, self.sc.argmax_out_dev);
-            }
+            let eff_mode = match logit_mode {
+                LogitMode::None => LogitMode::None,
+                LogitMode::Argmax => {
+                    self.launch_argmax(rocm, cfg.vocab_size, head_b, self.sc.argmax_out_dev);
+                    LogitMode::Argmax
+                }
+                LogitMode::TopK(req_k) => {
+                    if let Some(k_eff) = self.launch_topk(rocm, cfg.vocab_size, head_b, req_k, self.sc.topk_out_dev) {
+                        LogitMode::TopK(k_eff)
+                    } else {
+                        let _ = rocm.raw_d2h_async(self.sc.logits_host, self.sc.logits, head_b * cfg.vocab_size * 4);
+                        LogitMode::Full
+                    }
+                }
+                LogitMode::Full => {
+                    let _ = rocm.raw_d2h_async(self.sc.logits_host, self.sc.logits, head_b * cfg.vocab_size * 4);
+                    LogitMode::Full
+                }
+            };
             self.prof_end(rocm, p_lm, 6);
             self.prof.lock().unwrap().calls += 1;
 
             rocm.raw_stream_sync()?;
-            if need_logits {
-                let n_el = head_b * cfg.vocab_size;
-                let _ = rocm.raw_d2h_async(self.sc.logits_host, self.sc.logits, n_el * 4);
-                rocm.raw_stream_sync()?;
-                let mut logits = vec![0.0f32; n_el];
-                std::ptr::copy_nonoverlapping(self.sc.logits_host as *const f32, logits.as_mut_ptr(), n_el);
-                Ok((Vec::new(), logits))
-            } else {
-                let mut ids = vec![0u32; head_b];
-                std::ptr::copy_nonoverlapping(self.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), head_b);
-                Ok((ids, Vec::new()))
+            match eff_mode {
+                LogitMode::None => Ok(TrunkBatchOut::default()),
+                LogitMode::Argmax => {
+                    let mut ids = vec![0u32; head_b];
+                    std::ptr::copy_nonoverlapping(self.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), head_b);
+                    Ok(TrunkBatchOut { argmax_ids: ids, topk: Vec::new(), logits: Vec::new() })
+                }
+                LogitMode::TopK(k_eff) => {
+                    let total_pairs = head_b * k_eff;
+                    let src = std::slice::from_raw_parts(self.sc.topk_out_host as *const TopKPair, total_pairs);
+                    let mut topk = Vec::with_capacity(head_b);
+                    for b in 0..head_b {
+                        let row = &src[b * k_eff..(b + 1) * k_eff];
+                        topk.push(row.iter().map(|p| (p.id, p.val)).collect());
+                    }
+                    Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk, logits: Vec::new() })
+                }
+                LogitMode::Full => {
+                    let n_el = head_b * cfg.vocab_size;
+                    let mut logits = vec![0.0f32; n_el];
+                    std::ptr::copy_nonoverlapping(self.sc.logits_host as *const f32, logits.as_mut_ptr(), n_el);
+                    Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: Vec::new(), logits })
+                }
             }
         }
     }
 
     /// Run `blk.40` (MTP `nextn`) on 1+ queued `(emb, h_trunk, pos)` entries (e.g. KV refresh)
-    /// and optionally chain `n_draft` (1 or 2) greedy draft tokens **100% on GPU with zero
-    /// intermediate host syncs**!
+    /// and chain `n_draft` (1 or 2) greedy draft tokens on GPU!
     #[allow(clippy::too_many_arguments)]
     pub fn mtp_refresh_and_draft(
         &self,
@@ -3720,15 +4821,19 @@ impl RocmQwen4Plan {
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         let sl = &self.slots[slot_id];
-        let lkv = &sl.layers[mtp_l];
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
 
         let p_mtp = self.prof_start(rocm);
         unsafe {
-            // Optional KV refresh for previously accepted tokens (overwrites tentative h_mtp_0!)
             let r_cnt = refresh_h_idx.len();
+            let max_mtp_tok = (if r_cnt > 0 { refresh_pos0 + r_cnt } else { 0 })
+                .max(cur_pos + n_draft.min(2))
+                .min(self.slot_ctx);
+            self.ensure_and_sync_slot_pt(rocm, slot_id, max_mtp_tok)?;
+
+            // Optional KV refresh for previously accepted tokens (overwrites tentative h_mtp_0!)
             if r_cnt > 0 && refresh_embs.len() == r_cnt * d && refresh_pos0 + r_cnt <= self.slot_ctx {
                 std::ptr::copy_nonoverlapping(refresh_embs.as_ptr(), self.sc.emb_host as *mut f32, r_cnt * d);
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -3738,17 +4843,37 @@ impl RocmQwen4Plan {
                     let src = (self.sc.h_batch_dev as *const u8).add(hi * hc_dim * 4) as *const _;
                     let _ = rocm.raw_d2d_async(dst, src, hc_dim * 4);
                 }
-                self.launch_mtp_block(rocm, cfg, &pre, lkv, self.sc.emb, self.sc.mtp_h_in, refresh_pos0, r_cnt, false, std::ptr::null_mut());
+                self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_h_in, refresh_pos0, r_cnt, false, std::ptr::null_mut());
             }
 
             // Draft 1 using `cur_emb` and `sl.h_trunk_ptr`
             std::ptr::copy_nonoverlapping(cur_emb.as_ptr(), self.sc.emb_host as *mut f32, d);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, d * 4);
-            self.launch_mtp_block(rocm, cfg, &pre, lkv, self.sc.emb, sl.h_trunk_ptr, cur_pos, 1, true, self.sc.draft_out_dev);
+            let gate_d2 = self.mtp_p_min > 0.0 && n_draft >= 2 && cur_pos + 2 < self.slot_ctx;
+            self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, sl.h_trunk_ptr, cur_pos, 1, true, self.sc.draft_out_dev);
 
-            // Draft 2 chained 100% on GPU from `*draft_out_dev` + `mtp_res_hc` (zero host sync!)
-            let actual_draft = if n_draft >= 2 && cur_pos + 2 < self.slot_ctx {
+            let want_d2 = if n_draft >= 2 && cur_pos + 2 < self.slot_ctx {
+                if gate_d2 {
+                    if let Some(k_eff) = self.launch_topk(rocm, cfg.vocab_size, 1, 16, self.sc.topk_out_dev) {
+                        rocm.raw_stream_sync()?;
+                        let pairs = std::slice::from_raw_parts(self.sc.topk_out_host as *const TopKPair, k_eff);
+                        let mx = pairs[0].val;
+                        let sum: f32 = pairs.iter().map(|p| (p.val - mx).exp()).sum();
+                        let p0 = if sum > 0.0 { 1.0 / sum } else { 1.0 };
+                        p0 >= self.mtp_p_min
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            // Draft 2 chained 100% on GPU from `*draft_out_dev` + `mtp_res_hc` (zero host sync by default!)
+            let actual_draft = if want_d2 {
                 if let Some(&wemb) = self.weights.get("token_embd.weight") {
                     let emb_fn = match wemb.qtype {
                         GgmlType::Q5K => self.k.embed_tok_q5_k,
@@ -3764,7 +4889,7 @@ impl RocmQwen4Plan {
                     ];
                     let _ = rocm.raw_launch(emb_fn, 1, 1, 1, 256, 1, 1, 0, &mut ps);
                     let d2_out = (self.sc.draft_out_dev as *mut u8).add(4) as *mut _;
-                    self.launch_mtp_block(rocm, cfg, &pre, lkv, self.sc.emb, self.sc.mtp_res_hc, cur_pos + 1, 1, true, d2_out);
+                    self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_res_hc, cur_pos + 1, 1, true, d2_out);
                     2usize
                 } else {
                     1usize
@@ -3781,7 +4906,7 @@ impl RocmQwen4Plan {
         }
     }
 
-    /// Populate `blk.40` KV cache over prefill positions `pos0 .. pos0 + b_cnt`.
+    /// Populate `blk.40` KV + QSA cache over prefill positions `pos0 .. pos0 + b_cnt`.
     pub fn mtp_prefill_kv(
         &self,
         rocm: &RocmBackend,
@@ -3801,13 +4926,14 @@ impl RocmQwen4Plan {
         }
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
-        let lkv = &self.slots[slot_id].layers[mtp_l];
+        let sl = &self.slots[slot_id];
         let d = cfg.n_embd;
         unsafe {
+            self.ensure_and_sync_slot_pt(rocm, slot_id, pos0 + b_cnt)?;
             std::ptr::copy_nonoverlapping(embs.as_ptr(), self.sc.emb_host as *mut f32, b_cnt * d);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, b_cnt * d * 4);
-            self.launch_mtp_block(rocm, cfg, &pre, lkv, self.sc.emb, self.sc.h_batch_dev, pos0, b_cnt, false, std::ptr::null_mut());
+            self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.h_batch_dev, pos0, b_cnt, false, std::ptr::null_mut());
         }
         Ok(())
     }
@@ -3817,8 +4943,9 @@ impl RocmQwen4Plan {
         &self,
         rocm: &RocmBackend,
         cfg: &ModelConfig,
+        layer_idx: usize,
         pre: &str,
-        lkv: &LayerKvGpu,
+        pt_dev: *mut core::ffi::c_void,
         emb_ptr: *mut core::ffi::c_void,
         h_ptr: *mut core::ffi::c_void,
         pos0: usize,
@@ -3857,7 +4984,7 @@ impl RocmQwen4Plan {
             &format!("{}.hc_attn_up.weight", pre),
             self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
         );
-        self.launch_full_attn_layer(rocm, cfg, pre, lkv, pos0, b_cnt, !emit_tok);
+        self.launch_full_attn_layer(rocm, cfg, layer_idx, pre, pt_dev, pos0, b_cnt, !emit_tok);
         if !emit_tok {
             return;
         }
@@ -3897,15 +5024,21 @@ impl RocmQwen4Plan {
         for b in self.owned_bufs.drain(..) {
             rocm.free_buffer(b);
         }
+        for lp in &self.shared_layers {
+            rocm.raw_free_dev(lp.k_pool_ptr);
+            rocm.raw_free_dev(lp.v_pool_ptr);
+            rocm.raw_free_dev(lp.idx_pool_ptr);
+            rocm.raw_free_host(lp.idx_raw_host);
+        }
         for sl in &self.slots {
             for l in &sl.layers {
-                rocm.raw_free_dev(l.k_ptr);
-                rocm.raw_free_dev(l.v_ptr);
                 rocm.raw_free_dev(l.ssm_ptr);
                 rocm.raw_free_dev(l.conv_ptr);
                 rocm.raw_free_dev(l.ple_conv_ptr);
             }
             rocm.raw_free_dev(sl.h_trunk_ptr);
+            rocm.raw_free_dev(sl.pt_dev);
+            rocm.raw_free_host(sl.pt_host);
         }
         rocm.raw_free_dev(self.snap_bufs[0]);
         rocm.raw_free_dev(self.snap_bufs[1]);
@@ -3915,19 +5048,56 @@ impl RocmQwen4Plan {
         for p in [
             s.emb, s.res_hc, s.arena, s.q_arena, s.xq, s.lo_inj, s.lo_act, s.inject,
             s.block_in, s.block_in_q, s.block_out, s.dn_ba, s.dn_decay, s.dn_beta,
-            s.fa_pm, s.fa_pl, s.fa_pa,
             s.router, s.exp_ids, s.exp_w, s.u_eids, s.u_off, s.u_pairs, s.u_cnt_dev,
             s.sh_gate, s.mtp_e_norm, s.mtp_res_hc, s.h_batch_dev, s.logits, s.argmax_pv,
-            s.argmax_pi, s.draft_tok_dev,
+            s.argmax_pi, s.topk_pv, s.topk_pi, s.draft_tok_dev,
         ] {
             rocm.raw_free_dev(p);
         }
-        for hp in [s.emb_host, s.ple_emb_host, s.logits_host, s.argmax_out_host, s.draft_out_host] {
+        for hp in [
+            s.emb_host, s.ple_emb_host, s.logits_host,
+            s.argmax_out_host, s.topk_out_host, s.draft_out_host,
+        ] {
             rocm.raw_free_host(hp);
         }
         if let Some(a) = self.ev_a { rocm.raw_event_destroy(a); }
         if let Some(b) = self.ev_b { rocm.raw_event_destroy(b); }
         rocm.module_unload(self.module);
         self.module = std::ptr::null_mut();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_paged_kv_allocator_evicts_lru_idle_tail_and_guards_busy() {
+        // 4 total pages (1024 unified tokens), 2 slots each allowed up to 4 pages
+        let mut pa = PageAllocState::new(2, 4, 4);
+        pa.on_slot_acquired(0, 0);
+        assert!(pa.ensure_pages(0, 700).unwrap()); // allocates 3 pages (0, 1, 2)
+        assert_eq!(pa.slot_pages[0], vec![0, 1, 2]);
+        assert_eq!(pa.free_pages.len(), 1);
+
+        // While slot 0 is still busy, slot 1 can take the 1 free page (256 tok),
+        // but asking for 2 pages (512 tok) fails cleanly without touching busy slot 0!
+        pa.on_slot_acquired(1, 0);
+        assert!(pa.ensure_pages(1, 256).unwrap());
+        assert!(pa.ensure_pages(1, 512).is_err());
+        assert_eq!(pa.slot_pages[0].len(), 3);
+
+        // Once slot 0 releases, slot 1 can evict 2 tail pages from idle slot 0 (leaving 1 page = 256 tok cap)!
+        pa.on_slot_released(0);
+        assert!(pa.ensure_pages(1, 768).unwrap());
+        assert_eq!(pa.slot_pages[1].len(), 3);
+        assert_eq!(pa.slot_pages[0], vec![0]);
+        assert_eq!(pa.take_evicted_caps(), vec![(0, KV_PAGE_SIZE)]);
+        pa.on_slot_released(1);
+
+        // Re-acquiring slot 1 with reuse=200 immediately returns excess pages (>1) to free pool!
+        pa.on_slot_acquired(1, 200);
+        assert_eq!(pa.slot_pages[1].len(), 1);
+        assert_eq!(pa.free_pages.len(), 2);
     }
 }

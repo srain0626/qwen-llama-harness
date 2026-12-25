@@ -11,9 +11,17 @@ pub enum TokenizerKind {
     Llama,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreTokenizerKind {
+    Qwen,
+    Gpt2,
+    Llama,
+}
+
 #[allow(dead_code)]
 pub struct Tokenizer {
     pub kind: TokenizerKind,
+    pub pre_kind: PreTokenizerKind,
     pub tokens: Vec<String>,
     pub token_to_id: HashMap<String, u32>,
     pub token_types: Vec<u32>,
@@ -68,6 +76,7 @@ impl Tokenizer {
         } else {
             TokenizerKind::Gpt2
         };
+        let pre_str = gguf.get_str("tokenizer.ggml.pre").unwrap_or("").to_ascii_lowercase();
 
         let mut tokens = gguf
             .metadata
@@ -105,6 +114,8 @@ impl Tokenizer {
                     | "</think>"
                     | "<tool_call>"
                     | "</tool_call>"
+                    | "<tool_response>"
+                    | "</tool_response>"
                     | "<s>"
                     | "</s>"
             );
@@ -159,8 +170,20 @@ impl Tokenizer {
             }
         }
 
+        let pre_kind = if kind == TokenizerKind::Llama {
+            PreTokenizerKind::Llama
+        } else if pre_str.contains("qwen")
+            || token_to_id.contains_key("<tool_response>")
+            || token_to_id.contains_key("<|im_start|>")
+        {
+            PreTokenizerKind::Qwen
+        } else {
+            PreTokenizerKind::Gpt2
+        };
+
         Self {
             kind,
+            pre_kind,
             tokens,
             token_to_id,
             token_types,
@@ -261,8 +284,11 @@ impl Tokenizer {
 
         match self.kind {
             TokenizerKind::Gpt2 => {
-                // Split into coarse GPT-2 chunks (whitespace+word / punctuation / digits) for BPE speed.
-                for chunk in pretokenize_gpt2(text) {
+                // Exact tiktoken pretokenization matching Qwen2/3/4 (`\p{N}` single-digit,
+                // `[^\r\n\p{L}\p{N}]?\p{L}+` leading-punct attachment, ` ?[^\s\p{L}\p{N}]+[\r\n]*`,
+                // and `\s+(?!\S)`) or Llama-3/GPT-2 (`\p{N}{1,3}`).
+                let single_digit = self.pre_kind == PreTokenizerKind::Qwen;
+                for chunk in pretokenize_tiktoken(text, single_digit) {
                     let mut syms: Vec<String> = chunk
                         .as_bytes()
                         .iter()
@@ -390,56 +416,139 @@ impl Tokenizer {
     }
 }
 
-fn pretokenize_gpt2(text: &str) -> Vec<&str> {
+#[inline]
+fn is_bpe_letter(c: char) -> bool {
+    c.is_alphabetic()
+}
+
+#[inline]
+fn is_bpe_number(c: char) -> bool {
+    c.is_numeric()
+}
+
+#[inline]
+fn is_bpe_newline(c: char) -> bool {
+    c == '\n' || c == '\r'
+}
+
+#[inline]
+fn is_bpe_other(c: char) -> bool {
+    !c.is_whitespace() && !is_bpe_letter(c) && !is_bpe_number(c)
+}
+
+/// Pure-Rust implementation of Qwen2/3/4 & Llama-3 `tiktoken` pretokenization regex:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// (`single_digit = true` uses `\p{N}` for Qwen2/3/4; `false` uses `\p{N}{1,3}` for Llama-3/GPT-2).
+pub fn pretokenize_tiktoken(text: &str, single_digit: bool) -> Vec<&str> {
     let mut chunks = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let start = i;
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
-                i += 1;
-            }
-        } else if b == b' ' || b == b'\t' {
-            i += 1;
-            if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] >= 0x80) {
-                while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] >= 0x80) {
-                    i += 1;
+    if text.is_empty() {
+        return chunks;
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let end_byte = |ci: usize| -> usize {
+        if ci < n { chars[ci].0 } else { text.len() }
+    };
+    let mut idx = 0usize;
+    while idx < n {
+        let start_b = chars[idx].0;
+        let c0 = chars[idx].1;
+
+        // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if c0 == '\'' && idx + 1 < n {
+            let c1 = chars[idx + 1].1.to_ascii_lowercase();
+            if idx + 2 < n {
+                let c2 = chars[idx + 2].1.to_ascii_lowercase();
+                if matches!((c1, c2), ('r', 'e') | ('v', 'e') | ('l', 'l')) {
+                    chunks.push(&text[start_b..end_byte(idx + 3)]);
+                    idx += 3;
+                    continue;
                 }
-            } else if i < bytes.len() && bytes[i].is_ascii_digit() {
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            } else {
-                while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-                    i += 1;
-                }
             }
-        } else if b.is_ascii_alphabetic() || b >= 0x80 {
-            while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] >= 0x80) {
-                i += 1;
-            }
-        } else if b.is_ascii_digit() {
-            let max_d = (i + 3).min(bytes.len());
-            while i < max_d && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        } else {
-            i += 1;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_alphanumeric()
-                && !bytes[i].is_ascii_whitespace()
-                && bytes[i] < 0x80
-            {
-                i += 1;
+            if matches!(c1, 's' | 't' | 'm' | 'd') {
+                chunks.push(&text[start_b..end_byte(idx + 2)]);
+                idx += 2;
+                continue;
             }
         }
-        // Keep UTF-8 boundary valid.
-        while i < bytes.len() && (bytes[i] & 0xc0) == 0x80 {
-            i += 1;
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if is_bpe_letter(c0) {
+            idx += 1;
+            while idx < n && is_bpe_letter(chars[idx].1) {
+                idx += 1;
+            }
+            chunks.push(&text[start_b..end_byte(idx)]);
+            continue;
         }
-        chunks.push(&text[start..i]);
+        if !is_bpe_newline(c0) && !is_bpe_number(c0) && idx + 1 < n && is_bpe_letter(chars[idx + 1].1) {
+            idx += 2;
+            while idx < n && is_bpe_letter(chars[idx].1) {
+                idx += 1;
+            }
+            chunks.push(&text[start_b..end_byte(idx)]);
+            continue;
+        }
+
+        // 3. \p{N} (Qwen) or \p{N}{1,3} (GPT-2 / Llama-3)
+        if is_bpe_number(c0) {
+            let max_digits = if single_digit { 1 } else { 3 };
+            let mut d = 0usize;
+            while idx < n && d < max_digits && is_bpe_number(chars[idx].1) {
+                idx += 1;
+                d += 1;
+            }
+            chunks.push(&text[start_b..end_byte(idx)]);
+            continue;
+        }
+
+        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        if (c0 == ' ' && idx + 1 < n && is_bpe_other(chars[idx + 1].1)) || is_bpe_other(c0) {
+            if c0 == ' ' {
+                idx += 1;
+            }
+            while idx < n && is_bpe_other(chars[idx].1) {
+                idx += 1;
+            }
+            while idx < n && is_bpe_newline(chars[idx].1) {
+                idx += 1;
+            }
+            chunks.push(&text[start_b..end_byte(idx)]);
+            continue;
+        }
+
+        // 5-7. Whitespace rules: `\s*[\r\n]+` | `\s+(?!\S)` | `\s+`
+        if c0.is_whitespace() {
+            let mut ws_end = idx;
+            let mut last_nl = None;
+            while ws_end < n && chars[ws_end].1.is_whitespace() {
+                if is_bpe_newline(chars[ws_end].1) {
+                    last_nl = Some(ws_end);
+                }
+                ws_end += 1;
+            }
+            if let Some(nl_i) = last_nl {
+                idx = nl_i + 1;
+                chunks.push(&text[start_b..end_byte(idx)]);
+                continue;
+            }
+            if ws_end == n {
+                idx = ws_end;
+                chunks.push(&text[start_b..end_byte(idx)]);
+                continue;
+            }
+            if ws_end - idx > 1 {
+                idx = ws_end - 1;
+                chunks.push(&text[start_b..end_byte(idx)]);
+                continue;
+            }
+            idx = ws_end;
+            chunks.push(&text[start_b..end_byte(idx)]);
+            continue;
+        }
+
+        idx += 1;
+        chunks.push(&text[start_b..end_byte(idx)]);
     }
     chunks
 }
@@ -461,6 +570,7 @@ mod tests {
             .collect();
         let raw = GgufBuilder::new()
             .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_str("tokenizer.ggml.pre", "qwen4")
             .kv_arr("tokenizer.ggml.tokens", vocab)
             .kv_arr("tokenizer.ggml.merges", merges)
             .kv_u32("tokenizer.ggml.eos_token_id", 8)
@@ -469,9 +579,29 @@ mod tests {
         std::fs::write(&tmp, &raw).unwrap();
         let gf = GgufModelFile::open(&tmp).unwrap();
         let tok = Tokenizer::from_gguf(&gf);
+        assert_eq!(tok.pre_kind, PreTokenizerKind::Qwen);
         let ids = tok.encode("<|im_start|><think>hello</think><|im_end|>", false);
         assert_eq!(ids, vec![7, 9, 4, 5, 3, 10, 8]);
         assert_eq!(tok.decode(&ids), "<|im_start|><think>hello</think><|im_end|>");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn qwen4_tiktoken_pretokenizer_xml_underscores_digits_and_unicode() {
+        let chunks = pretokenize_tiktoken("<function=remote_exec>\n<parameter=argv>\n18972\n</parameter>\n", true);
+        assert_eq!(
+            chunks,
+            vec![
+                "<function", "=remote", "_exec", ">\n",
+                "<parameter", "=argv", ">\n",
+                "1", "8", "9", "7", "2", "\n",
+                "</", "parameter", ">\n",
+            ]
+        );
+        let ws_chunks = pretokenize_tiktoken("   hello — 검증→완료 42", true);
+        assert_eq!(
+            ws_chunks,
+            vec!["  ", " hello", " —", " 검증", "→완료", " ", "4", "2"]
+        );
     }
 }

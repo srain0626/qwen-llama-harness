@@ -36,6 +36,15 @@ impl Default for SamplingParams {
     }
 }
 
+impl SamplingParams {
+    #[inline]
+    pub fn can_use_gpu_topk(&self, max_k: usize) -> bool {
+        self.temperature > 1e-5
+            && (1..=max_k).contains(&self.top_k)
+            && (self.repeat_penalty - 1.0).abs() <= 1e-5
+    }
+}
+
 pub struct Sampler {
     rng: u64,
     cand_buf: Vec<(usize, f32)>,
@@ -57,6 +66,91 @@ impl Sampler {
         self.rng = x;
         let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
         ((v >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn finalize_temperature_sorted(out: &mut Vec<(usize, f32)>, params: &SamplingParams) {
+        if out.is_empty() {
+            return;
+        }
+        let max_l = out[0].1;
+        let mut sum = 0.0f32;
+        for (_, v) in out.iter_mut() {
+            *v = (*v - max_l).exp();
+            sum += *v;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            let id0 = out[0].0;
+            out.clear();
+            out.push((id0, 1.0));
+            return;
+        }
+        let inv_s = 1.0 / sum;
+        for (_, v) in out.iter_mut() {
+            *v *= inv_s;
+        }
+
+        if params.min_p > 0.0 {
+            let thresh = out[0].1 * params.min_p;
+            let keep = out.iter().position(|&(_, p)| p < thresh).unwrap_or(out.len()).max(1);
+            out.truncate(keep);
+        }
+
+        if params.top_p < 1.0 {
+            let mut cum = 0.0f32;
+            let mut keep = out.len();
+            for (idx, &(_, p)) in out.iter().enumerate() {
+                cum += p;
+                if cum >= params.top_p {
+                    keep = idx + 1;
+                    break;
+                }
+            }
+            out.truncate(keep.max(1));
+        }
+
+        let norm: f32 = out.iter().map(|&(_, p)| p).sum();
+        if norm > 0.0 {
+            let inv_n = 1.0 / norm;
+            for (_, p) in out.iter_mut() {
+                *p *= inv_n;
+            }
+        }
+    }
+
+    /// Build exact `(token_id, prob)` distribution directly from pre-reduced GPU Top-K
+    /// `(token_id, raw_logit)` pairs (eliminates 3 MB logit D2H + 248k-float CPU scan).
+    pub fn build_distribution_from_topk(
+        topk: &[(u32, f32)],
+        params: &SamplingParams,
+        out: &mut Vec<(usize, f32)>,
+    ) {
+        out.clear();
+        if topk.is_empty() {
+            return;
+        }
+        if params.temperature <= 1e-5 {
+            let mut best = topk[0];
+            for &(id, v) in topk.iter().skip(1) {
+                if v > best.1 || (v == best.1 && id < best.0) {
+                    best = (id, v);
+                }
+            }
+            out.push((best.0 as usize, 1.0));
+            return;
+        }
+        let k = if params.top_k > 0 { params.top_k.min(topk.len()) } else { topk.len() };
+        let inv_t = 1.0 / params.temperature;
+        out.reserve(k);
+        for &(id, raw_v) in &topk[..k] {
+            let v = if raw_v.is_nan() { f32::NEG_INFINITY } else { raw_v * inv_t };
+            out.push((id as usize, v));
+        }
+        out.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        Self::finalize_temperature_sorted(out, params);
     }
 
     /// Build a normalized `(token_id, prob)` distribution in `out` in `O(V)` time without
@@ -136,7 +230,11 @@ impl Sampler {
             for (_, v) in out.iter_mut() {
                 *v *= inv_t;
             }
-            out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            out.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
         } else {
             let mut max_raw = f32::NEG_INFINITY;
             for &v in scores {
@@ -165,65 +263,25 @@ impl Sampler {
                 out.select_nth_unstable_by(k - 1, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 out.truncate(k);
             }
-            out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            out.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
         }
 
-        let max_l = out[0].1;
-        let mut sum = 0.0f32;
-        for (_, v) in out.iter_mut() {
-            *v = (*v - max_l).exp();
-            sum += *v;
-        }
-        if sum <= 0.0 || !sum.is_finite() {
-            let id0 = out[0].0;
-            out.clear();
-            out.push((id0, 1.0));
-            return;
-        }
-        let inv_s = 1.0 / sum;
-        for (_, v) in out.iter_mut() {
-            *v *= inv_s;
-        }
-
-        if params.min_p > 0.0 {
-            let thresh = out[0].1 * params.min_p;
-            let keep = out.iter().position(|&(_, p)| p < thresh).unwrap_or(out.len()).max(1);
-            out.truncate(keep);
-        }
-
-        if params.top_p < 1.0 {
-            let mut cum = 0.0f32;
-            let mut keep = out.len();
-            for (idx, &(_, p)) in out.iter().enumerate() {
-                cum += p;
-                if cum >= params.top_p {
-                    keep = idx + 1;
-                    break;
-                }
-            }
-            out.truncate(keep.max(1));
-        }
-
-        let norm: f32 = out.iter().map(|&(_, p)| p).sum();
-        if norm > 0.0 {
-            let inv_n = 1.0 / norm;
-            for (_, p) in out.iter_mut() {
-                *p *= inv_n;
-            }
-        }
+        Self::finalize_temperature_sorted(out, params);
     }
 
-    pub fn sample(&mut self, logits: &mut [f32], history: &[u32], params: &SamplingParams) -> u32 {
-        let mut cands = std::mem::take(&mut self.cand_buf);
-        Self::build_distribution(logits, history, params, &mut cands);
-        let chosen = if cands.is_empty() {
+    fn draw_from_cands(&mut self, cands: &[(usize, f32)]) -> u32 {
+        if cands.is_empty() {
             0
         } else if cands.len() == 1 {
             cands[0].0 as u32
         } else {
             let mut r = self.next_f32();
             let mut pick = cands[0].0 as u32;
-            for &(id, p) in &cands {
+            for &(id, p) in cands {
                 r -= p;
                 if r <= 0.0 {
                     pick = id as u32;
@@ -231,23 +289,11 @@ impl Sampler {
                 }
             }
             pick
-        };
-        self.cand_buf = cands;
-        chosen
+        }
     }
 
-    /// Exact lossless Leviathan et al. (2023) speculative verification against a deterministic
-    /// greedy draft token `q(d) = 1`. Returns `(accepted, emitted_token_id)`.
-    pub fn verify_or_sample_draft(
-        &mut self,
-        logits: &[f32],
-        history: &[u32],
-        params: &SamplingParams,
-        draft_tok: Option<u32>,
-    ) -> (bool, u32) {
-        let mut cands = std::mem::take(&mut self.cand_buf);
-        Self::build_distribution(logits, history, params, &mut cands);
-        let res = if cands.is_empty() {
+    fn verify_cands(&mut self, cands: &[(usize, f32)], params: &SamplingParams, draft_tok: Option<u32>) -> (bool, u32) {
+        if cands.is_empty() {
             (false, 0)
         } else if let Some(d) = draft_tok {
             if params.temperature <= 1e-5 {
@@ -277,7 +323,7 @@ impl Sampler {
                             .find(|&&(id, _)| id as u32 != d)
                             .map(|&(id, _)| id as u32)
                             .unwrap_or(d);
-                        for &(id, p) in &cands {
+                        for &(id, p) in cands {
                             if id as u32 == d {
                                 continue;
                             }
@@ -292,17 +338,51 @@ impl Sampler {
                 }
             }
         } else {
-            let mut r = self.next_f32();
-            let mut pick = cands[0].0 as u32;
-            for &(id, p) in &cands {
-                r -= p;
-                if r <= 0.0 {
-                    pick = id as u32;
-                    break;
-                }
-            }
-            (false, pick)
-        };
+            (false, self.draw_from_cands(cands))
+        }
+    }
+
+    pub fn sample(&mut self, logits: &mut [f32], history: &[u32], params: &SamplingParams) -> u32 {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution(logits, history, params, &mut cands);
+        let chosen = self.draw_from_cands(&cands);
+        self.cand_buf = cands;
+        chosen
+    }
+
+    pub fn sample_from_topk(&mut self, topk: &[(u32, f32)], params: &SamplingParams) -> u32 {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution_from_topk(topk, params, &mut cands);
+        let chosen = self.draw_from_cands(&cands);
+        self.cand_buf = cands;
+        chosen
+    }
+
+    /// Exact lossless Leviathan et al. (2023) speculative verification against a deterministic
+    /// greedy draft token `q(d) = 1`. Returns `(accepted, emitted_token_id)`.
+    pub fn verify_or_sample_draft(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        params: &SamplingParams,
+        draft_tok: Option<u32>,
+    ) -> (bool, u32) {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution(logits, history, params, &mut cands);
+        let res = self.verify_cands(&cands, params, draft_tok);
+        self.cand_buf = cands;
+        res
+    }
+
+    pub fn verify_or_sample_from_topk(
+        &mut self,
+        topk: &[(u32, f32)],
+        params: &SamplingParams,
+        draft_tok: Option<u32>,
+    ) -> (bool, u32) {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution_from_topk(topk, params, &mut cands);
+        let res = self.verify_cands(&cands, params, draft_tok);
         self.cand_buf = cands;
         res
     }
@@ -437,6 +517,47 @@ mod tests {
                 (f_spec - expected[i]).abs() < 0.025 && (f_spec - f_ref).abs() < 0.03,
                 "tok={} expected={:.4} ref={:.4} spec={:.4}",
                 i, expected[i], f_ref, f_spec
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_topk_distribution_and_verify_exact_parity() {
+        let mut rng = 0x1357_9bdf_u64;
+        let mut logits = vec![0.0f32; 4096];
+        for v in &mut logits {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (((rng >> 32) as f32) / (u32::MAX as f32) - 0.5) * 12.0;
+        }
+        let mut sp = SamplingParams::default();
+        sp.temperature = 0.6;
+        sp.top_k = 20;
+        sp.top_p = 0.95;
+        sp.min_p = 0.02;
+        assert!(sp.can_use_gpu_topk(64));
+
+        let mut ranked: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(sp.top_k);
+
+        let mut d_full = Vec::new();
+        let mut d_topk = Vec::new();
+        Sampler::build_distribution(&logits, &[], &sp, &mut d_full);
+        Sampler::build_distribution_from_topk(&ranked, &sp, &mut d_topk);
+        assert_eq!(d_full.len(), d_topk.len());
+        for ((id1, p1), (id2, p2)) in d_full.iter().zip(d_topk.iter()) {
+            assert_eq!(id1, id2);
+            assert!((p1 - p2).abs() < 1e-6, "p1={} p2={}", p1, p2);
+        }
+
+        let mut s1 = Sampler::new(999);
+        let mut s2 = Sampler::new(999);
+        let draft_in = ranked[2].0;
+        let draft_out = 4095u32;
+        for d in [Some(draft_in), Some(draft_out), None] {
+            assert_eq!(
+                s1.verify_or_sample_draft(&logits, &[], &sp, d),
+                s2.verify_or_sample_from_topk(&ranked, &sp, d)
             );
         }
     }

@@ -16,8 +16,8 @@ use crate::backend_cpu::{apply_rope_neox, gated_delta_net_step, grouped_rms_norm
 use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::hybrid::{GpuBackend, GpuBuffer, HybridEngine};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
-use crate::quant::dequantize_row;
-use crate::rocm_qwen4::{RocmQwen4Plan, MAX_BATCH};
+use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
+use crate::rocm_qwen4::{LogitMode, RocmQwen4Plan, MAX_BATCH, MAX_GPU_TOPK};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,6 +377,15 @@ impl ModelConfig {
     pub fn is_ple_layer(&self, l: usize) -> bool {
         self.ple_layers.contains(&l)
     }
+
+    pub fn layer_qsa_kpool(&self, l: usize) -> usize {
+        let r = self.compress_ratios.get(l).copied().unwrap_or(0);
+        if r > 1 && self.idx_top_k > 0 && self.idx_key_length > 0 && self.idx_head_count > 0 {
+            r as usize
+        } else {
+            0
+        }
+    }
 }
 
 pub struct Model {
@@ -486,6 +495,8 @@ impl Model {
                     &cfg,
                     opts.n_slots.max(1),
                     slot_ctx,
+                    opts.n_ctx,
+                    opts.unified_kv,
                     opts.ctk,
                     opts.ctv,
                     opts.vram_reserve_mb,
@@ -573,6 +584,7 @@ impl Model {
     pub fn new_kv_pool(&self) -> KvPool {
         let ctx = self.opts.n_ctx.min(self.cfg.context_length.max(self.opts.n_ctx));
         let total_layers = self.cfg.n_layers + self.cfg.n_nextn_layers;
+        let gpu_owns_kv = self.has_rocm_qwen4();
         let mut specs = Vec::with_capacity(total_layers);
         for l in 0..total_layers {
             if self.cfg.arch.is_qwen4() {
@@ -580,7 +592,7 @@ impl Model {
                 let has_ple = l < self.cfg.n_layers
                     && (self.cfg.is_ple_layer(l) || self.tinfo(&format!("blk.{}.ple_key.weight", l)).is_some());
                 specs.push(crate::kv_cache::LayerSpec {
-                    has_kv: !is_recr,
+                    has_kv: !is_recr && !gpu_owns_kv,
                     ssm_state_len: if is_recr { self.cfg.ssm_state_len() } else { 0 },
                     conv_state_len: if is_recr { self.cfg.conv_state_len() } else { 0 },
                     ple_conv_len: if has_ple { self.cfg.ple_conv_len() } else { 0 },
@@ -719,10 +731,31 @@ impl Model {
         true
     }
 
+    pub fn sync_kv_pool_before_acquire(&self, pool: &mut KvPool) {
+        if let Some(plan) = &self.rocm_qwen4 {
+            for (sid, cap) in plan.take_evicted_caps() {
+                pool.apply_token_cap(sid, cap);
+            }
+        }
+    }
+
+    pub fn notify_slot_acquired(&self, slot_id: usize, reuse_n: usize) {
+        if let Some(plan) = &self.rocm_qwen4 {
+            plan.on_slot_acquired(slot_id, reuse_n);
+        }
+    }
+
+    pub fn notify_slot_released(&self, slot_id: usize) {
+        if let Some(plan) = &self.rocm_qwen4 {
+            plan.on_slot_released(slot_id);
+        }
+    }
+
     pub fn sync_gpu_slot_after_acquire(&self, slot: &Slot, reuse_n: usize) {
         if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
             if reuse_n == 0 {
                 plan.reset_slot_state(rocm, slot.id);
+                plan.on_slot_acquired(slot.id, 0);
             } else if slot.has_recurrent {
                 plan.restore_slot_recurrent_from_host(rocm, slot);
             }
@@ -742,9 +775,7 @@ impl Model {
         }
     }
 
-    /// Fast GPU-resident batched prefill (populates `blk.40` MTP KV cache across prompt positions
-    /// `reuse .. N - 1` when `want_mtp`, and captures the `N - 1` recurrent snapshot to zero-copy
-    /// pinned host RAM without stalling `prompt_ms`).
+    #[allow(dead_code)]
     pub fn eval_tokens_prefill(
         &self,
         slot: &mut Slot,
@@ -752,8 +783,23 @@ impl Model {
         want_logits: bool,
         want_mtp: bool,
     ) -> (Option<u32>, Vec<f32>) {
+        let (id, _topk, logits) = self.eval_tokens_prefill_with_params(slot, tokens, None, want_logits, want_mtp);
+        (id, logits)
+    }
+
+    /// Fast GPU-resident batched prefill (populates `blk.40` MTP KV + QSA cache across prompt
+    /// positions `reuse .. N - 1` when `want_mtp`, dequantizes embeddings + PLE rows in parallel
+    /// across CPU worker threads, and returns on-GPU argmax or Top-K when eligible).
+    pub fn eval_tokens_prefill_with_params(
+        &self,
+        slot: &mut Slot,
+        tokens: &[u32],
+        params: Option<&crate::sampler::SamplingParams>,
+        want_logits: bool,
+        want_mtp: bool,
+    ) -> (Option<u32>, Vec<(u32, f32)>, Vec<f32>) {
         if tokens.is_empty() {
-            return (None, vec![0.0f32; self.cfg.vocab_size]);
+            return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
         }
         if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
             plan.clear_prefill_snap(slot.id);
@@ -775,27 +821,90 @@ impl Model {
                 let pos0 = slot.n_past;
 
                 let t0 = std::time::Instant::now();
+                let chunk_toks = &tokens[offset..offset + chunk];
+                let hist_base = slot.ple_token_hist.len();
+                let tok_base = slot.tokens.len();
+                slot.ple_token_hist.extend_from_slice(chunk_toks);
+                slot.tokens.extend_from_slice(chunk_toks);
                 let mut emb_batch = vec![0.0f32; chunk * d];
                 let mut ple_batch = if has_ple { vec![0.0f32; chunk * ple_in_dim] } else { Vec::new() };
-                for b in 0..chunk {
-                    let tok = tokens[offset + b];
-                    self.embed_row(tok, &mut emb_batch[b * d..(b + 1) * d]);
-                    slot.ple_token_hist.push(tok);
-                    if has_ple {
-                        self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[b * ple_in_dim..(b + 1) * ple_in_dim]);
+                let n_workers = if chunk >= 32 {
+                    self.engine.cpu.num_threads().min(8).min((chunk + 15) / 16)
+                } else {
+                    1
+                };
+                if n_workers > 1 {
+                    let ple_hist: &[u32] = &slot.ple_token_hist;
+                    let per_w = (chunk + n_workers - 1) / n_workers;
+                    std::thread::scope(|s| {
+                        let mut emb_rest = emb_batch.as_mut_slice();
+                        let mut ple_rest = ple_batch.as_mut_slice();
+                        let mut start_b = 0usize;
+                        while start_b < chunk {
+                            let cnt = (chunk - start_b).min(per_w);
+                            let (e_part, e_rem) = emb_rest.split_at_mut(cnt * d);
+                            emb_rest = e_rem;
+                            let p_part = if has_ple {
+                                let (pp, pr) = ple_rest.split_at_mut(cnt * ple_in_dim);
+                                ple_rest = pr;
+                                pp
+                            } else {
+                                &mut [][..]
+                            };
+                            let b0 = start_b;
+                            s.spawn(move || {
+                                for i in 0..cnt {
+                                    let b = b0 + i;
+                                    self.embed_row(chunk_toks[b], &mut e_part[i * d..(i + 1) * d]);
+                                    if has_ple {
+                                        self.gather_ple_row(
+                                            &ple_hist[..hist_base + b + 1],
+                                            &mut p_part[i * ple_in_dim..(i + 1) * ple_in_dim],
+                                        );
+                                    }
+                                }
+                            });
+                            start_b += cnt;
+                        }
+                    });
+                } else {
+                    let ple_hist: &[u32] = &slot.ple_token_hist;
+                    for b in 0..chunk {
+                        self.embed_row(chunk_toks[b], &mut emb_batch[b * d..(b + 1) * d]);
+                        if has_ple {
+                            self.gather_ple_row(
+                                &ple_hist[..hist_base + b + 1],
+                                &mut ple_batch[b * ple_in_dim..(b + 1) * ple_in_dim],
+                            );
+                        }
                     }
-                    slot.tokens.push(tok);
                 }
                 let emb_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let has_next_tok = !is_last && offset + chunk < tokens.len();
                 let do_mtp_chunk = want_mtp && self.cfg.n_nextn_layers > 0 && (if has_next_tok { chunk >= 1 } else { chunk >= 2 });
                 let snap0_b = if is_last && slot.has_recurrent && chunk >= 2 { (chunk - 2) as i32 } else { -1 };
+                let logit_mode = if !is_last {
+                    LogitMode::None
+                } else if !want_logits {
+                    LogitMode::Argmax
+                } else if let Some(sp) = params.filter(|p| p.can_use_gpu_topk(MAX_GPU_TOPK)) {
+                    LogitMode::TopK(sp.top_k)
+                } else {
+                    LogitMode::Full
+                };
                 let t1 = std::time::Instant::now();
                 let res = plan.forward_trunk_batch(
                     rocm, &self.cfg, slot.id, pos0, chunk,
                     &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
-                    want_logits, true, do_mtp_chunk, is_last,
+                    logit_mode, true, do_mtp_chunk, is_last,
                 );
+                if let Err(e) = res {
+                    slot.ple_token_hist.truncate(hist_base);
+                    slot.tokens.truncate(tok_base);
+                    eprintln!("ferrum-rocm-qwen4 prefill error: {}", e);
+                    return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
+                }
+                let trunk_out = res.unwrap();
                 let trunk_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 let t2 = std::time::Instant::now();
                 if do_mtp_chunk {
@@ -828,16 +937,12 @@ impl Model {
                     }
                 }
                 if is_last {
-                    return match res {
-                        Ok((ids, logits)) => (ids.first().copied(), logits),
-                        Err(e) => {
-                            eprintln!("ferrum-rocm-qwen4 prefill error: {}", e);
-                            (None, vec![0.0f32; self.cfg.vocab_size])
-                        }
-                    };
+                    let first_id = trunk_out.argmax_ids.first().copied();
+                    let first_topk = trunk_out.topk.into_iter().next().unwrap_or_default();
+                    return (first_id, first_topk, trunk_out.logits);
                 }
             }
-            return (None, vec![0.0f32; self.cfg.vocab_size]);
+            return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
         }
         let logits = self.eval_tokens(slot, tokens);
         let argmax = if want_logits {
@@ -849,7 +954,7 @@ impl Model {
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(i, _)| i as u32)
         };
-        (argmax, logits)
+        (argmax, Vec::new(), logits)
     }
 
     /// True draft-then-verify batched MTP decode cycle on `RocmQwen4Plan`!
@@ -944,19 +1049,33 @@ impl Model {
             (-1, -1)
         };
         let is_greedy = params.temperature <= 1e-5;
-        let (argmax_ids, logits_all) = plan.forward_trunk_batch(
+        let logit_mode = if is_greedy {
+            LogitMode::Argmax
+        } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
+            LogitMode::TopK(params.top_k)
+        } else {
+            LogitMode::Full
+        };
+        let trunk_out = match plan.forward_trunk_batch(
             rocm, &self.cfg, slot.id, pos, b_cnt,
             &emb_batch, &ple_batch, snap0_b, snap1_b, false,
-            !is_greedy, false, b_cnt >= 2, true,
-        )?;
+            logit_mode, false, b_cnt >= 2, true,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                slot.ple_token_hist.truncate(base_hist_len);
+                return Err(e);
+            }
+        };
 
-        // 3. Verify drafts sequentially (exact argmax if greedy, lossless Leviathan sampling if temp > 0)
-        //    and rollback GPU snap on mismatch!
+        // 3. Verify drafts sequentially (exact argmax if greedy, 1-sync on-GPU Top-K or full-vocab
+        //    lossless Leviathan sampling if temp > 0) and rollback GPU snap on mismatch!
         let draft_proposed = drafts.len();
         let mut accepted = 0usize;
         let mut out_toks = Vec::with_capacity(b_cnt);
         let mut keep_b = 1usize;
         if is_greedy {
+            let argmax_ids = &trunk_out.argmax_ids;
             if !drafts.is_empty() && argmax_ids[0] == drafts[0] {
                 accepted += 1;
                 out_toks.push(drafts[0]);
@@ -983,12 +1102,51 @@ impl Model {
                     plan.set_last_h_from_batch(rocm, slot.id, 0);
                 }
             }
-        } else {
-            let vocab = self.cfg.vocab_size;
-            let mut tmp_hist = history.to_vec();
-            if tmp_hist.last().copied() != Some(cur_tok) {
-                tmp_hist.push(cur_tok);
+        } else if !trunk_out.topk.is_empty() {
+            let tk_rows = &trunk_out.topk;
+            let (ok0, tok0) = sampler.verify_or_sample_from_topk(&tk_rows[0], params, drafts.first().copied());
+            if ok0 && !drafts.is_empty() {
+                accepted += 1;
+                out_toks.push(tok0);
+                keep_b = 2;
+                let (ok1, tok1) = sampler.verify_or_sample_from_topk(&tk_rows[1], params, drafts.get(1).copied());
+                if ok1 && drafts.len() >= 2 {
+                    accepted += 1;
+                    out_toks.push(tok1);
+                    let (_, bonus) = sampler.verify_or_sample_from_topk(&tk_rows[2], params, None);
+                    out_toks.push(bonus);
+                    keep_b = 3;
+                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                    slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
+                } else {
+                    out_toks.push(tok1);
+                    if b_cnt == 3 {
+                        plan.restore_gpu_snap(rocm, slot.id, 1);
+                        plan.set_last_h_from_batch(rocm, slot.id, 1);
+                    }
+                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                }
+            } else {
+                out_toks.push(tok0);
+                if b_cnt >= 2 {
+                    plan.restore_gpu_snap(rocm, slot.id, 0);
+                    plan.set_last_h_from_batch(rocm, slot.id, 0);
+                }
             }
+        } else {
+            let logits_all = &trunk_out.logits;
+            let vocab = self.cfg.vocab_size;
+            let rp_active = (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0;
+            let mut tmp_hist = if rp_active {
+                let start = history.len().saturating_sub(params.repeat_last_n + 4);
+                let mut v = history[start..].to_vec();
+                if v.last().copied() != Some(cur_tok) {
+                    v.push(cur_tok);
+                }
+                v
+            } else {
+                Vec::new()
+            };
             let (ok0, tok0) = sampler.verify_or_sample_draft(
                 &logits_all[..vocab],
                 &tmp_hist,
@@ -998,7 +1156,9 @@ impl Model {
             if ok0 && !drafts.is_empty() {
                 accepted += 1;
                 out_toks.push(tok0);
-                tmp_hist.push(tok0);
+                if rp_active {
+                    tmp_hist.push(tok0);
+                }
                 keep_b = 2;
                 let (ok1, tok1) = sampler.verify_or_sample_draft(
                     &logits_all[vocab..2 * vocab],
@@ -1009,7 +1169,9 @@ impl Model {
                 if ok1 && drafts.len() >= 2 {
                     accepted += 1;
                     out_toks.push(tok1);
-                    tmp_hist.push(tok1);
+                    if rp_active {
+                        tmp_hist.push(tok1);
+                    }
                     let (_, bonus) = sampler.verify_or_sample_draft(
                         &logits_all[2 * vocab..3 * vocab],
                         &tmp_hist,
@@ -1063,6 +1225,33 @@ impl Model {
         if pos >= slot.n_ctx {
             return None;
         }
+        if let (Some(plan), Some(GpuBackend::Rocm(rocm))) = (&self.rocm_qwen4, self.engine.gpu.as_ref()) {
+            if params.can_use_gpu_topk(MAX_GPU_TOPK) {
+                let d = self.cfg.n_embd;
+                let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+                let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+                let mut emb = vec![0.0f32; d];
+                self.embed_row(token, &mut emb);
+                slot.ple_token_hist.push(token);
+                let mut ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+                if has_ple {
+                    self.gather_ple_row(&slot.ple_token_hist, &mut ple);
+                }
+                if let Ok(out) = plan.forward_trunk_batch(
+                    rocm, &self.cfg, slot.id, pos, 1, &emb, &ple,
+                    -1, -1, false, LogitMode::TopK(params.top_k), true, false, true,
+                ) {
+                    if let Some(tk) = out.topk.first() {
+                        slot.tokens.push(token);
+                        slot.n_past += 1;
+                        return Some(sampler.sample_from_topk(tk, params));
+                    }
+                } else {
+                    slot.ple_token_hist.pop();
+                    return None;
+                }
+            }
+        }
         let mut logits = self.forward_token(slot, token, pos);
         slot.tokens.push(token);
         slot.n_past += 1;
@@ -1083,9 +1272,13 @@ impl Model {
             if has_ple {
                 self.gather_ple_row(&slot.ple_token_hist, &mut ple);
             }
-            if let Ok((_, logits)) = plan.forward_trunk_batch(rocm, c, slot.id, pos, 1, &emb, &ple, -1, -1, false, true, true, false, true) {
-                return logits;
-            }
+            return match plan.forward_trunk_batch(
+                rocm, c, slot.id, pos, 1, &emb, &ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            ) {
+                Ok(out) => out.logits,
+                Err(_) => vec![0.0f32; c.vocab_size],
+            };
         }
         let mut x = vec![0.0f32; c.n_embd];
         self.embed_row(token, &mut x);
@@ -1115,11 +1308,20 @@ impl Model {
             if has_ple {
                 self.gather_ple_row(&slot.ple_token_hist, &mut ple);
             }
-            slot.tokens.push(token);
-            slot.n_past += 1;
-            if let Ok((ids, _)) = plan.forward_trunk_batch(rocm, &self.cfg, slot.id, pos, 1, &emb, &ple, -1, -1, false, false, true, false, true) {
-                return (ids.first().copied(), Vec::new());
-            }
+            return match plan.forward_trunk_batch(
+                rocm, &self.cfg, slot.id, pos, 1, &emb, &ple,
+                -1, -1, false, LogitMode::Argmax, true, false, true,
+            ) {
+                Ok(out) => {
+                    slot.tokens.push(token);
+                    slot.n_past += 1;
+                    (out.argmax_ids.first().copied(), Vec::new())
+                }
+                Err(_) => {
+                    slot.ple_token_hist.pop();
+                    (None, Vec::new())
+                }
+            };
         }
         let logits = self.eval_tokens(slot, &[token]);
         let argmax = logits
@@ -1255,7 +1457,7 @@ impl Model {
             block_out.fill(0.0);
             let is_recr = c.is_recurrent_layer(l);
             if !is_recr || self.tinfo(&format!("{}.attn_k.weight", pre)).is_some() {
-                self.run_qwen4_full_attn(&pre, &mut slot.layers[l], &block_in, pos, &mut block_out);
+                self.run_qwen4_full_attn(l, &pre, &mut slot.layers[l], &block_in, pos, &mut block_out);
             } else {
                 self.run_qwen4_gated_deltanet(&pre, &mut slot.layers[l], &block_in, &mut block_out);
             }
@@ -1345,7 +1547,7 @@ impl Model {
         let mut block_out = vec![0.0f32; d];
         let mut inject = vec![0.0f32; hc];
         self.hc_mix(&pre, "attn", &res_hc, &mut block_in, &mut inject);
-        self.run_qwen4_full_attn(&pre, &mut slot.layers[mtp_l], &block_in, pos, &mut block_out);
+        self.run_qwen4_full_attn(mtp_l, &pre, &mut slot.layers[mtp_l], &block_in, pos, &mut block_out);
         self.hc_combine(&mut res_hc, &block_out, &inject);
         self.hc_mix(&pre, "ffn", &res_hc, &mut block_in, &mut inject);
         block_out.fill(0.0);
@@ -1736,6 +1938,7 @@ impl Model {
 
     fn run_qwen4_full_attn(
         &self,
+        layer_idx: usize,
         pre: &str,
         layer_kv: &mut crate::kv_cache::LayerKvCache,
         x: &[f32],
@@ -1797,8 +2000,115 @@ impl Model {
         layer_kv.k.write(pos, &k);
         layer_kv.v.write(pos, &v);
 
+        // Exact QSA Lightning Indexer (`qwen4exp.cpp` + `ops.cpp` `ggml_compute_forward_qsa_select`):
+        let kpool = c.layer_qsa_kpool(layer_idx);
+        let wk_idx_n = format!("{}.indexer.k_proj.weight", pre);
+        let wq_idx_n = format!("{}.indexer.q_proj.weight", pre);
+        let mut qsa_selected: Option<Vec<usize>> = None;
+        if kpool >= 2 && self.tinfo(&wk_idx_n).is_some() && self.tinfo(&wq_idx_n).is_some() {
+            let idx_dim = c.idx_key_length;
+            let idx_heads = c.idx_head_count;
+            let rdim = c.rope_dim.min(idx_dim);
+            let mut k_raw = vec![0.0f32; idx_dim];
+            self.linear(&wk_idx_n, x, &mut k_raw);
+            let need_raw = (pos + 1) * idx_dim;
+            if layer_kv.idx_raw_buf.len() < need_raw {
+                layer_kv.idx_raw_buf.resize(need_raw, 0.0);
+            }
+            for (dst, &val) in layer_kv.idx_raw_buf[pos * idx_dim..need_raw].iter_mut().zip(k_raw.iter()) {
+                *dst = f16_to_f32(f32_to_f16(val));
+            }
+            layer_kv.idx_raw_count = pos + 1;
+
+            if (pos + 1) % kpool == 0 {
+                let blk = pos / kpool;
+                let first_pos = blk * kpool;
+                let mut avg = vec![0.0f32; idx_dim];
+                let inv_kp = 1.0 / (kpool as f32);
+                for m in 0..kpool {
+                    let tp = first_pos + m;
+                    let src = if tp == pos {
+                        &k_raw[..]
+                    } else {
+                        &layer_kv.idx_raw_buf[tp * idx_dim..(tp + 1) * idx_dim]
+                    };
+                    for i in 0..idx_dim {
+                        avg[i] += src[i] * inv_kp;
+                    }
+                }
+                let mut pooled = vec![0.0f32; idx_dim];
+                if let Some(knw) = self.f32_vec(&format!("{}.indexer.k_norm.weight", pre)) {
+                    rms_norm(&avg, knw, c.rms_eps, &mut pooled);
+                } else {
+                    rms_norm_unit(&avg, c.rms_eps, &mut pooled);
+                }
+                apply_rope_neox(&mut pooled, idx_dim, rdim, first_pos, c.rope_freq_base);
+                let need_pool = (blk + 1) * idx_dim;
+                if layer_kv.idx_k_pool.len() < need_pool {
+                    layer_kv.idx_k_pool.resize(need_pool, 0.0);
+                }
+                for (dst, &val) in layer_kv.idx_k_pool[blk * idx_dim..need_pool].iter_mut().zip(pooled.iter()) {
+                    *dst = f16_to_f32(f32_to_f16(val));
+                }
+            }
+
+            let n_vis = (pos + 1) / kpool;
+            let n_top = c.idx_top_k / kpool;
+            if n_vis > n_top && n_top > 0 {
+                let mut q_idx = vec![0.0f32; idx_heads * idx_dim];
+                self.linear(&wq_idx_n, x, &mut q_idx);
+                let qnw = self.f32_vec(&format!("{}.indexer.q_norm.weight", pre));
+                for ih in 0..idx_heads {
+                    let s = ih * idx_dim;
+                    let mut tmp = vec![0.0f32; idx_dim];
+                    if let Some(w) = qnw {
+                        rms_norm(&q_idx[s..s + idx_dim], w, c.rms_eps, &mut tmp);
+                    } else {
+                        rms_norm_unit(&q_idx[s..s + idx_dim], c.rms_eps, &mut tmp);
+                    }
+                    q_idx[s..s + idx_dim].copy_from_slice(&tmp);
+                }
+                apply_rope_neox(&mut q_idx, idx_dim, rdim, pos, c.rope_freq_base);
+                let q_scale = 1.0 / (idx_dim as f32).sqrt();
+                let mut blk_scores: Vec<(usize, f32)> = Vec::with_capacity(n_vis);
+                for blk in 0..n_vis {
+                    let kp = &layer_kv.idx_k_pool[blk * idx_dim..(blk + 1) * idx_dim];
+                    let mut sum_relu = 0.0f32;
+                    for ih in 0..idx_heads {
+                        let qh = &q_idx[ih * idx_dim..(ih + 1) * idx_dim];
+                        let dot: f32 = qh.iter().zip(kp.iter()).map(|(a, b)| a * b).sum::<f32>() * q_scale;
+                        if dot > 0.0 {
+                            sum_relu += dot;
+                        }
+                    }
+                    blk_scores.push((blk, sum_relu));
+                }
+                blk_scores.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                blk_scores.truncate(n_top);
+                let tail_start = n_vis * kpool;
+                let mut sel = Vec::with_capacity(n_top * kpool + (pos + 1 - tail_start));
+                for &(blk, _) in &blk_scores {
+                    for m in 0..kpool {
+                        sel.push(blk * kpool + m);
+                    }
+                }
+                for tp in tail_start..=pos {
+                    sel.push(tp);
+                }
+                qsa_selected = Some(sel);
+            }
+        }
+
         let mut attn = vec![0.0f32; q_dim];
-        self.attend_gqa(&q, layer_kv, pos, c.n_heads, c.n_kv_heads, c.head_dim, &mut attn);
+        if let Some(sel) = qsa_selected.as_deref() {
+            self.attend_gqa_selected(&q, layer_kv, sel, c.n_heads, c.n_kv_heads, c.head_dim, &mut attn);
+        } else {
+            self.attend_gqa(&q, layer_kv, pos, c.n_heads, c.n_kv_heads, c.head_dim, &mut attn);
+        }
         for (a, &gv) in attn.iter_mut().zip(gate.iter()) {
             *a *= sigmoid(gv);
         }
@@ -1816,9 +2126,24 @@ impl Model {
         head_dim: usize,
         out: &mut [f32],
     ) {
+        let positions: Vec<usize> = (0..=pos).collect();
+        self.attend_gqa_selected(q, kv, &positions, n_heads, n_kv_heads, head_dim, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_gqa_selected(
+        &self,
+        q: &[f32],
+        kv: &crate::kv_cache::LayerKvCache,
+        positions: &[usize],
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        out: &mut [f32],
+    ) {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let group = (n_heads / n_kv_heads).max(1);
-        let n_pos = pos + 1;
+        let n_pos = positions.len();
         let mut k_tmp = vec![0.0f32; head_dim];
         let mut v_tmp = vec![0.0f32; head_dim];
         let mut scores = vec![0.0f32; n_pos];
@@ -1827,18 +2152,18 @@ impl Model {
             let kvh = h / group;
             let qh = &q[h * head_dim..(h + 1) * head_dim];
             let kv_off = kvh * head_dim;
-            for t in 0..n_pos {
+            for (si, &t) in positions.iter().enumerate() {
                 kv.k.read_head_into(t, kv.kv_dim, kv_off, &mut k_tmp);
                 let mut dot = 0.0f32;
                 for i in 0..head_dim {
                     dot += qh[i] * k_tmp[i];
                 }
-                scores[t] = dot * scale;
+                scores[si] = dot * scale;
             }
             softmax_inplace(&mut scores);
             let oh = &mut out[h * head_dim..(h + 1) * head_dim];
             oh.fill(0.0);
-            for (t, &w) in scores.iter().enumerate() {
+            for (&t, &w) in positions.iter().zip(scores.iter()) {
                 kv.v.read_head_into(t, kv.kv_dim, kv_off, &mut v_tmp);
                 for i in 0..head_dim {
                     oh[i] += w * v_tmp[i];
@@ -2233,6 +2558,142 @@ pub mod tests {
         assert_eq!(logits_q4.len(), 16);
         assert!(logits_q4.iter().all(|v| v.is_finite()));
         let _ = std::fs::remove_file(&p_q4);
+    }
+
+    pub fn build_mini_qwen4exp_qsa_gguf(compress_ratio: i32) -> Vec<u8> {
+        let (vocab, embd, ff, n_exp, hc, lr) = (16usize, 64usize, 64usize, 4usize, 2usize, 32usize);
+        let mut rng = 0x2468_ace0u32;
+        let mut rf = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * 0.14
+        };
+        let ones = vec![1.0f32; embd];
+        let ones_hc = vec![1.0f32; embd * hc];
+        let ones_hd = vec![1.0f32; 16];
+        let tok_emb: Vec<f32> = (0..vocab * embd).map(|_| rf()).collect();
+        let out_head: Vec<f32> = (0..vocab * embd).map(|_| rf()).collect();
+        let di_w: Vec<f32> = (0..embd * hc * (lr + hc)).map(|_| rf()).collect();
+        let out_hc_d: Vec<f32> = (0..embd * hc * lr).map(|_| rf()).collect();
+        let up_w: Vec<f32> = (0..lr * embd * hc).map(|_| rf()).collect();
+        let wq_gate: Vec<f32> = (0..embd * (embd * 2)).map(|_| rf()).collect(); // 4 heads * 16 * 2 = 128
+        let wk: Vec<f32> = (0..embd * 32).map(|_| rf()).collect(); // 2 kv heads * 16 = 32
+        let wv: Vec<f32> = (0..embd * 32).map(|_| rf()).collect();
+        let wo: Vec<f32> = (0..embd * embd).map(|_| rf()).collect();
+        let idx_k: Vec<f32> = (0..embd * 16).map(|_| rf()).collect();
+        let idx_q: Vec<f32> = (0..embd * 32).map(|_| rf()).collect(); // 2 idx heads * 16 = 32
+        let router_w: Vec<f32> = (0..embd * n_exp).map(|_| rf()).collect();
+        let exps_w: Vec<f32> = (0..embd * ff * n_exp).map(|_| rf()).collect();
+        let sh_w: Vec<f32> = (0..embd * ff).map(|_| rf()).collect();
+        let tokens: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("t{}", i))).collect();
+
+        GgufBuilder::new()
+            .kv_str("general.architecture", "qwen4exp")
+            .kv_str("general.name", "mini-qwen4exp-qsa")
+            .kv_u32("qwen4exp.embedding_length", embd as u32)
+            .kv_u32("qwen4exp.block_count", 1)
+            .kv_u32("qwen4exp.full_attention_interval", 1)
+            .kv_arr("qwen4exp.attention.recurrent_layers", vec![GgufValue::Bool(false)])
+            .kv_arr("qwen4exp.attention.compress_ratios", vec![GgufValue::I32(compress_ratio)])
+            .kv_u32("qwen4exp.attention.indexer.head_count", 2)
+            .kv_u32("qwen4exp.attention.indexer.key_length", 16)
+            .kv_u32("qwen4exp.attention.indexer.top_k", 8)
+            .kv_u32("qwen4exp.hyper_connection.count", hc as u32)
+            .kv_u32("qwen4exp.hyper_connection.low_rank", lr as u32)
+            .kv_u32("qwen4exp.expert_count", n_exp as u32)
+            .kv_u32("qwen4exp.expert_used_count", 2)
+            .kv_u32("qwen4exp.expert_feed_forward_length", ff as u32)
+            .kv_u32("qwen4exp.attention.head_count", 4)
+            .kv_u32("qwen4exp.attention.head_count_kv", 2)
+            .kv_u32("qwen4exp.attention.key_length", 16)
+            .kv_u32("qwen4exp.rope.dimension_count", 16)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", tokens)
+            .kv_u32("tokenizer.ggml.eos_token_id", 4)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+            .tensor_f32("output.weight", vec![embd, vocab], &out_head)
+            .tensor_f32("blk.0.hc_attn_norm.weight", vec![embd * hc], &ones_hc)
+            .tensor_f32("blk.0.hc_attn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+            .tensor_f32("blk.0.hc_attn_up.weight", vec![lr, embd * hc], &up_w)
+            .tensor_f32("blk.0.attn_q.weight", vec![embd, embd * 2], &wq_gate)
+            .tensor_f32("blk.0.attn_k.weight", vec![embd, 32], &wk)
+            .tensor_f32("blk.0.attn_v.weight", vec![embd, 32], &wv)
+            .tensor_f32("blk.0.attn_q_norm.weight", vec![16], &ones_hd)
+            .tensor_f32("blk.0.attn_k_norm.weight", vec![16], &ones_hd)
+            .tensor_f32("blk.0.attn_output.weight", vec![embd, embd], &wo)
+            .tensor_f32("blk.0.indexer.k_proj.weight", vec![embd, 16], &idx_k)
+            .tensor_f32("blk.0.indexer.k_norm.weight", vec![16], &ones_hd)
+            .tensor_f32("blk.0.indexer.q_proj.weight", vec![embd, 32], &idx_q)
+            .tensor_f32("blk.0.indexer.q_norm.weight", vec![16], &ones_hd)
+            .tensor_f32("blk.0.hc_ffn_norm.weight", vec![embd * hc], &ones_hc)
+            .tensor_f32("blk.0.hc_ffn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+            .tensor_f32("blk.0.hc_ffn_up.weight", vec![lr, embd * hc], &up_w)
+            .tensor_f32("blk.0.ffn_gate_inp.weight", vec![embd, n_exp], &router_w)
+            .tensor_f32("blk.0.ffn_gate_inp_shexp.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.ffn_gate_shexp.weight", vec![embd, ff], &sh_w)
+            .tensor_f32("blk.0.ffn_up_shexp.weight", vec![embd, ff], &sh_w)
+            .tensor_f32("blk.0.ffn_down_shexp.weight", vec![ff, embd], &sh_w)
+            .tensor_f32("blk.0.ffn_gate_exps.weight", vec![embd, ff, n_exp], &exps_w)
+            .tensor_f32("blk.0.ffn_up_exps.weight", vec![embd, ff, n_exp], &exps_w)
+            .tensor_f32("blk.0.ffn_down_exps.weight", vec![ff, embd, n_exp], &exps_w)
+            .tensor_f32("output_hc_norm.weight", vec![embd * hc], &ones_hc)
+            .tensor_f32("output_hc_down.weight", vec![embd * hc, lr], &out_hc_d)
+            .tensor_f32("output_hc_up.weight", vec![lr, embd * hc], &up_w)
+            .build()
+    }
+
+    #[test]
+    fn qwen4_qsa_indexer_fastpath_sparse_selection_and_gpu_parity() {
+        let p_qsa = std::env::temp_dir().join("ferrum_mini_qwen4_qsa.gguf");
+        let p_dense = std::env::temp_dir().join("ferrum_mini_qwen4_dense.gguf");
+        std::fs::write(&p_qsa, build_mini_qwen4exp_qsa_gguf(4)).unwrap();
+        std::fs::write(&p_dense, build_mini_qwen4exp_qsa_gguf(0)).unwrap();
+
+        let seq: Vec<u32> = (0..21).map(|i| (i * 3 + 1) as u32 % 16).collect();
+        // Below QSA threshold (pos <= 10 -> n_vis = 2 == n_top = 8/4 = 2), QSA == dense!
+        let m_qsa_cpu = Model::load(&p_qsa, HybridEngine::init(BackendChoice::Cpu, None, 2, None), LoadOptions::default(), None).unwrap();
+        let m_den_cpu = Model::load(&p_dense, HybridEngine::init(BackendChoice::Cpu, None, 2, None), LoadOptions::default(), None).unwrap();
+        let mut pool_q = m_qsa_cpu.new_kv_pool();
+        let mut pool_d = m_den_cpu.new_kv_pool();
+        let (sq, _, _) = pool_q.acquire_slot(&seq).unwrap();
+        let (sd, _, _) = pool_d.acquire_slot(&seq).unwrap();
+        let l_q11 = m_qsa_cpu.eval_tokens(&mut pool_q.slots[sq], &seq[..11]);
+        let l_d11 = m_den_cpu.eval_tokens(&mut pool_d.slots[sd], &seq[..11]);
+        let diff_short = l_q11.iter().zip(l_d11.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff_short < 1e-6, "below idx_top_k QSA must equal dense: diff={}", diff_short);
+
+        // Above QSA threshold (pos = 20 -> n_vis = 5 > n_top = 2, plus 1 tail token at pos 20):
+        let l_q21 = m_qsa_cpu.eval_tokens(&mut pool_q.slots[sq], &seq[11..21]);
+        let l_d21 = m_den_cpu.eval_tokens(&mut pool_d.slots[sd], &seq[11..21]);
+        assert!(l_q21.iter().all(|v| v.is_finite()));
+        let diff_long = l_q21.iter().zip(l_d21.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff_long > 1e-5, "above idx_top_k QSA sparse top-2 blocks must differ from dense: diff={}", diff_long);
+
+        // If ROCm GPU is present on this machine, verify RocmQwen4Plan paged KV + QSA + Top-K parity!
+        let eng_rocm = HybridEngine::init(BackendChoice::Rocm, None, 2, None);
+        if eng_rocm.gpu.is_some() {
+            let mut opts = LoadOptions::default();
+            opts.n_slots = 2;
+            opts.unified_kv = true;
+            opts.n_ctx = 512;
+            let m_gpu = Model::load(&p_qsa, eng_rocm, opts, None).unwrap();
+            assert!(m_gpu.has_rocm_qwen4());
+            let mut pool_g = m_gpu.new_kv_pool();
+            // Verify CPU KvVec was NOT allocated when rocm_qwen4 owns KV!
+            assert_eq!(pool_g.slots[0].layers[0].kv_dim, 0);
+            let (sg, r0, _) = pool_g.acquire_slot(&seq).unwrap();
+            m_gpu.notify_slot_acquired(sg, r0);
+            let mut sp = crate::sampler::SamplingParams::default();
+            sp.temperature = 0.6;
+            sp.top_k = 8;
+            let (_, tk_gpu, _) = m_gpu.eval_tokens_prefill_with_params(&mut pool_g.slots[sg], &seq[..20], Some(&sp), true, false);
+            assert_eq!(tk_gpu.len(), 8);
+            let l_g21 = m_gpu.forward_token(&mut pool_g.slots[sg], seq[20], 20);
+            let gpu_diff = l_q21.iter().zip(l_g21.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(gpu_diff < 5e-3, "ROCm GPU QSA vs CPU QSA diff={}", gpu_diff);
+        }
+
+        let _ = std::fs::remove_file(&p_qsa);
+        let _ = std::fs::remove_file(&p_dense);
     }
 
     #[test]

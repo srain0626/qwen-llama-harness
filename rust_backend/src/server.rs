@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::chat::{extract_reasoning_and_tools, format_chat_prompt, json};
+use crate::chat::{
+    collect_tool_names, extract_reasoning_and_tools, extract_reasoning_and_tools_with_known,
+    format_chat_prompt, json,
+};
 use crate::kv_cache::{KvPool, SlotLive};
 use crate::model::{Model, SpecType};
 use crate::sampler::{Sampler, SamplingParams, ThinkingGuard};
@@ -460,8 +463,12 @@ fn generate_for_prompt(
 
     let (slot_id, reuse_n, sim) = {
         let mut pool = state.kv_pool.lock().unwrap();
-        pool.acquire_slot(&prompt_ids)
-            .ok_or_else(|| "all inference slots busy".to_string())?
+        state.model.sync_kv_pool_before_acquire(&mut pool);
+        let acq = pool
+            .acquire_slot(&prompt_ids)
+            .ok_or_else(|| "all inference slots busy".to_string())?;
+        state.model.notify_slot_acquired(acq.0, acq.1);
+        acq
     };
     let f_keep = (reuse_n as f64) / (prompt_n.max(1) as f64);
     eprintln!("selected slot by LCP similarity, f_sim_best = {:.3}, f_keep = {:.3}", sim, f_keep);
@@ -511,9 +518,10 @@ fn generate_for_prompt(
             && state.model.opts.spec_draft_n_max > 0;
         let is_greedy = params.temperature <= 1e-5;
 
-        let (first_id_opt, mut logits) = state.model.eval_tokens_prefill(
+        let (first_id_opt, first_topk, mut logits) = state.model.eval_tokens_prefill_with_params(
             &mut slot,
             eval_slice,
+            Some(params),
             !is_greedy || !use_rocm_fast,
             use_rocm_fast && want_mtp,
         );
@@ -583,6 +591,8 @@ fn generate_for_prompt(
                 forced
             } else if is_greedy {
                 first_id_opt.unwrap_or(0)
+            } else if !first_topk.is_empty() {
+                sampler.sample_from_topk(&first_topk, params)
             } else {
                 sampler.sample(&mut logits, &history, params)
             };
@@ -845,6 +855,7 @@ fn generate_for_prompt(
         let mut pool = state.kv_pool.lock().unwrap();
         slot.busy = false;
         pool.slots[slot_id] = slot;
+        state.model.notify_slot_released(slot_id);
         live.busy.store(false, Ordering::Relaxed);
         eprintln!("slot release: id {} | task {} | stop processing: n_tokens = {}, truncated = 0", slot_id, task_id, n_past_final);
     }
@@ -1057,9 +1068,20 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
         .or_else(|| v.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")))
         .and_then(|x| x.as_str());
 
+    let tool_choice_none = v
+        .get("tool_choice")
+        .and_then(|x| x.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let raw_tools = if tool_choice_none {
+        None
+    } else {
+        v.get("tools").and_then(|x| x.as_arr())
+    };
+    let known_tools = collect_tool_names(raw_tools);
+
     let (prompt, started_in_think) = if is_chat {
         let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
-        let tools = v.get("tools").and_then(|x| x.as_arr());
         let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
         let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
         format_chat_prompt(
@@ -1067,7 +1089,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
             has_im,
             has_l3,
             msgs,
-            tools,
+            raw_tools,
             enable_thinking,
             effort,
             state.model.opts.preserve_thinking,
@@ -1174,7 +1196,8 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));
     if is_chat {
-        let (reasoning, content, tcs) = extract_reasoning_and_tools(&gen.text, started_in_think);
+        let (reasoning, content, tcs) =
+            extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
         let mut msg = BTreeMap::new();
         msg.insert("role".to_string(), json::Val::Str("assistant".to_string()));
         msg.insert("content".to_string(), json::Val::Str(content));

@@ -84,7 +84,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.15.3"
+VERSION = "3.16.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -577,9 +577,9 @@ Deep workflow (quality over speed — do not rush to finish):
 3) Execute: Change one coherent thing at a time. Check diffs after edits.
 4) Verify: Run tests/reproductions/checks matching your acceptance criteria and record method + result in `note` kind='verify'. Changes made after the last verification are NOT done.
 5) Reflect: Before concluding, critique your work in `note` kind='reflect'. Look for unsupported claims, unchecked assumptions, alternative explanations, or missed edge cases. Loop back if you find gaps.
-6) Conclude: Only claim what is backed by evidence in your ledger. Clearly label anything unverified. Respond in the same language as the user's request. Your final answer MUST end with these evidence fields (the quality gate rejects answers without them):
+6) Conclude: Only claim what is backed by evidence in your ledger. Clearly label anything unverified. Respond in the same language as the user's request. Your final answer MUST include these machine-checkable evidence fields (in the closing lines, or as `head:` + `verify:`/`ver:`/`ev:` fields in structured protocol replies):
 head: <git head SHA you verified, or n/a if no repo was touched>
-verify: <exact verification command or probe> => <observed result, e.g. exit=0 / 23 passed>
+verify: <exact verification command or probe> => <observed result, e.g. exit=0 / 23 passed> (or `ev: verify <cmd> => <result>`)
 Every blocking/non-blocking finding you report must carry a reproduction probe (command + observed output) or an exact file:line location; findings without either are rejected as unsubstantiated.
 
 Tool-argument size rule: keep every tool call's arguments short (inline command/script under ~4000 chars). Never inline a large script, heredoc, or base64 blob into run_command/remote_exec — generation can be truncated at the token cap and the server then fails to parse the tool-call JSON. Write scripts to a file with write_file (in chunks via edit_file if large), then run the file.
@@ -944,6 +944,7 @@ def default_config() -> dict:
         "api_key_env": "LLAMA_API_KEY",
         "api_key_file": "",
         "model": os.environ.get("LLAMA_MODEL") or os.environ.get("QWEN_MODEL") or "auto",
+        "harness_runtime": os.environ.get("QWEN_HARNESS_RUNTIME") or "auto",  # auto | rust | python
         "write_root": os.getcwd(),
         "read_roots": {},
         # 0 = tiered budget from "steps" below. A non-zero, non-48 value is
@@ -3166,6 +3167,8 @@ class Harness:
     )
 
     def call(self, name: str, args: dict, attempt: int = 1) -> str:
+        if isinstance(args, dict):
+            name, args = _resolve_tool_alias(name, args, has_remote=bool(self.remote.get("host")))
         self.stats["tool_calls"] += 1
         self.set_status(phase=f"tool {name}")
         if name in self.TOOL_NAMES and isinstance(args, dict):
@@ -3832,8 +3835,8 @@ _TOOL_ARG_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "list_dir": {"path": ("file_path", "filepath", "file")},
     "grep": {"pattern": ("query", "regex"), "glob": ("include",)},
     "remote_grep": {"pattern": ("query", "regex"), "glob": ("include",)},
-    "run_command": {"argv": ("cmd", "command", "args"), "cwd": ("workdir", "dir")},
-    "remote_exec": {"argv": ("cmd", "command", "args"), "cwd": ("workdir", "dir")},
+    "run_command": {"argv": ("cmd", "command", "args", "script", "input"), "cwd": ("workdir", "dir")},
+    "remote_exec": {"argv": ("cmd", "command", "args", "script", "input"), "cwd": ("workdir", "dir")},
     "git": {"args": ("argv",), "path": ("cwd",)},
     "note": {"text": ("content", "body"), "kind": ("type", "category")},
     "delegate_subtasks": {"tasks": ("subtasks", "prompts", "queries")},
@@ -3921,20 +3924,86 @@ def _normalize_tool_args(name: str, args: dict, default_shell: str = "direct") -
     return out
 
 
-def _is_known_tool_name(name: object, allowed_extra: set[str]) -> bool:
-    return isinstance(name, str) and (
-        name in Harness.TOOL_NAMES or name in allowed_extra or name.startswith("mcp__")
+_TOOL_NAME_ALIASES: dict[str, str] = {
+    "bash": "run_command",
+    "sh": "run_command",
+    "shell": "run_command",
+    "terminal": "run_command",
+    "exec": "run_command",
+    "cmd": "run_command",
+    "powershell": "run_command",
+    "pwsh": "run_command",
+    "cat": "read_file",
+    "view_file": "read_file",
+    "open_file": "read_file",
+    "read": "read_file",
+    "write": "write_file",
+    "edit": "edit_file",
+    "replace": "edit_file",
+    "rg": "grep",
+    "search": "grep",
+    "find_in_files": "grep",
+    "ls": "list_dir",
+    "dir": "list_dir",
+}
+
+
+def _looks_remote_posix_target(text: object) -> bool:
+    s = str(text or "").strip()
+    return bool(
+        s.startswith(("/data/", "/home/", "/tmp/", "/var/", "/etc/", "/opt/", "/usr/", "wt:", "repo:"))
+        or re.search(r"(?:^|\s)/(?:data|home|tmp|opt|var)/", s)
     )
 
 
-def _parse_xml_tool_call(text: str, allowed_extra: set[str]) -> tuple[str, dict] | None:
-    """Parse Qwen XML <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>."""
+def _resolve_tool_alias(name: str, args: dict, has_remote: bool = False) -> tuple[str, dict]:
+    """Map hallucinated tool names (e.g. bash/sh/cat/rg) and Anthropic `input` wrappers to canonical tools."""
+    out = dict(args) if isinstance(args, dict) else {}
+    if isinstance(out.get("input"), dict) and set(out.keys()).issubset({"id", "name", "tool", "type", "input"}):
+        out = dict(out["input"])
+    raw_name = str(name or "").strip()
+    mapped = _TOOL_NAME_ALIASES.get(raw_name.lower())
+    if not mapped:
+        return raw_name, out
+    if has_remote and os.name == "nt":
+        probe = (
+            out.get("path") or out.get("file_path") or out.get("filepath") or out.get("file")
+            or out.get("cwd") or out.get("workdir") or out.get("command") or out.get("cmd")
+            or out.get("argv") or ""
+        )
+        if _looks_remote_posix_target(probe):
+            remote_pair = {
+                "run_command": "remote_exec",
+                "read_file": "remote_read",
+                "write_file": "remote_write",
+                "edit_file": "remote_edit",
+                "grep": "remote_grep",
+            }.get(mapped)
+            if remote_pair:
+                mapped = remote_pair
+    return mapped, out
+
+
+def _is_known_tool_name(name: object, allowed_extra: set[str]) -> bool:
+    return isinstance(name, str) and (
+        name in Harness.TOOL_NAMES
+        or name in allowed_extra
+        or name.lower() in _TOOL_NAME_ALIASES
+        or name.startswith("mcp__")
+    )
+
+
+def _parse_xml_tool_calls_all(text: str, allowed_extra: set[str]) -> list[tuple[str, dict]]:
+    """Parse one or more Qwen XML <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call> blocks (including unclosed trailing tags)."""
     if "<function=" not in text:
-        return None
+        return []
     blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", text, re.S)
+    if not blocks and "<tool_call>" in text:
+        blocks = [text.split("<tool_call>", 1)[1]]
     candidates = blocks if blocks else [text]
-    for blk in reversed(candidates):
-        m = re.search(r"<function=([A-Za-z0-9_.-]+)>\s*(.*?)\s*</function>", blk, re.S)
+    found: list[tuple[str, dict]] = []
+    for blk in candidates:
+        m = re.search(r"<function=([A-Za-z0-9_.-]+)>\s*(.*?)(?:</function>|$)", blk, re.S)
         if not m:
             continue
         name, inner = m.group(1).strip(), m.group(2)
@@ -3945,11 +4014,12 @@ def _parse_xml_tool_call(text: str, allowed_extra: set[str]) -> tuple[str, dict]
             try:
                 obj = json.loads(stripped)
                 if isinstance(obj, dict):
-                    return name, obj
+                    found.append((name, obj))
+                    continue
             except json.JSONDecodeError:
                 pass
         params: dict = {}
-        for pm in re.finditer(r"<parameter=([A-Za-z0-9_.-]+)>(.*?)</parameter>", inner, re.S):
+        for pm in re.finditer(r"<parameter=([A-Za-z0-9_.-]+)>(.*?)(?:</parameter>|$)", inner, re.S):
             pk, raw_v = pm.group(1).strip(), pm.group(2)
             if raw_v.startswith("\r\n"):
                 raw_v = raw_v[2:]
@@ -3968,21 +4038,47 @@ def _parse_xml_tool_call(text: str, allowed_extra: set[str]) -> tuple[str, dict]
                 except json.JSONDecodeError:
                     val = raw_v
             params[pk] = val
-        return name, params
-    return None
+        found.append((name, params))
+    return found
 
 
-def parse_text_tool_call(content: str, extra_names=None,
-                         reasoning: str = "") -> tuple[str, dict] | None:
-    """Fallback JSON / Qwen-XML tool-call parser (with reasoning-tail rescue)."""
+def _parse_xml_tool_call(text: str, allowed_extra: set[str]) -> tuple[str, dict] | None:
+    """Parse Qwen XML <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>."""
+    found = _parse_xml_tool_calls_all(text, allowed_extra)
+    return found[-1] if found else None
+
+
+def parse_all_text_tool_calls(content: str, extra_names=None,
+                              reasoning: str = "") -> list[tuple[str, dict]]:
+    """Rescue one or more XML, JSON (OpenAI/Anthropic `input`), or Markdown (`**tool**` + fenced JSON) tool calls."""
     allowed_extra = set(extra_names or ())
     raw_content = content or ""
-    xml_call = _parse_xml_tool_call(raw_content, allowed_extra)
-    if xml_call:
-        return xml_call
+    xml_calls = _parse_xml_tool_calls_all(raw_content, allowed_extra)
+    if xml_calls:
+        return xml_calls
+
+    # Markdown `**tool_name**\n```json\n{...}\n```` blocks
+    md_calls: list[tuple[str, dict]] = []
+    for mm in re.finditer(
+        r"(?m)^(?:\*\*([A-Za-z0-9_.-]+):?\*\*|###\s+`?([A-Za-z0-9_.-]+)`?)\s*\r?\n(?:\s*\r?\n)?```(?:json)?\s*\r?\n(.*?)\r?\n```",
+        raw_content, re.S,
+    ):
+        cand_name = (mm.group(1) or mm.group(2) or "").strip()
+        if not _is_known_tool_name(cand_name, allowed_extra):
+            continue
+        try:
+            jobj = json.loads(mm.group(3).strip())
+            if isinstance(jobj, dict):
+                md_calls.append((cand_name, jobj))
+        except json.JSONDecodeError:
+            continue
+    if md_calls:
+        return md_calls
+
     text = re.sub(r"```(?:json)?|```", "", raw_content).strip()
     decoder = json.JSONDecoder()
     pos = 0
+    json_calls: list[tuple[str, dict]] = []
     while True:
         idx = text.find("{", pos)
         if idx < 0:
@@ -3996,25 +4092,49 @@ def parse_text_tool_call(content: str, extra_names=None,
         if not isinstance(obj, dict):
             continue
         name = obj.get("tool") or obj.get("name")
+        if not name and isinstance(obj.get("function"), dict):
+            name = obj["function"].get("name")
         if not _is_known_tool_name(name, allowed_extra):
             continue
         args = None
         has_wrapper = False
-        for key in ("args", "arguments", "parameters"):
+        for key in ("args", "arguments", "parameters", "input"):
             if key in obj:
                 args = obj[key]
                 has_wrapper = True
                 break
+        if not has_wrapper and isinstance(obj.get("function"), dict) and "arguments" in obj["function"]:
+            raw_fa = obj["function"]["arguments"]
+            if isinstance(raw_fa, str):
+                try:
+                    args = json.loads(raw_fa)
+                    has_wrapper = True
+                except json.JSONDecodeError:
+                    pass
+            elif isinstance(raw_fa, dict):
+                args = raw_fa
+                has_wrapper = True
         if has_wrapper and isinstance(args, dict):
-            return name, args
-        if not has_wrapper:
-            flat_args = {k: v for k, v in obj.items() if k not in ("tool", "name")}
-            return name, flat_args
-    # Rescue llama.cpp reasoning-content leakage when content is empty.
-    if not raw_content.strip() and reasoning and "<tool_call>" in reasoning[-1500:]:
-        tail = reasoning[-1500:]
-        return _parse_xml_tool_call(tail, allowed_extra)
-    return None
+            json_calls.append((str(name), args))
+            continue
+        if not has_wrapper and ("tool" in obj or len(obj) > 1):
+            flat_args = {k: v for k, v in obj.items() if k not in ("tool", "name", "id", "type")}
+            json_calls.append((str(name), flat_args))
+    if json_calls:
+        return json_calls
+
+    # Rescue reasoning-content `<tool_call>` / `<function=` leakage.
+    if reasoning and ("<tool_call>" in reasoning[-2000:] or "<function=" in reasoning[-2000:]):
+        tail = reasoning[-2000:]
+        return _parse_xml_tool_calls_all(tail, allowed_extra)
+    return []
+
+
+def parse_text_tool_call(content: str, extra_names=None,
+                         reasoning: str = "") -> tuple[str, dict] | None:
+    """Fallback JSON / Qwen-XML tool-call parser (with reasoning-tail rescue)."""
+    calls = parse_all_text_tool_calls(content, extra_names=extra_names, reasoning=reasoning)
+    return calls[0] if calls else None
 
 
 def _msg_chars(m: dict) -> int:
@@ -4255,7 +4375,16 @@ _HEAD_FIELD_RE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?\*{0,2}head(?:\*{0,2}\s*[:=]|[:=]\s*\*{0,2})\s*"
     r"([0-9a-f]{7,40}|n/a|none|-)(?:\s|$|[,;)])")
 _VERIFY_FIELD_RE = re.compile(
-    r"(?im)^\s*(?:[-*]\s*)?\*{0,2}verify(?:\*{0,2}\s*[:=]|[:=]\s*\*{0,2})\s*(.+?)\s*(?:=>|->)\s*(\S.*)$")
+    r"(?im)^\s*(?:[-*]\s*)?\*{0,2}(?:verify|ver|ev)(?:\*{0,2}\s*[:=]|[:=]\s*\*{0,2})\s*(?:verify\s+)?(.+?)\s*(?:=>|->)\s*(\S.*)$")
+_PL2_EV_VERIFY_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?\*{0,2}(?:ev|ver)(?:\*{0,2}\s*[:=]|[:=]\s*\*{0,2})\s*(?:verify\s+)?"
+    r"(?=.*(?:\b(?:pytest|cargo|git|python3?|rustc|node|npm|make|rg|grep|read_file|remote_\w+|run_command)\b|[\w./-]+\.(?:py|rs|sh|js|ts|json|toml)\b))"
+    r"(?=.*(?:\b(?:rc|exit)\s*=\s*\d+|\b\d+\s*(?:passed|failed|tests?)\b|\bPASS(?:ED)?\b|통과|성공))"
+    r"(.{8,})$"
+)
+_FINAL_REPORT_TODO_RE = re.compile(
+    r"(?i)\b(?:report|result|pl[12]|submit|post|reply|conclude|final\s+answer|emit\s+result)\b|보고|답변|결론|회신|전송|제출"
+)
 _FILE_LINE_RE = re.compile(r"[\w./\\-]+\.\w{1,8}:\d+")
 # A finding label, not prose: blk/nb with count or colon, blocking/non-blocking
 # as a label, or Korean 차단/비차단 as a label (not "차단 없음" / "blocking I/O").
@@ -4302,6 +4431,8 @@ def evidence_field_gaps(draft: str, mutated: bool = False) -> list[str]:
             and len(result) >= 3
             and bool(re.search(r"\d|pass|fail|exit|ok|성공|통과|완료|확인", result, re.I))
         )
+    elif _PL2_EV_VERIFY_RE.search(tail):
+        verify_ok = True
     if not verify_ok:
         gaps.append("final answer missing evidence field "
                     "`verify: <command or probe> => <observed result>`")
@@ -4349,11 +4480,25 @@ def quality_gaps(h: Harness, mode: str = "strict", draft: str = "",
             gaps.append("missing `note` kind='reflect' (self-critique unsupported claims & edge cases)")
         elif h.last_reflect_step < h.last_verify_step:
             gaps.append("missing `note` kind='reflect' after verification")
+    if (mode == "strict" and int(h.stats.get("tool_calls") or 0) > 0
+            and (int(h.stats.get("gate_rejections") or 0) > 0 or qcfg.get("require_execution_tool") is True)):
+        tc_map = h.stats.get("tool_counts") if isinstance(h.stats.get("tool_counts"), dict) else {}
+        called_names = [k for k, v in tc_map.items() if isinstance(v, dict) and int(v.get("calls") or 0) > 0]
+        if called_names and all(k in ("todo", "note") for k in called_names):
+            gaps.append(
+                "no real inspection or verification tool executed yet (only todo/note ledger calls were made — "
+                "invoke actual tools such as read_file, grep, run_command, git, or remote_* to gather real evidence)"
+            )
     if not h.todos:
         gaps.append("no todos recorded (use `todo` action='set' and mark items done)")
     else:
-        open_todos = [t["text"] for t in h.todos if not t.get("done")]
-        if open_todos:
+        open_idx = [i for i, t in enumerate(h.todos) if not t.get("done")]
+        if (len(open_idx) == 1 and len(h.todos) >= 2 and open_idx[0] == len(h.todos) - 1
+                and not gaps and _FINAL_REPORT_TODO_RE.search(str(h.todos[-1].get("text") or ""))):
+            h.todos[-1]["done"] = True
+            open_idx = []
+        if open_idx:
+            open_todos = [h.todos[i]["text"] for i in open_idx]
             gaps.append(f"incomplete todos: {open_todos[:3]}")
     if evidence_fields and draft:
         mutated = bool(h.last_repo_mutation_step) if hasattr(h, "last_repo_mutation_step") else bool(h.last_mutation_step)
@@ -9004,6 +9149,84 @@ def export_finetune_dataset(
 
 
 # ---------- Main Agent Loop ----------
+def run_rust_agent(task: str, cfg: dict | None = None, think: str | None = None,
+                   context: str = "", header: str = "", task_id=None, title: str = "",
+                   task_tier: str | None = None, adversarial: bool | None = None,
+                   cancel_event: threading.Event | None = None) -> tuple[str, dict]:
+    """Execute the task through the zero-crate pure-Rust `ferrum agent` runtime (<10 MB RSS)."""
+    eff_cfg = dict(cfg or load_config())
+    ferrum_bin = find_ferrum_binary(eff_cfg)
+    if not ferrum_bin:
+        raise FileNotFoundError("ferrum binary not found for Rust agent runtime")
+    clean_cfg = json.loads(json.dumps(eff_cfg, default=str))
+    payload = {
+        "task": task,
+        "cfg": clean_cfg,
+        "context": context or "",
+        "header": header or "",
+        "title": title or "",
+    }
+    if task_id is not None:
+        payload["task_id"] = task_id
+    if think:
+        payload["think"] = normalize_think(think)
+    if task_tier:
+        payload["task_tier"] = task_tier
+    if adversarial is not None:
+        payload["adversarial"] = bool(adversarial)
+
+    fd, out_json = tempfile.mkstemp(prefix="ferrum_agent_out_", suffix=".json")
+    os.close(fd)
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [ferrum_bin, "agent", "--task-stdin", "--json-out", out_json],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **_headless(),
+        )
+        stdin_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_bytes)
+            finally:
+                proc.stdin.close()
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                proc.kill()
+                proc.wait(timeout=5)
+                return "BLOCKED: cancelled by user", {
+                    "state": "done", "phase": "cancelled", "engine": "ferrum-agent-rs",
+                    "steps": 0, "reward": 0.0, "stats": {}, "todos": [],
+                }
+            time.sleep(0.03)
+        stderr_txt = (proc.stderr.read().decode("utf-8", "replace") if proc.stderr else "").strip()
+        if os.path.isfile(out_json) and os.path.getsize(out_json) > 0:
+            with open(out_json, encoding="utf-8") as f:
+                res = json.load(f)
+            return str(res.get("answer") or ""), dict(res.get("summary") or {})
+        stdout_txt = (proc.stdout.read().decode("utf-8", "replace") if proc.stdout else "").strip()
+        if rc != 0:
+            raise RuntimeError(f"ferrum agent exited with code {rc}: {_redact(stderr_txt or stdout_txt)}")
+        return stdout_txt, {"state": "done", "phase": "completed", "engine": "ferrum-agent-rs"}
+    finally:
+        if proc is not None:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        try:
+            os.remove(out_json)
+        except OSError:
+            pass
+
+
 def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
               context: str = "", harness: Harness | None = None, header: str = "",
               task_id=None, title: str = "", checkpoint_path: str | None = None,
@@ -9260,6 +9483,11 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
         f"\n[RL Policy Tactic: {rl_tactic}]\n{RL_TACTIC_ARMS[rl_tactic]}"
         if rl_tactic in RL_TACTIC_ARMS else ""
     )
+    bound_tool_names = [
+        s["function"]["name"]
+        for s in h.active_tool_schemas(step_tier=step_tier, is_adversarial=is_adversarial)
+        if isinstance(s.get("function"), dict) and s["function"].get("name")
+    ]
     sys_content = (
         str(_subagent_override["system"])
         if (_subagent_override and _subagent_override.get("system"))
@@ -9273,6 +9501,7 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
     ) + (
         f"\nDefault local shell: {h.default_shell}\nAllowed roots: {roots_str}"
         + (f"\nRemote host: {h.remote['host']}" if h.remote.get("host") else "")
+        + f"\nBound tools ({len(bound_tool_names)}): {', '.join(bound_tool_names)}"
         + ("" if is_subagent else (f"\n\n{extra_sys}" if extra_sys else ""))
         + ("" if is_subagent else ("\n\n" + h.memory_text(task) if h.memory_text(task) else ""))
     )
@@ -9581,13 +9810,18 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                      "(finish_reason=length). Keep reasoning concise and immediately emit a "
                                      "tool call or final answer."})
                     continue
-                parsed = parse_text_tool_call(
+                parsed_all = parse_all_text_tool_calls(
                     content, extra_names=h._extra_tools.keys(), reasoning=reasoning
                 )
-                if parsed:
-                    name, args = parsed
-                    calls = [{"id": f"text{step}", "type": "function",
-                              "function": {"name": name, "arguments": json.dumps(args)}}]
+                if parsed_all:
+                    calls = [
+                        {
+                            "id": f"text{step}_{ci}" if ci else f"text{step}",
+                            "type": "function",
+                            "function": {"name": p_name, "arguments": json.dumps(p_args)},
+                        }
+                        for ci, (p_name, p_args) in enumerate(parsed_all)
+                    ]
                 else:
                     draft = content or f"Blocked: empty response (finish_reason={finish_reason or 'unknown'})"
                     gaps = quality_gaps(h, mode=q_mode, draft=draft,
@@ -9604,10 +9838,23 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                                 "prompt": list(ft_turns),
                                 "rejected": {"role": "assistant", "reasoning_content": reasoning, "content": draft},
                             }
+                        exec_tools = [t for t in bound_tool_names if t not in ("todo", "note")]
+                        tc_map = h.stats.get("tool_counts") if isinstance(h.stats.get("tool_counts"), dict) else {}
+                        has_real_exec = any(
+                            k not in ("todo", "note") and isinstance(v, dict) and int(v.get("calls") or 0) > 0
+                            for k, v in tc_map.items()
+                        )
+                        bootstrap_hint = (
+                            f"\nBound execution/inspection tools ARE available right now: {', '.join(exec_tools)}. "
+                            "Emit real `<tool_call><function=...>` calls (start with `todo` + `note` kind='plan' "
+                            "AND an actual inspection/execution tool) — do NOT fill the ledger without running real tools."
+                            if (exec_tools and not has_real_exec) else ""
+                        )
                         messages.append({"role": "assistant", "content": draft})
                         messages.append({"role": "user", "content":
                                          "[Quality Gate] Cannot accept final answer yet. Missing:\n- "
                                          + "\n- ".join(gaps)
+                                         + bootstrap_hint
                                          + "\nVerify with tools, update your ledger, then answer again."})
                         if ft_on:
                             ft_turns.append({"role": "assistant", "reasoning_content": reasoning, "content": draft})
@@ -10073,10 +10320,11 @@ def cmd_doctor(cfg: dict) -> int:
     b_caps = info.get("backend_capabilities") if isinstance(info.get("backend_capabilities"), dict) else {}
     print(f"Backend:     {b_caps.get('provider', 'llama.cpp')} (effort={b_caps.get('reasoning_effort_levels') or 'toggle-only'}, kv_guard={'on' if b_caps.get('kv_prefix_mutates_on_effort_change', True) else 'off'})")
     ferrum_bin = find_ferrum_binary(cfg)
+    rt_mode = str(cfg.get("harness_runtime") or "auto").strip().lower()
     if ferrum_bin:
-        print(f"Ferrum:      {ferrum_bin}")
+        print(f"Ferrum:      {ferrum_bin} (harness_runtime={rt_mode} -> active={'ferrum-agent-rs' if rt_mode in ('auto', 'rust') else 'python'})")
     else:
-        print("Ferrum:      not built (run: cargo build --release in rust_backend/)")
+        print(f"Ferrum:      not built (harness_runtime={rt_mode} -> active=python; build in rust_backend/)")
     t_pol = cfg.get("think_policy") if isinstance(cfg.get("think_policy"), dict) else {}
     t_stats = _load_json_safe(os.path.join(st_dir, "think-stats.json"), {})
     print(f"Think:       mode={normalize_think(cfg.get('think') or 'auto')} ({t_pol.get('floor', 'low')}..{t_pol.get('ceiling', 'high')}, kv_switch_max={t_pol.get('kv_switch_max_tokens', 1800)}, learned_tiers={sorted(t_stats.keys()) if isinstance(t_stats, dict) else []})")
@@ -10180,6 +10428,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--adversarial", action="store_true",
                     help="Force adversarial PR review protocol (5-vector differential audit & hypothesis gate)")
     ap.add_argument("--task-id", help="Task ID for checkpoint resume")
+    ap.add_argument("--runtime", choices=["auto", "rust", "python"],
+                    help="Agent harness runtime: auto (prefer pure-Rust ferrum agent), rust, or python")
     ap.add_argument("--output-format", choices=["text", "json"], default="text")
     ap.add_argument("--chat", action="store_true", help="Interactive multi-turn REPL")
     ap.add_argument("--gui", action="store_true", help="Launch ultra-lightweight standalone GUI (live dash, workspace, analytics, settings)")
@@ -10222,6 +10472,8 @@ def main(argv: list[str] | None = None) -> int:
                       api_base=args.api, model=args.model)
     if args.mode:
         cfg.setdefault("quality", {})["mode"] = args.mode
+    if args.runtime:
+        cfg["harness_runtime"] = args.runtime
     if args.doctor:
         return cmd_doctor(cfg)
     if args.report:
@@ -10278,9 +10530,20 @@ def main(argv: list[str] | None = None) -> int:
     if not task:
         ap.print_help()
         return 2
-    answer, summary = run_agent(task, cfg=cfg, think=args.think, task_id=args.task_id,
-                                task_tier=args.tier,
-                                adversarial=True if args.adversarial else None)
+    rt_choice = str(cfg.get("harness_runtime") or "auto").strip().lower()
+    use_rust = rt_choice == "rust" or (rt_choice == "auto" and bool(find_ferrum_binary(cfg)))
+    if use_rust:
+        answer, summary = run_rust_agent(
+            task, cfg=cfg, think=args.think, task_id=args.task_id,
+            task_tier=args.tier,
+            adversarial=True if args.adversarial else None,
+        )
+    else:
+        answer, summary = run_agent(
+            task, cfg=cfg, think=args.think, task_id=args.task_id,
+            task_tier=args.tier,
+            adversarial=True if args.adversarial else None,
+        )
     if args.output_format == "json":
         print(json.dumps({"answer": answer, **summary}, ensure_ascii=False, indent=2))
     else:

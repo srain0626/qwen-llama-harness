@@ -1,0 +1,4905 @@
+//! `ferrum agent` — ultra-lightweight zero-external-crate pure-Rust agent harness.
+//!
+//! Implements the full Qwen4 / llama.cpp / Ferrum agent loop in pure Rust `std`:
+//!   - Structured ledger (`todo` + `note`: plan / hypothesis / evidence / verify / reflect / decision)
+//!   - KV-safe adaptive `ThinkRouter` (`auto` / `off` / `low` / `med` / `high` / `xhigh` + directives)
+//!   - 2-stage context management (Stage 1 hysteresis observation masking + Stage 2 compaction)
+//!   - Unmasked-window read deduplication
+//!   - Multi-format tool-call rescue (Qwen XML, JSON, Anthropic `input`, Markdown `**tool**`, aliases)
+//!   - Phase-guided Quality Gate (anti-paper-filling real-tool check, PL2 `ver:`/`ev:` compatibility)
+//!   - Evaluator-Optimizer `critic_review` loop with deterministic `fact_log`
+//!   - Tiered step budgets (`scan=32`, `standard=64`, `verify/fix=96`) + progress-gated auto-resume
+//!   - Atomic checkpoints (`checkpoint_schema: 2`), `live-output.txt` markers, `harness-status.json`,
+//!     benchmark `metrics/*.jsonl`, finetune `SFT/DPO` capture, MCP client, and A2A client/server.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::agent_tools::{
+    atomic_write_str, distill_html_to_markdown, edit_mismatch_hint, expand_tilde, fnv1a64_hex,
+    format_stdio, glob_matches, headless_command, hms_now, http_request, iso_timestamp_now,
+    normalize_tool_args, redact_secrets, resolve_secret_spec, resolve_tool_alias,
+    run_process_with_timeout, score_memory_query, truncate_chars, unix_now_secs,
+    validate_web_url_ssrf, walk_workspace_files, extract_symbols_from_text, McpServerConn,
+    RESULT_CAP,
+};
+use crate::chat::{extract_reasoning_and_tools_with_known, json, ToolCall};
+use crate::FERRUM_VERSION;
+
+pub const HARNESS_RS_VERSION: &str = "3.16.0";
+const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
+const DEFAULT_N_CTX: usize = 65536;
+const CHARS_PER_TOK_INIT: f64 = 3.0;
+
+const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are a careful, thorough autonomous engineering agent powered by a local LLM.
+Use the provided tools to read real files, search, edit, run commands, verify results, and complete the task.
+
+Deep workflow (quality over speed — do not rush to finish):
+1) Plan: Call `note` with kind='plan' describing goal, decomposition, at least 2 alternatives, risks, acceptance criteria, and verification method. Call `todo` with action='set' to track steps.
+2) Explore: Never guess. Read actual files and cite exact sources (path:line or command output) in `note` kind='evidence'. Record falsifiable hypotheses with kind='hypothesis'.
+3) Execute: Change one coherent thing at a time. Check diffs after edits.
+4) Verify: Run tests/reproductions/checks matching your acceptance criteria and record method + result in `note` kind='verify'. Changes made after the last verification are NOT done.
+5) Reflect: Before concluding, critique your work in `note` kind='reflect'. Look for unsupported claims, unchecked assumptions, or missed edge cases.
+6) Conclude: Only claim what is backed by evidence in your ledger. Respond in the same language as the user's request. Your final answer MUST include these machine-checkable evidence fields (in closing lines, or as `head:` + `verify:`/`ver:`/`ev:` fields in structured protocol replies):
+head: <git head SHA you verified, or n/a if no repo was touched>
+verify: <exact verification command or probe> => <observed result, e.g. exit=0 / 23 passed> (or `ev: verify <cmd> => <result>`)
+Every blocking/non-blocking finding you report must carry a reproduction probe (command + observed output) or an exact file:line location.
+
+Tool-argument size rule: keep every tool call's arguments short (inline command/script under ~4000 chars). Write larger scripts to a file with write_file, then run the file.
+Safety rules: never force-push, commit directly to main/develop, bulk-add (`git add -A/.`), delete destructively, or print secrets/tokens/keys.";
+
+const ADVERSARIAL_PROMPT: &str = "\
+Adversarial Review Protocol (5-Vector Differential Audit):
+1) Disconfirming hypotheses first: Record at least one falsifiable failure/regression hypothesis via `note` kind='hypothesis' before concluding.
+2) Base-vs-head & caller/callee contracts: Inspect the actual `base..head` diff AND check callers, callees, boundary conditions, and error paths.
+3) Reproducer fidelity: Prefer running real target code/tests over simplified mocks.
+4) Negative-search positive control: Never claim '0 matches / absent' from bare `git grep` exit=1 without `-E`/`-F` and an exit=0 positive control.
+5) Refute-or-promote gate: Report only findings backed by an exact `file:line` causal mechanism or executed probe output.";
+
+const BLOCKED_CMD_SNIPPETS: &[&str] = &[
+    "rm -rf /",
+    "del /s",
+    "del /q",
+    "rmdir /s",
+    "mkfs",
+    "diskpart",
+    "git push --force",
+    "git reset --hard",
+    "git clean -f",
+    "git clean -xfd",
+    "git checkout --",
+    "git branch -d",
+    "git add -a",
+    "git add --all",
+    "reg delete",
+    "schtasks /delete",
+];
+
+const READONLY_EXES: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "find", "grep", "rg", "git", "diff",
+    "du", "df", "sha256sum", "md5sum", "echo", "pwd", "free", "pgrep", "where",
+    "which", "whoami", "dir", "type", "sort", "uniq", "cut", "tr", "stat",
+];
+
+const GIT_OK_SUBS: &[&str] = &[
+    "status", "diff", "log", "show", "branch", "rev-parse", "ls-files",
+    "worktree", "add", "commit", "fetch", "merge-base", "cat-file",
+    "diff-tree", "ls-remote", "rev-list", "blame", "grep", "ls-tree",
+    "show-ref", "for-each-ref", "range-diff", "describe", "shortlog",
+    "cherry", "name-rev", "remote",
+];
+
+// ---------- JSON Helpers ----------
+fn jstr(s: impl Into<String>) -> json::Val {
+    json::Val::Str(s.into())
+}
+fn jnum(n: f64) -> json::Val {
+    json::Val::Num(n)
+}
+fn jbool(b: bool) -> json::Val {
+    json::Val::Bool(b)
+}
+
+fn make_tool_schema(
+    name: &str,
+    desc: &str,
+    props: &[(&str, &str)],
+    required: &[&str],
+) -> json::Val {
+    let mut pmap = BTreeMap::new();
+    for &(k, ty) in props {
+        let mut t = BTreeMap::new();
+        if ty == "array_str" {
+            t.insert("type".to_string(), jstr("array"));
+            let mut it = BTreeMap::new();
+            it.insert("type".to_string(), jstr("string"));
+            t.insert("items".to_string(), json::Val::Obj(it));
+        } else if ty == "array_int" {
+            t.insert("type".to_string(), jstr("array"));
+            let mut it = BTreeMap::new();
+            it.insert("type".to_string(), jstr("integer"));
+            t.insert("items".to_string(), json::Val::Obj(it));
+        } else {
+            t.insert("type".to_string(), jstr(ty));
+        }
+        pmap.insert(k.to_string(), json::Val::Obj(t));
+    }
+    let mut params = BTreeMap::new();
+    params.insert("type".to_string(), jstr("object"));
+    params.insert("properties".to_string(), json::Val::Obj(pmap));
+    params.insert(
+        "required".to_string(),
+        json::Val::Arr(required.iter().map(|s| jstr(*s)).collect()),
+    );
+    let mut fn_obj = BTreeMap::new();
+    fn_obj.insert("name".to_string(), jstr(name));
+    fn_obj.insert("description".to_string(), jstr(desc));
+    fn_obj.insert("parameters".to_string(), json::Val::Obj(params));
+    let mut wrap = BTreeMap::new();
+    wrap.insert("type".to_string(), jstr("function"));
+    wrap.insert("function".to_string(), json::Val::Obj(fn_obj));
+    json::Val::Obj(wrap)
+}
+
+// ---------- Think Router ----------
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThinkLevel {
+    Off = 0,
+    Low = 1,
+    Med = 2,
+    High = 3,
+    XHigh = 4,
+}
+
+impl ThinkLevel {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Some(Self::Off),
+            "low" | "minimal" => Some(Self::Low),
+            "med" | "medium" => Some(Self::Med),
+            "high" => Some(Self::High),
+            "xhigh" | "max" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Med => "med",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+    pub fn preset(self) -> (bool, usize, usize) {
+        match self {
+            Self::Off => (false, 0, 4096),
+            Self::Low => (true, 1024, 4096),
+            Self::Med => (true, 3072, 6144),
+            Self::High => (true, 8192, 12288),
+            Self::XHigh => (true, 16384, 16384),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ThinkRouter {
+    pub mode: String, // "auto" or pinned level name
+    pub floor: ThinkLevel,
+    pub ceiling: ThinkLevel,
+    pub total_budget: usize,
+    pub used_reasoning_tokens: usize,
+    pub last_level: ThinkLevel,
+    pub last_pace: &'static str,
+    pub last_reason: String,
+    pub counts: [usize; 5],
+}
+
+impl ThinkRouter {
+    pub fn new(mode_str: &str, task: &str, allow_override: bool) -> Self {
+        let mut mode = mode_str.trim().to_ascii_lowercase();
+        if mode != "auto" && ThinkLevel::parse(&mode).is_none() {
+            mode = "auto".to_string();
+        }
+        let mut floor = ThinkLevel::Off;
+        let mut ceiling = ThinkLevel::XHigh;
+        let mut total_budget = 0usize;
+
+        if allow_override {
+            for ln in task.lines().take(16) {
+                let low = ln.to_ascii_lowercase();
+                for tok in low.split_whitespace() {
+                    if let Some(val) = tok.strip_prefix("think:").or_else(|| tok.strip_prefix("think=")) {
+                        if let Some((a, b)) = val.split_once("..").or_else(|| val.split_once('~')).or_else(|| val.split_once('-')) {
+                            if let (Some(la), Some(lb)) = (ThinkLevel::parse(a), ThinkLevel::parse(b)) {
+                                floor = la.min(lb);
+                                ceiling = la.max(lb);
+                                mode = "auto".to_string();
+                            }
+                        } else if val == "auto" {
+                            mode = "auto".to_string();
+                        } else if let Some(lv) = ThinkLevel::parse(val) {
+                            mode = lv.as_str().to_string();
+                        }
+                    } else if let Some(val) = tok.strip_prefix("think_floor:").or_else(|| tok.strip_prefix("think_floor=")) {
+                        if let Some(lv) = ThinkLevel::parse(val) {
+                            floor = lv;
+                        }
+                    } else if let Some(val) = tok.strip_prefix("think_ceiling:").or_else(|| tok.strip_prefix("think_ceiling=")) {
+                        if let Some(lv) = ThinkLevel::parse(val) {
+                            ceiling = lv;
+                        }
+                    } else if let Some(val) = tok.strip_prefix("think_budget:").or_else(|| tok.strip_prefix("think_budget=")) {
+                        if let Ok(b) = val.parse::<usize>() {
+                            total_budget = b;
+                        }
+                    }
+                }
+            }
+        }
+        if floor > ceiling {
+            std::mem::swap(&mut floor, &mut ceiling);
+        }
+        let init_lv = ThinkLevel::parse(&mode).unwrap_or(ThinkLevel::High).clamp(floor, ceiling);
+        Self {
+            mode,
+            floor,
+            ceiling,
+            total_budget,
+            used_reasoning_tokens: 0,
+            last_level: init_lv,
+            last_pace: "focused",
+            last_reason: "init".to_string(),
+            counts: [0; 5],
+        }
+    }
+
+    pub fn decide(
+        &mut self,
+        step: usize,
+        tier: &str,
+        adversarial: bool,
+        task: &str,
+        boost: &str,
+        consecutive_failures: usize,
+        success_streak: usize,
+        last_tools: &[String],
+        synthesis_ready: bool,
+    ) -> (ThinkLevel, &'static str, String) {
+        if let Some(pinned) = ThinkLevel::parse(&self.mode) {
+            let lv = pinned.clamp(self.floor, self.ceiling);
+            let pace = match lv {
+                ThinkLevel::Off | ThinkLevel::Low => "concise",
+                ThinkLevel::Med => "focused",
+                ThinkLevel::High | ThinkLevel::XHigh => "deep",
+            };
+            self.last_level = lv;
+            self.last_pace = pace;
+            self.last_reason = "pinned".to_string();
+            self.counts[lv as usize] += 1;
+            return (lv, pace, self.last_reason.clone());
+        }
+
+        let is_complex = adversarial
+            || matches!(tier, "verify" | "fix")
+            || [
+                "deadlock", "race", "security", "cve", "ssrf", "root cause", "regression",
+                "theorem", "proof", "adversarial", "원인", "보안", "취약", "회귀", "적대",
+            ]
+            .iter()
+            .any(|kw| task.to_ascii_lowercase().contains(kw));
+
+        let (mut lv, mut pace, reason) = if !boost.is_empty() || consecutive_failures >= 2 {
+            (
+                if is_complex { ThinkLevel::High } else { ThinkLevel::Med },
+                "deep",
+                if !boost.is_empty() { boost.to_string() } else { "error-escalation".to_string() },
+            )
+        } else if step == 1 {
+            (
+                if is_complex { ThinkLevel::High } else { ThinkLevel::Med },
+                if is_complex { "deep" } else { "focused" },
+                "step1-plan".to_string(),
+            )
+        } else if synthesis_ready {
+            (
+                if adversarial { ThinkLevel::High } else { ThinkLevel::Med },
+                "focused",
+                "final-synthesis".to_string(),
+            )
+        } else if success_streak >= 2
+            && !last_tools.is_empty()
+            && last_tools.iter().all(|t| {
+                matches!(
+                    t.as_str(),
+                    "todo" | "note" | "list_dir" | "read_file" | "remote_read" | "grep" | "remote_grep"
+                )
+            })
+        {
+            (ThinkLevel::Low, "concise", "routine-streak".to_string())
+        } else {
+            (
+                if is_complex { ThinkLevel::Med } else { ThinkLevel::Low },
+                "focused",
+                "explore-step".to_string(),
+            )
+        };
+
+        if self.total_budget > 0 && self.used_reasoning_tokens >= self.total_budget {
+            lv = ThinkLevel::Low.min(lv);
+            pace = "concise";
+        }
+        lv = lv.clamp(self.floor, self.ceiling);
+        self.last_level = lv;
+        self.last_pace = pace;
+        self.last_reason = reason.clone();
+        self.counts[lv as usize] += 1;
+        (lv, pace, reason)
+    }
+
+    pub fn to_json(&self) -> json::Val {
+        let mut m = BTreeMap::new();
+        m.insert("mode".to_string(), jstr(self.mode.clone()));
+        m.insert("floor".to_string(), jstr(self.floor.as_str()));
+        m.insert("ceiling".to_string(), jstr(self.ceiling.as_str()));
+        m.insert("budget".to_string(), jnum(self.total_budget as f64));
+        m.insert("used_reasoning_tokens".to_string(), jnum(self.used_reasoning_tokens as f64));
+        m.insert("last_level".to_string(), jstr(self.last_level.as_str()));
+        m.insert("last_pace".to_string(), jstr(self.last_pace));
+        m.insert("last_reason".to_string(), jstr(self.last_reason.clone()));
+        json::Val::Obj(m)
+    }
+}
+
+// ---------- Server Probe & Context Budgets ----------
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct BackendProbe {
+    pub api_v1: String,
+    pub api_root: String,
+    pub healthy: bool,
+    pub model: String,
+    pub n_ctx: usize,
+    pub total_slots: usize,
+    pub provider: String,
+    pub supports_reasoning_effort: bool,
+    pub reasoning_effort_levels: Vec<String>,
+    pub supports_thinking_budget: bool,
+    pub kv_prefix_mutates_on_effort: bool,
+}
+
+pub fn normalize_api_urls(raw: &str) -> (String, String) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let base = if trimmed.is_empty() { DEFAULT_API_BASE } else { trimmed };
+    if let Some(root) = base.strip_suffix("/v1") {
+        (base.to_string(), root.to_string())
+    } else {
+        (format!("{}/v1", base), base.to_string())
+    }
+}
+
+pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) -> BackendProbe {
+    let (api_v1, api_root) = normalize_api_urls(api_url);
+    let mut hdrs = Vec::new();
+    if !api_key.is_empty() {
+        hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
+    }
+    let mut healthy = false;
+    let mut model = String::new();
+    let mut n_ctx = 0usize;
+    let mut total_slots = 1usize;
+    let mut provider = if configured_provider.is_empty() {
+        "llama.cpp".to_string()
+    } else {
+        configured_provider.to_string()
+    };
+    let mut supports_reasoning_effort = provider == "ferrum";
+    let mut reasoning_effort_levels = if provider == "ferrum" {
+        vec!["low".to_string(), "high".to_string(), "xhigh".to_string()]
+    } else {
+        Vec::new()
+    };
+    let mut supports_thinking_budget = provider == "ferrum";
+    let mut kv_prefix_mutates_on_effort = provider != "ferrum";
+
+    if let Ok(r) = http_request("GET", &format!("{}/health", api_root), &hdrs, None, 3) {
+        if r.status == 200 {
+            healthy = true;
+        }
+    }
+    if let Ok(r) = http_request("GET", &format!("{}/models", api_v1), &hdrs, None, 3) {
+        if r.status == 200 {
+            if let Ok(v) = json::parse(&String::from_utf8_lossy(&r.body)) {
+                if let Some(arr) = v.get("data").and_then(|x| x.as_arr()) {
+                    if let Some(first_id) = arr.first().and_then(|m| m.get("id")).and_then(|x| x.as_str()) {
+                        model = first_id.to_string();
+                        healthy = true;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(r) = http_request("GET", &format!("{}/props", api_root), &hdrs, None, 3) {
+        if r.status == 200 {
+            if let Ok(v) = json::parse(&String::from_utf8_lossy(&r.body)) {
+                if let Some(c) = v
+                    .get("default_generation_settings")
+                    .and_then(|d| d.get("n_ctx"))
+                    .or_else(|| v.get("n_ctx"))
+                    .and_then(|x| x.as_usize())
+                {
+                    if c > 0 {
+                        n_ctx = c;
+                    }
+                }
+                if let Some(ts) = v.get("total_slots").and_then(|x| x.as_usize()) {
+                    total_slots = ts.max(1);
+                }
+                if v.get("ferrum_backend").is_some() {
+                    provider = "ferrum".to_string();
+                }
+                let ct = v.get("chat_template_caps").unwrap_or(&v);
+                if let Some(b) = ct
+                    .get("supports_reasoning_effort")
+                    .or_else(|| v.get("supports_reasoning_effort"))
+                    .and_then(|x| x.as_bool())
+                {
+                    supports_reasoning_effort = b;
+                }
+                if let Some(arr) = ct
+                    .get("reasoning_effort_levels")
+                    .or_else(|| v.get("reasoning_effort_levels"))
+                    .and_then(|x| x.as_arr())
+                {
+                    let lv: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                        .collect();
+                    if !lv.is_empty() {
+                        reasoning_effort_levels = lv;
+                    }
+                }
+                if let Some(b) = ct
+                    .get("supports_per_request_thinking_budget")
+                    .or_else(|| v.get("supports_per_request_thinking_budget"))
+                    .and_then(|x| x.as_bool())
+                {
+                    supports_thinking_budget = b;
+                }
+                if let Some(b) = ct
+                    .get("kv_prefix_mutates_on_effort_change")
+                    .or_else(|| v.get("kv_prefix_mutates_on_effort_change"))
+                    .and_then(|x| x.as_bool())
+                {
+                    kv_prefix_mutates_on_effort = b;
+                }
+            }
+        }
+    }
+
+    BackendProbe {
+        api_v1,
+        api_root,
+        healthy,
+        model: if model.is_empty() { "qwen".to_string() } else { model },
+        n_ctx: if n_ctx == 0 { DEFAULT_N_CTX } else { n_ctx },
+        total_slots,
+        provider,
+        supports_reasoning_effort,
+        reasoning_effort_levels,
+        supports_thinking_budget,
+        kv_prefix_mutates_on_effort,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextBudgets {
+    pub n_ctx: usize,
+    pub max_tokens: usize,
+    pub mask_at_tokens: usize,
+    pub compact_at_tokens: usize,
+    pub mask_keep_recent: usize,
+    pub mask_min_batch: usize,
+    pub mask_min_chars: usize,
+}
+
+impl ContextBudgets {
+    pub fn compute(cfg: &json::Val, detected_n_ctx: usize, level: ThinkLevel) -> Self {
+        let ctx_obj = cfg.get("context");
+        let cfg_ctx = ctx_obj
+            .and_then(|c| c.get("n_ctx"))
+            .and_then(|x| x.as_usize())
+            .unwrap_or(0);
+        let n_ctx = if cfg_ctx > 0 {
+            cfg_ctx
+        } else if detected_n_ctx > 0 {
+            detected_n_ctx
+        } else {
+            DEFAULT_N_CTX
+        }
+        .max(4096);
+        let (_, _, preset_max) = level.preset();
+        let max_cap = if n_ctx < 49152 { (n_ctx / 4).max(1024) } else { 16384 };
+        let max_tokens = preset_max.min(max_cap);
+        let usable = n_ctx.saturating_sub(max_tokens).max(2048);
+        let cfg_mask = ctx_obj.and_then(|c| c.get("mask_at_tokens")).and_then(|x| x.as_usize()).unwrap_or(0);
+        let cfg_comp = ctx_obj.and_then(|c| c.get("compact_at_tokens")).and_then(|x| x.as_usize()).unwrap_or(0);
+        let mask_at_tokens = if cfg_mask > 0 { cfg_mask } else { ((usable as f64) * 0.72) as usize };
+        let compact_at_tokens = if cfg_comp > 0 {
+            cfg_comp
+        } else {
+            (((usable as f64) * 0.88) as usize).max(mask_at_tokens + 1024)
+        };
+        Self {
+            n_ctx,
+            max_tokens,
+            mask_at_tokens,
+            compact_at_tokens,
+            mask_keep_recent: ctx_obj.and_then(|c| c.get("mask_keep_recent")).and_then(|x| x.as_usize()).unwrap_or(8),
+            mask_min_batch: ctx_obj.and_then(|c| c.get("mask_min_batch")).and_then(|x| x.as_usize()).unwrap_or(6),
+            mask_min_chars: ctx_obj.and_then(|c| c.get("mask_min_chars")).and_then(|x| x.as_usize()).unwrap_or(280),
+        }
+    }
+}
+
+// ---------- Task Tier & Adversarial Classifier ----------
+pub fn classify_task_tier(task: &str) -> &'static str {
+    let low = task.to_ascii_lowercase();
+    if [
+        "fix", "patch", "implement", "refactor", "edit", "write", "update", "migrate",
+        "수정", "구현", "패치", "개선", "작성",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "fix"
+    } else if [
+        "verify", "review", "audit", "test", "repro", "check", "pr #", "pull request",
+        "검증", "리뷰", "감사", "확인", "재현",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        "verify"
+    } else if ["list", "status", "ping", "version", "요약", "목록"]
+        .iter()
+        .any(|k| low.contains(k))
+        && task.len() < 240
+    {
+        "scan"
+    } else {
+        "standard"
+    }
+}
+
+pub fn is_adversarial_task(task: &str, override_flag: Option<bool>) -> bool {
+    if let Some(b) = override_flag {
+        return b;
+    }
+    let low = task.to_ascii_lowercase();
+    [
+        "adversarial", "pr review", "pr #", "pull request", "differential audit",
+        "pr 리뷰", "적대적", "코드 리뷰", "재검증",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+pub fn resolve_step_budget(cfg: &json::Val, task: &str, explicit_tier: Option<&str>) -> (String, usize) {
+    let tier = explicit_tier
+        .filter(|s| !s.is_empty() && *s != "auto")
+        .unwrap_or_else(|| classify_task_tier(task))
+        .to_string();
+    let legacy_max = cfg.get("max_steps").and_then(|x| x.as_usize()).unwrap_or(0);
+    if legacy_max > 0 && legacy_max != 48 {
+        return (tier, legacy_max);
+    }
+    let default_n = match tier.as_str() {
+        "scan" => 32,
+        "verify" | "fix" => 96,
+        _ => 64,
+    };
+    let configured = cfg
+        .get("steps")
+        .and_then(|s| s.get("tiers"))
+        .and_then(|t| t.get(&tier))
+        .and_then(|x| x.as_usize())
+        .unwrap_or(default_n);
+    (tier, configured.max(1))
+}
+
+// ---------- Ledger & Agent Session ----------
+#[derive(Clone, Debug)]
+pub struct TodoItem {
+    pub text: String,
+    pub done: bool,
+}
+
+impl TodoItem {
+    pub fn to_json(&self) -> json::Val {
+        let mut m = BTreeMap::new();
+        m.insert("text".to_string(), jstr(self.text.clone()));
+        m.insert("done".to_string(), jbool(self.done));
+        json::Val::Obj(m)
+    }
+}
+
+pub struct AgentSession {
+    pub cfg: json::Val,
+    pub cfg_dir: PathBuf,
+    pub write_root: PathBuf,
+    pub roots: BTreeMap<String, PathBuf>,
+    pub state_dir: PathBuf,
+    pub live_path: PathBuf,
+    pub status_path: PathBuf,
+    pub log_path: PathBuf,
+    pub checkpoint_path: PathBuf,
+    pub default_shell: String,
+    pub allow_all_commands: bool,
+    pub quiet_io: bool,
+    pub is_subagent: bool,
+    pub todos: Vec<TodoItem>,
+    pub plan: String,
+    pub hypotheses: Vec<String>,
+    pub evidence: Vec<String>,
+    pub verifications: Vec<String>,
+    pub reflections: Vec<String>,
+    pub decisions: Vec<String>,
+    pub fact_log: Vec<String>,
+    pub current_step: usize,
+    pub last_mutation_step: usize,
+    pub last_repo_mutation_step: usize,
+    pub last_verify_step: usize,
+    pub last_reflect_step: usize,
+    pub evidence_total: usize,
+    pub work_total: usize,
+    pub progress_hashes: HashSet<String>,
+    pub stats: BTreeMap<String, usize>,
+    pub tool_counts: BTreeMap<String, (usize, usize)>,
+    pub recent_tools: Vec<json::Val>,
+    pub started_instant: Instant,
+    pub started_iso: String,
+    pub web_refs: Vec<String>,
+    pub last_web_doc: String,
+    pub last_web_offset: usize,
+    pub mcp_conns: BTreeMap<String, McpServerConn>,
+    pub mcp_loaded: bool,
+}
+
+impl AgentSession {
+    pub fn new(cfg: json::Val, cfg_dir: PathBuf) -> Self {
+        let wr_raw = cfg
+            .get("write_root")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".");
+        let wr_exp = expand_tilde(wr_raw);
+        let write_root = fs::canonicalize(&wr_exp).unwrap_or_else(|_| {
+            let _ = fs::create_dir_all(&wr_exp);
+            fs::canonicalize(&wr_exp).unwrap_or(wr_exp)
+        });
+        let mut roots = BTreeMap::new();
+        roots.insert("workspace".to_string(), write_root.clone());
+        if let Some(json::Val::Obj(rmap)) = cfg.get("read_roots") {
+            for (k, v) in rmap {
+                if let Some(ps) = v.as_str() {
+                    let p = expand_tilde(ps);
+                    roots.insert(k.clone(), fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+        }
+        let sd_raw = cfg.get("state_dir").and_then(|v| v.as_str()).unwrap_or(".qwen-harness");
+        let sd_exp = expand_tilde(sd_raw);
+        let state_dir = if sd_exp.is_absolute() { sd_exp } else { write_root.join(sd_exp) };
+        let _ = fs::create_dir_all(&state_dir);
+
+        let live_path = std::env::var("QWEN_HARNESS_LIVE")
+            .or_else(|_| std::env::var("LLAMA_DASH_LIVE"))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| expand_tilde(&s))
+            .or_else(|| {
+                cfg.get("live_file")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(expand_tilde)
+            })
+            .unwrap_or_else(|| state_dir.join("live-output.txt"));
+
+        let status_path = std::env::var("QWEN_HARNESS_STATUS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| expand_tilde(&s))
+            .or_else(|| {
+                cfg.get("status_file")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(expand_tilde)
+            })
+            .unwrap_or_else(|| state_dir.join("status.json"));
+
+        let log_path = state_dir.join("harness.log");
+        let checkpoint_path = state_dir.join("checkpoint.json");
+        let default_shell = cfg
+            .get("default_shell")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && *s != "auto")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| if cfg!(windows) { "powershell".to_string() } else { "bash".to_string() });
+        let allow_all = cfg
+            .get("allow_all_commands")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let mut stats = BTreeMap::new();
+        for k in [
+            "tool_calls", "first_try_ok", "retry_ok", "failures", "parse_failures",
+            "tool_parse_http_retries", "oversized_arg_blocks", "compactions", "mask_events",
+            "mask_saved_chars", "dedup_hits", "prompt_tokens", "completion_tokens",
+            "gate_rejections", "critic_rounds", "critic_revisions", "notes", "resumes",
+            "auto_resumes", "subagent_runs", "web_requests",
+        ] {
+            stats.insert(k.to_string(), 0);
+        }
+
+        Self {
+            cfg,
+            cfg_dir,
+            write_root,
+            roots,
+            state_dir,
+            live_path,
+            status_path,
+            log_path,
+            checkpoint_path,
+            default_shell,
+            allow_all_commands: allow_all,
+            quiet_io: false,
+            is_subagent: false,
+            todos: Vec::new(),
+            plan: String::new(),
+            hypotheses: Vec::new(),
+            evidence: Vec::new(),
+            verifications: Vec::new(),
+            reflections: Vec::new(),
+            decisions: Vec::new(),
+            fact_log: Vec::new(),
+            current_step: 0,
+            last_mutation_step: 0,
+            last_repo_mutation_step: 0,
+            last_verify_step: 0,
+            last_reflect_step: 0,
+            evidence_total: 0,
+            work_total: 0,
+            progress_hashes: HashSet::new(),
+            stats,
+            tool_counts: BTreeMap::new(),
+            recent_tools: Vec::new(),
+            started_instant: Instant::now(),
+            started_iso: iso_timestamp_now(),
+            web_refs: Vec::new(),
+            last_web_doc: String::new(),
+            last_web_offset: 0,
+            mcp_conns: BTreeMap::new(),
+            mcp_loaded: false,
+        }
+    }
+
+    pub fn inc_stat(&mut self, key: &str, delta: usize) {
+        let e = self.stats.entry(key.to_string()).or_insert(0);
+        *e += delta;
+    }
+
+    pub fn get_stat(&self, key: &str) -> usize {
+        self.stats.get(key).copied().unwrap_or(0)
+    }
+
+    pub fn log_line(&self, text: &str) {
+        if self.quiet_io {
+            return;
+        }
+        let safe = redact_secrets(text);
+        for p in [&self.log_path, &self.live_path] {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{}", safe);
+            }
+        }
+    }
+
+    pub fn event(&self, kind: &str, label: &str, text: &str) {
+        self.log_line(&format!("@@{} {}\n{}", kind, label, text.trim_end()));
+    }
+
+    pub fn write_status(&self, state: &str, phase: &str, task_id: Option<&str>, title: &str, step: usize, max_steps: usize, model: &str, n_ctx: usize, think: &ThinkRouter, ctx_chars: usize, ctx_tokens: usize, err: Option<&str>) {
+        if self.quiet_io {
+            return;
+        }
+        let mut st_map = BTreeMap::new();
+        for (k, v) in &self.stats {
+            st_map.insert(k.clone(), jnum(*v as f64));
+        }
+        let mut tc_obj = BTreeMap::new();
+        for (tk, (calls, errs)) in &self.tool_counts {
+            let mut m = BTreeMap::new();
+            m.insert("calls".to_string(), jnum(*calls as f64));
+            m.insert("err".to_string(), jnum(*errs as f64));
+            tc_obj.insert(tk.clone(), json::Val::Obj(m));
+        }
+        st_map.insert("tool_counts".to_string(), json::Val::Obj(tc_obj));
+
+        let mut scratch = BTreeMap::new();
+        scratch.insert("plan".to_string(), jstr(truncate_chars(&self.plan, 300)));
+        let tail3 = |v: &[String]| -> json::Val {
+            let start = v.len().saturating_sub(3);
+            json::Val::Arr(v[start..].iter().map(|s| jstr(s.clone())).collect())
+        };
+        scratch.insert("hypotheses".to_string(), tail3(&self.hypotheses));
+        scratch.insert("evidence".to_string(), tail3(&self.evidence));
+        scratch.insert("verifications".to_string(), tail3(&self.verifications));
+        scratch.insert("reflections".to_string(), tail3(&self.reflections));
+        scratch.insert("decisions".to_string(), tail3(&self.decisions));
+
+        let mut root = BTreeMap::new();
+        root.insert("version".to_string(), jstr(HARNESS_RS_VERSION));
+        root.insert("engine".to_string(), jstr(format!("ferrum-agent-rs/{}", FERRUM_VERSION)));
+        root.insert("state".to_string(), jstr(state));
+        root.insert(
+            "task_id".to_string(),
+            task_id.map(jstr).unwrap_or(json::Val::Null),
+        );
+        root.insert("title".to_string(), jstr(truncate_chars(title, 120)));
+        root.insert("phase".to_string(), jstr(phase));
+        root.insert("step".to_string(), jnum(step as f64));
+        root.insert("max_steps".to_string(), jnum(max_steps as f64));
+        root.insert("model".to_string(), jstr(model));
+        root.insert("n_ctx".to_string(), jnum(n_ctx as f64));
+        root.insert("think_mode".to_string(), jstr(think.mode.clone()));
+        root.insert("think_level".to_string(), jstr(think.last_level.as_str()));
+        root.insert("think_pace".to_string(), jstr(think.last_pace));
+        root.insert("think_reason".to_string(), jstr(think.last_reason.clone()));
+        root.insert("started_at".to_string(), jstr(self.started_iso.clone()));
+        root.insert(
+            "elapsed_s".to_string(),
+            jnum((self.started_instant.elapsed().as_secs_f64() * 10.0).round() / 10.0),
+        );
+        root.insert("context_chars".to_string(), jnum(ctx_chars as f64));
+        root.insert("context_tokens".to_string(), jnum(ctx_tokens as f64));
+        root.insert(
+            "todos".to_string(),
+            json::Val::Arr(self.todos.iter().map(|t| t.to_json()).collect()),
+        );
+        root.insert("scratch".to_string(), json::Val::Obj(scratch));
+        root.insert("recent_tools".to_string(), json::Val::Arr(self.recent_tools.clone()));
+        root.insert("stats".to_string(), json::Val::Obj(st_map));
+        root.insert("error".to_string(), err.map(jstr).unwrap_or(json::Val::Null));
+
+        let serialized = redact_secrets(&json::Val::Obj(root).to_json());
+        let _ = atomic_write_str(&self.status_path, &serialized);
+    }
+
+    pub fn ledger_badge(&self) -> String {
+        let done_n = self.todos.iter().filter(|t| t.done).count();
+        let ver_ok = !self.verifications.is_empty() && self.last_verify_step >= self.last_mutation_step;
+        let ref_ok = !self.reflections.is_empty() && self.last_reflect_step >= self.last_verify_step;
+        format!(
+            "[ledger: plan={} hyp={} ev={} ver={}({}) ref={}({}) todo={}/{}]",
+            if self.plan.is_empty() { "X" } else { "O" },
+            self.hypotheses.len(),
+            self.evidence.len(),
+            self.verifications.len(),
+            if ver_ok { "OK" } else { "!" },
+            self.reflections.len(),
+            if ref_ok { "OK" } else { "!" },
+            done_n,
+            self.todos.len()
+        )
+    }
+
+    pub fn scratch_text(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!("Plan: {}\n", if self.plan.is_empty() { "(none)" } else { &self.plan }));
+        let push_list = |s: &mut String, label: &str, items: &[String]| {
+            if !items.is_empty() {
+                s.push_str(label);
+                s.push('\n');
+                for it in items.iter().rev().take(12).rev() {
+                    s.push_str("- ");
+                    s.push_str(it);
+                    s.push('\n');
+                }
+            }
+        };
+        push_list(&mut s, "Hypotheses:", &self.hypotheses);
+        push_list(&mut s, "Evidence:", &self.evidence);
+        push_list(&mut s, "Verifications:", &self.verifications);
+        push_list(&mut s, "Reflections:", &self.reflections);
+        push_list(&mut s, "Decisions:", &self.decisions);
+        if !self.todos.is_empty() {
+            s.push_str("Todos:\n");
+            for (i, t) in self.todos.iter().enumerate() {
+                s.push_str(&format!("  {}: [{}] {}\n", i, if t.done { "x" } else { " " }, t.text));
+            }
+        }
+        s
+    }
+
+    pub fn fact_log_text(&self) -> String {
+        if self.fact_log.is_empty() {
+            return "(no tool calls executed)".to_string();
+        }
+        let start = self.fact_log.len().saturating_sub(40);
+        self.fact_log[start..].join("\n")
+    }
+
+    pub fn progress_snapshot(&self) -> (usize, usize, usize) {
+        let done_todos = self.todos.iter().filter(|t| t.done).count();
+        (done_todos, self.evidence_total, self.work_total)
+    }
+
+    pub fn remote_host(&self) -> Option<&str> {
+        self.cfg
+            .get("remote")
+            .and_then(|r| r.get("host"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn ensure_mcp_loaded(&mut self) {
+        if self.mcp_loaded || self.is_subagent {
+            return;
+        }
+        self.mcp_loaded = true;
+        let Some(json::Val::Obj(servers)) = self.cfg.get("mcp_servers").cloned() else {
+            return;
+        };
+        for (srv_name, spec) in servers {
+            if spec.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            match McpServerConn::connect(&srv_name, &spec, &self.cfg_dir) {
+                Ok(conn) => {
+                    self.mcp_conns.insert(srv_name, conn);
+                }
+                Err(e) => {
+                    self.log_line(&format!("# MCP connect {} skipped: {}", srv_name, e));
+                }
+            }
+        }
+    }
+
+    pub fn active_tool_schemas(&mut self) -> Vec<json::Val> {
+        let mut s = vec![
+            make_tool_schema(
+                "todo",
+                "Track tasks. action=set|add|done|done_all. 'done' accepts 0-based index or indices list.",
+                &[("action", "string"), ("items", "array_str"), ("index", "integer"), ("indices", "array_int")],
+                &["action"],
+            ),
+            make_tool_schema(
+                "note",
+                "Structured ledger (required in strict mode). kind=plan|hypothesis|evidence|verify|reflect|decision.",
+                &[("kind", "string"), ("text", "string")],
+                &["kind", "text"],
+            ),
+            make_tool_schema("list_dir", "List directory contents.", &[("path", "string")], &[]),
+            make_tool_schema(
+                "read_file",
+                "Read a 1-based line range from a local file.",
+                &[("path", "string"), ("start", "integer"), ("end", "integer")],
+                &["path"],
+            ),
+            make_tool_schema(
+                "grep",
+                "Search across files (top 50 matches).",
+                &[("pattern", "string"), ("path", "string"), ("glob", "string")],
+                &["pattern"],
+            ),
+        ];
+        if !self.is_subagent {
+            s.push(make_tool_schema(
+                "write_file",
+                "Write a file inside write_root.",
+                &[("path", "string"), ("content", "string")],
+                &["path", "content"],
+            ));
+            s.push(make_tool_schema(
+                "edit_file",
+                "Exact single-occurrence replacement inside write_root.",
+                &[("path", "string"), ("old", "string"), ("new", "string")],
+                &["path", "old", "new"],
+            ));
+        }
+        s.push(make_tool_schema(
+            "run_command",
+            "Run a local command or shell pipeline. Pass argv ['exe','arg1',...] or ['cmd1 | cmd2'].",
+            &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("shell", "string")],
+            &["argv"],
+        ));
+        s.push(make_tool_schema(
+            "git",
+            "Run git commands locally.",
+            &[("args", "array_str"), ("path", "string")],
+            &["args"],
+        ));
+        if !self.is_subagent {
+            s.push(make_tool_schema(
+                "git_commit",
+                "Stage explicit paths and create a git commit.",
+                &[("message", "string"), ("paths", "array_str"), ("path", "string")],
+                &["message", "paths"],
+            ));
+            s.push(make_tool_schema(
+                "memory_append",
+                "Append a durable lesson/convention to MEMORY.md.",
+                &[("text", "string"), ("tags", "array_str")],
+                &["text"],
+            ));
+        }
+        s.push(make_tool_schema(
+            "memory_search",
+            "Search long-term MEMORY.md and AGENTS.md.",
+            &[("query", "string"), ("limit", "integer")],
+            &["query"],
+        ));
+        s.push(make_tool_schema(
+            "repo_map",
+            "Lightweight symbol & file map across workspace.",
+            &[("path", "string"), ("query", "string"), ("max_files", "integer")],
+            &[],
+        ));
+        s.push(make_tool_schema(
+            "symbol_impact",
+            "Trace definitions, callers, and related tests for symbols.",
+            &[("symbols", "array_str"), ("path", "string")],
+            &[],
+        ));
+
+        let web_on = self
+            .cfg
+            .get("web")
+            .and_then(|w| w.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if web_on {
+            s.push(make_tool_schema(
+                "web_search",
+                "Search the web (Tavily when configured, else DuckDuckGo Lite). Returns numbered refs [1]..[N].",
+                &[("query", "string"), ("source", "string"), ("limit", "integer")],
+                &["query"],
+            ));
+            s.push(make_tool_schema(
+                "web_browse",
+                "Lightweight headless web reader. action=open|next|find|links. Pass url or ref.",
+                &[("action", "string"), ("url", "string"), ("ref", "integer"), ("query", "string")],
+                &[],
+            ));
+        }
+
+        if self.remote_host().is_some() {
+            s.push(make_tool_schema(
+                "remote_exec",
+                "Run a command or shell pipeline on the configured SSH remote host.",
+                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer")],
+                &["argv"],
+            ));
+            s.push(make_tool_schema(
+                "remote_read",
+                "Read a line range from a file on the remote host.",
+                &[("path", "string"), ("start", "integer"), ("end", "integer")],
+                &["path"],
+            ));
+            s.push(make_tool_schema(
+                "remote_grep",
+                "Search files on the remote host (top 50 matches).",
+                &[("pattern", "string"), ("path", "string"), ("glob", "string")],
+                &["pattern"],
+            ));
+            if !self.is_subagent {
+                s.push(make_tool_schema(
+                    "remote_write",
+                    "Write a file inside a writable remote root.",
+                    &[("path", "string"), ("content", "string")],
+                    &["path", "content"],
+                ));
+                s.push(make_tool_schema(
+                    "remote_edit",
+                    "Exact single-occurrence replacement on the remote host.",
+                    &[("path", "string"), ("old", "string"), ("new", "string")],
+                    &["path", "old", "new"],
+                ));
+            }
+        }
+
+        if !self.is_subagent {
+            if let Some(a2a) = self.cfg.get("a2a") {
+                let enabled = a2a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || a2a.get("url").and_then(|v| v.as_str()).map(|u| !u.is_empty()).unwrap_or(false);
+                if enabled {
+                    s.push(make_tool_schema(
+                        "a2a_send",
+                        "Send an A2A message/send request to another agent.",
+                        &[("to", "string"), ("text", "string"), ("kind", "string"), ("url", "string")],
+                        &["to", "text"],
+                    ));
+                    s.push(make_tool_schema(
+                        "a2a_get",
+                        "Query status of an A2A task.",
+                        &[("task_id", "string"), ("url", "string")],
+                        &["task_id"],
+                    ));
+                    s.push(make_tool_schema("a2a_card", "Fetch an A2A agent card.", &[("url", "string")], &[]));
+                }
+            }
+
+            // Optional adapter tools configured dynamically via `adapter` config block
+            if let Some(adp) = self.cfg.get("adapter") {
+                if adp.get("enable_worktree").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && self.remote_host().is_some()
+                {
+                    s.push(make_tool_schema(
+                        "worktree",
+                        "Manage remote git worktrees (action=create|list|remove|gc).",
+                        &[("action", "string"), ("repo", "string"), ("name", "string"), ("type", "string")],
+                        &["action"],
+                    ));
+                }
+                if let Some(claim_name) = adp.get("claim_tool").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                    s.push(make_tool_schema(
+                        claim_name,
+                        "Claim an assigned remote task lease.",
+                        &[("message_id", "integer"), ("lease_seconds", "integer")],
+                        &["message_id"],
+                    ));
+                }
+                if let Some(hb_name) = adp.get("heartbeat_tool").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                    s.push(make_tool_schema(
+                        hb_name,
+                        "Extend an active remote task lease during long runs.",
+                        &[("message_id", "integer"), ("lease_seconds", "integer")],
+                        &["message_id"],
+                    ));
+                }
+            }
+
+            self.ensure_mcp_loaded();
+            for (srv, conn) in &self.mcp_conns {
+                for t in &conn.tools {
+                    let mut fn_obj = BTreeMap::new();
+                    fn_obj.insert("name".to_string(), jstr(format!("mcp__{}__{}", srv, t.name)));
+                    fn_obj.insert(
+                        "description".to_string(),
+                        jstr(format!("[MCP {}] {}", srv, truncate_chars(&t.description, 200))),
+                    );
+                    fn_obj.insert("parameters".to_string(), t.parameters.clone());
+                    let mut wrap = BTreeMap::new();
+                    wrap.insert("type".to_string(), jstr("function"));
+                    wrap.insert("function".to_string(), json::Val::Obj(fn_obj));
+                    s.push(json::Val::Obj(wrap));
+                }
+            }
+        }
+        s
+    }
+
+    // ---------- Path & Command Sandbox ----------
+    pub fn resolve_local(&self, raw_path: &str, write: bool) -> Result<PathBuf, String> {
+        let mut p = raw_path.trim();
+        if p.is_empty() {
+            p = ".";
+        }
+        let mut base = self.write_root.clone();
+        if let Some((alias, rest)) = p.split_once(':') {
+            let is_win_drive = alias.len() == 1 && alias.as_bytes()[0].is_ascii_alphabetic()
+                && (rest.starts_with('/') || rest.starts_with('\\'));
+            if !is_win_drive {
+                if let Some(r) = self.roots.get(alias) {
+                    base = r.clone();
+                    p = if rest.is_empty() { "." } else { rest };
+                } else {
+                    return Err(format!("unknown root alias '{}'", alias));
+                }
+            }
+        }
+        let cand = expand_tilde(p);
+        let joined = if cand.is_absolute() { cand } else { base.join(cand) };
+        let norm = normalize_lexically(&joined);
+        let canon = fs::canonicalize(&norm).unwrap_or_else(|_| {
+            if let Some(parent) = norm.parent() {
+                if let Ok(cp) = fs::canonicalize(parent) {
+                    if let Some(fname) = norm.file_name() {
+                        return cp.join(fname);
+                    }
+                }
+            }
+            norm
+        });
+        let allowed: Vec<&PathBuf> = if write {
+            vec![&self.write_root]
+        } else {
+            self.roots.values().collect()
+        };
+        let inside = allowed.iter().any(|r| canon == **r || canon.starts_with(r));
+        if !inside {
+            let hint = if cfg!(windows) && raw_path.trim().starts_with('/') && self.remote_host().is_some() {
+                " (looks like a remote POSIX path — use remote_read / remote_grep / remote_exec)"
+            } else {
+                ""
+            };
+            return Err(format!("path outside allowed roots: {}{}", raw_path, hint));
+        }
+        Ok(canon)
+    }
+
+    fn resolve_remote_path(&self, raw_path: &str, write: bool) -> Result<String, String> {
+        let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?;
+        let root = remote
+            .get("root")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/tmp/qwen-agent");
+        let mut p = raw_path.trim().to_string();
+        if p.is_empty() || p == "." {
+            p = root.to_string();
+        } else if let Some((alias, rest)) = p.split_once(':') {
+            if let Some(target) = remote
+                .get("aliases")
+                .and_then(|a| a.get(alias))
+                .and_then(|v| v.as_str())
+            {
+                p = if rest.is_empty() {
+                    target.to_string()
+                } else {
+                    format!("{}/{}", target.trim_end_matches('/'), rest.trim_start_matches('/'))
+                };
+            }
+        } else if !p.starts_with('/') {
+            p = format!("{}/{}", root.trim_end_matches('/'), p);
+        }
+        let norm = normalize_posix(&p);
+        let mut write_roots = vec![normalize_posix(root)];
+        if let Some(arr) = remote.get("write_roots").and_then(|v| v.as_arr()) {
+            for r in arr {
+                if let Some(s) = r.as_str() {
+                    write_roots.push(normalize_posix(s));
+                }
+            }
+        }
+        let mut read_roots = write_roots.clone();
+        if let Some(arr) = remote.get("read_roots").and_then(|v| v.as_arr()) {
+            for r in arr {
+                if let Some(s) = r.as_str() {
+                    read_roots.push(normalize_posix(s));
+                }
+            }
+        }
+        let pool = if write { &write_roots } else { &read_roots };
+        let ok = pool
+            .iter()
+            .any(|r| norm == *r || norm.starts_with(&format!("{}/", r.trim_end_matches('/'))));
+        if !ok {
+            return Err(format!("remote path outside allowed roots: {}", raw_path));
+        }
+        if write {
+            if let Some(adp) = self.cfg.get("adapter") {
+                let wt_root = adp
+                    .get("wt_root")
+                    .or_else(|| remote.get("wt_root"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let slug_tag = adp.get("wt_slug_tag").and_then(|v| v.as_str()).unwrap_or("");
+                if !wt_root.is_empty() && !slug_tag.is_empty() {
+                    let wt_norm = normalize_posix(wt_root);
+                    let prefix = format!("{}/", wt_norm.trim_end_matches('/'));
+                    if norm.starts_with(&prefix) {
+                        let rel = &norm[prefix.len()..];
+                        let parts: Vec<&str> = rel.split('/').collect();
+                        if parts.len() < 2 || !parts[1].contains(slug_tag) {
+                            return Err(format!(
+                                "remote write guard refused path outside '{}' worktrees: {}",
+                                slug_tag, norm
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(norm)
+    }
+
+    fn run_ssh(&self, remote_script: &str, timeout_s: u64) -> Result<(i32, String, String), String> {
+        let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?;
+        let host = remote
+            .get("host")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "remote.host not configured".to_string())?;
+        let ssh_bin = remote
+            .get("ssh")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ssh");
+        let mut cmd = headless_command(ssh_bin);
+        cmd.args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]);
+        if let Some(kf) = remote.get("key_file").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let kp = expand_tilde(kf);
+            if kp.exists() {
+                cmd.arg("-i").arg(kp);
+            }
+        }
+        if let Some(port) = remote.get("port").and_then(|v| v.as_usize()) {
+            cmd.arg("-p").arg(port.to_string());
+        }
+        cmd.arg(host).arg("bash -s");
+        run_process_with_timeout(cmd, Some(remote_script.as_bytes()), timeout_s)
+    }
+
+    // ---------- Tool Execution ----------
+    pub fn execute_tool(
+        &mut self,
+        raw_name: &str,
+        raw_args: BTreeMap<String, json::Val>,
+        attempt: usize,
+    ) -> String {
+        let has_remote = self.remote_host().is_some();
+        let (name, aliased_args) = resolve_tool_alias(raw_name, raw_args, has_remote);
+        let args = normalize_tool_args(&name, aliased_args);
+        self.inc_stat("tool_calls", 1);
+        let args_preview = truncate_chars(&json::Val::Obj(args.clone()).to_json(), 300);
+        self.event("cmd", &name, &args_preview);
+
+        let outcome = self.dispatch_tool(&name, &args);
+        let (result, ok, mutating, repo_mutating) = match outcome {
+            Ok((out, mut_f, repo_f)) => (truncate_chars(&out, RESULT_CAP), !out.starts_with("error:"), mut_f, repo_f),
+            Err(e) => (format!("error: {}", truncate_chars(&e, 1200)), false, false, false),
+        };
+
+        if ok {
+            if attempt == 1 {
+                self.inc_stat("first_try_ok", 1);
+            } else {
+                self.inc_stat("retry_ok", 1);
+            }
+            if mutating {
+                self.last_mutation_step = self.current_step;
+                if repo_mutating {
+                    self.last_repo_mutation_step = self.current_step;
+                }
+            }
+            if mutating || matches!(name.as_str(), "run_command" | "remote_exec") {
+                let sig = fnv1a64_hex(format!("{}:{}", name, args_preview).as_bytes());
+                if self.progress_hashes.insert(sig) {
+                    self.work_total += 1;
+                }
+            }
+        } else {
+            self.inc_stat("failures", 1);
+        }
+
+        let entry = self.tool_counts.entry(name.clone()).or_insert((0, 0));
+        entry.0 += 1;
+        if !ok {
+            entry.1 += 1;
+        }
+        let one_line = result.replace('\n', " ");
+        let fact = format!(
+            "[step {}] {}({}) -> {} {}",
+            self.current_step,
+            name,
+            truncate_chars(&args_preview, 90),
+            if ok { "OK" } else { "ERR" },
+            truncate_chars(&one_line, 130)
+        );
+        self.fact_log.push(redact_secrets(&fact));
+        if self.fact_log.len() > 240 {
+            self.fact_log.remove(0);
+        }
+
+        self.event("result", if ok { "ok" } else { "ERR" }, &truncate_chars(&result, 600));
+        let mut rt = BTreeMap::new();
+        rt.insert("tool".to_string(), jstr(name));
+        rt.insert("ok".to_string(), jbool(ok));
+        rt.insert("summary".to_string(), jstr(truncate_chars(&one_line, 120)));
+        rt.insert("at".to_string(), jstr(hms_now()));
+        self.recent_tools.push(json::Val::Obj(rt));
+        if self.recent_tools.len() > 12 {
+            self.recent_tools.remove(0);
+        }
+        result
+    }
+
+    fn dispatch_tool(
+        &mut self,
+        name: &str,
+        args: &BTreeMap<String, json::Val>,
+    ) -> Result<(String, bool, bool), String> {
+        if self.is_subagent
+            && matches!(
+                name,
+                "write_file" | "edit_file" | "remote_write" | "remote_edit" | "git_commit" | "memory_append"
+            )
+        {
+            return Err(format!("tool '{}' disabled in read-only subagent", name));
+        }
+
+        if let Some(rest) = name.strip_prefix("mcp__") {
+            let Some((srv, tool)) = rest.split_once("__") else {
+                return Err(format!("invalid MCP tool name: {}", name));
+            };
+            self.ensure_mcp_loaded();
+            let conn = self
+                .mcp_conns
+                .get_mut(srv)
+                .ok_or_else(|| format!("MCP server '{}' not connected", srv))?;
+            let out = conn.call_tool(tool, args.clone())?;
+            return Ok((out, false, false));
+        }
+
+        // Dynamic adapter tools (worktree / claim / heartbeat)
+        if let Some(adp) = self.cfg.get("adapter").cloned() {
+            if name == "worktree" && adp.get("enable_worktree").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return self.tool_worktree(&adp, args).map(|o| (o, false, false));
+            }
+            if adp.get("claim_tool").and_then(|v| v.as_str()) == Some(name) {
+                return self.tool_task_lease(&adp, "/tasks/claim", args).map(|o| (o, false, false));
+            }
+            if adp.get("heartbeat_tool").and_then(|v| v.as_str()) == Some(name) {
+                return self.tool_task_lease(&adp, "/tasks/heartbeat", args).map(|o| (o, false, false));
+            }
+        }
+
+        match name {
+            "todo" => self.tool_todo(args).map(|o| (o, false, false)),
+            "note" => self.tool_note(args).map(|o| (o, false, false)),
+            "list_dir" => self.tool_list_dir(args).map(|o| (o, false, false)),
+            "read_file" => self.tool_read_file(args).map(|o| (o, false, false)),
+            "grep" => self.tool_grep(args).map(|o| (o, false, false)),
+            "write_file" => self.tool_write_file(args),
+            "edit_file" => self.tool_edit_file(args),
+            "run_command" => self.tool_run_command(args).map(|o| (o, false, false)),
+            "git" => self.tool_git(args).map(|o| (o, false, false)),
+            "git_commit" => self.tool_git_commit(args).map(|o| (o, true, true)),
+            "memory_append" => self.tool_memory_append(args).map(|o| (o, false, false)),
+            "memory_search" => self.tool_memory_search(args).map(|o| (o, false, false)),
+            "repo_map" => self.tool_repo_map(args).map(|o| (o, false, false)),
+            "symbol_impact" => self.tool_symbol_impact(args).map(|o| (o, false, false)),
+            "web_search" => self.tool_web_search(args).map(|o| (o, false, false)),
+            "web_browse" => self.tool_web_browse(args).map(|o| (o, false, false)),
+            "remote_exec" => self.tool_remote_exec(args).map(|o| (o, false, false)),
+            "remote_read" => self.tool_remote_read(args).map(|o| (o, false, false)),
+            "remote_grep" => self.tool_remote_grep(args).map(|o| (o, false, false)),
+            "remote_write" => self.tool_remote_write(args),
+            "remote_edit" => self.tool_remote_edit(args),
+            "a2a_send" => self.tool_a2a_send(args).map(|o| (o, false, false)),
+            "a2a_get" => self.tool_a2a_get(args).map(|o| (o, false, false)),
+            "a2a_card" => self.tool_a2a_card(args).map(|o| (o, false, false)),
+            _ => Err(format!("unknown tool: {}", name)),
+        }
+    }
+
+    fn tool_todo(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("set");
+        match action {
+            "set" => {
+                let mut prev_done = HashMap::new();
+                for t in &self.todos {
+                    if t.done {
+                        prev_done.insert(t.text.trim().to_ascii_lowercase(), true);
+                    }
+                }
+                let arr = args
+                    .get("items")
+                    .and_then(|v| v.as_arr())
+                    .ok_or_else(|| "todo set requires 'items' array".to_string())?;
+                self.todos = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| {
+                        let done = prev_done.contains_key(&s.trim().to_ascii_lowercase());
+                        TodoItem { text: s.trim().to_string(), done }
+                    })
+                    .filter(|t| !t.text.is_empty())
+                    .collect();
+            }
+            "add" => {
+                if let Some(arr) = args.get("items").and_then(|v| v.as_arr()) {
+                    for x in arr {
+                        if let Some(s) = x.as_str() {
+                            if !s.trim().is_empty() {
+                                self.todos.push(TodoItem { text: s.trim().to_string(), done: false });
+                            }
+                        }
+                    }
+                }
+            }
+            "done" => {
+                if let Some(idx) = args.get("index").and_then(|v| v.as_usize()) {
+                    if let Some(it) = self.todos.get_mut(idx) {
+                        it.done = true;
+                    }
+                }
+                if let Some(arr) = args.get("indices").and_then(|v| v.as_arr()) {
+                    for x in arr {
+                        if let Some(idx) = x.as_usize() {
+                            if let Some(it) = self.todos.get_mut(idx) {
+                                it.done = true;
+                            }
+                        }
+                    }
+                }
+            }
+            "done_all" => {
+                for t in &mut self.todos {
+                    t.done = true;
+                }
+            }
+            _ => return Err("todo action must be set|add|done|done_all".to_string()),
+        }
+        let mut out = String::new();
+        for (i, t) in self.todos.iter().enumerate() {
+            out.push_str(&format!("{}: [{}] {}\n", i, if t.done { "x" } else { " " }, t.text));
+        }
+        if out.is_empty() {
+            out.push_str("(no todos)");
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    fn tool_note(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if text.is_empty() {
+            return Err("note text cannot be empty".to_string());
+        }
+        self.inc_stat("notes", 1);
+        let push_cap = |vec: &mut Vec<String>, val: String| {
+            vec.push(val);
+            if vec.len() > 30 {
+                vec.remove(0);
+            }
+        };
+        match kind {
+            "plan" => self.plan = truncate_chars(text, 2400),
+            "hypothesis" => push_cap(&mut self.hypotheses, truncate_chars(text, 800)),
+            "evidence" => {
+                let entry = truncate_chars(text, 800);
+                if entry.chars().count() >= 12 {
+                    let sig = fnv1a64_hex(entry.as_bytes());
+                    if self.progress_hashes.insert(sig) {
+                        self.evidence_total += 1;
+                    }
+                }
+                push_cap(&mut self.evidence, entry);
+            }
+            "verify" => {
+                let entry = truncate_chars(text, 800);
+                if entry.chars().count() >= 12 {
+                    let sig = fnv1a64_hex(entry.as_bytes());
+                    if self.progress_hashes.insert(sig) {
+                        self.evidence_total += 1;
+                    }
+                }
+                self.last_verify_step = self.current_step;
+                push_cap(&mut self.verifications, entry);
+            }
+            "reflect" => {
+                self.last_reflect_step = self.current_step;
+                push_cap(&mut self.reflections, truncate_chars(text, 800));
+            }
+            "decision" => push_cap(&mut self.decisions, truncate_chars(text, 800)),
+            _ => return Err(format!("unknown note kind '{}' (expected plan|hypothesis|evidence|verify|reflect|decision)", kind)),
+        }
+        Ok(format!("noted {} {}", kind, self.ledger_badge()))
+    }
+
+    fn tool_list_dir(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let full = self.resolve_local(p, false)?;
+        let rd = fs::read_dir(&full).map_err(|e| format!("{}: {}", p, e))?;
+        let mut names = Vec::new();
+        for ent in rd.flatten().take(200) {
+            let path = ent.path();
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                names.push(format!("{}/", fname));
+            } else {
+                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                names.push(format!("{} ({}B)", fname, sz));
+            }
+        }
+        names.sort();
+        Ok(if names.is_empty() { "(empty)".to_string() } else { names.join("\n") })
+    }
+
+    fn tool_read_file(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let p = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "read_file requires 'path'".to_string())?;
+        let full = self.resolve_local(p, false)?;
+        let bytes = fs::read(&full).map_err(|e| format!("{}: {}", p, e))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            return Ok(format!("[{} 0-0/0]\n(empty file)", p));
+        }
+        let start = args.get("start").and_then(|v| v.as_usize()).unwrap_or(1).max(1);
+        let end = args
+            .get("end")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(start + 199)
+            .min(lines.len());
+        let mut out = format!("[{} {}-{}/{}]\n", p, start.min(end), end, lines.len());
+        if start <= end {
+            for i in start..=end {
+                out.push_str(&format!("{}: {}\n", i, lines[i - 1]));
+            }
+        }
+        Ok(out)
+    }
+
+    fn tool_grep(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let pattern = args
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "grep requires 'pattern'".to_string())?;
+        let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let glob = args.get("glob").and_then(|v| v.as_str()).unwrap_or("*");
+        let full = self.resolve_local(p, false)?;
+
+        // Try ripgrep first if installed for regex speed, else pure-Rust workspace scan.
+        if full.is_dir() {
+            let mut rg = headless_command(if cfg!(windows) { "rg.exe" } else { "rg" });
+            rg.args(["--no-heading", "--line-number", "--color=never", "--max-filesize", "2M"]);
+            for ex in [".git", "target", "node_modules", "__pycache__", ".venv"] {
+                rg.args(["-g", &format!("!{}", ex)]);
+            }
+            if !glob.is_empty() && glob != "*" {
+                rg.args(["-g", glob]);
+            }
+            rg.args(["-e", pattern, "--", "."]);
+            rg.current_dir(&full);
+            if let Ok((code, stdout, _)) = run_process_with_timeout(rg, None, 20) {
+                if code == 0 || code == 1 {
+                    if code == 1 || stdout.trim().is_empty() {
+                        return Ok("(no matches)".to_string());
+                    }
+                    let hits: Vec<String> = stdout
+                        .lines()
+                        .take(50)
+                        .map(|l| truncate_chars(&l.replace('\\', "/"), 220))
+                        .collect();
+                    let suffix = if stdout.lines().count() > 50 { "\n(top 50)" } else { "" };
+                    return Ok(format!("{}{}", hits.join("\n"), suffix));
+                }
+            }
+        }
+
+        // Pure-Rust substring / case-insensitive fallback scanner
+        let files = if full.is_file() {
+            vec![full.clone()]
+        } else {
+            walk_workspace_files(&full, 3000)
+        };
+        let pat_low = pattern.to_ascii_lowercase();
+        let mut hits = Vec::new();
+        for fp in files {
+            let fname = fp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if full.is_dir() && !glob_matches(glob, fname) {
+                continue;
+            }
+            let Ok(meta) = fp.metadata() else { continue };
+            if meta.len() > 2_000_000 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&fp) else { continue };
+            if bytes.iter().take(512).any(|&b| b == 0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let rel = fp
+                .strip_prefix(&full)
+                .unwrap_or(&fp)
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (idx, ln) in text.lines().enumerate() {
+                if ln.contains(pattern) || ln.to_ascii_lowercase().contains(&pat_low) {
+                    hits.push(format!("{}:{}: {}", rel, idx + 1, truncate_chars(ln.trim_end(), 200)));
+                    if hits.len() >= 50 {
+                        return Ok(format!("{}\n(top 50)", hits.join("\n")));
+                    }
+                }
+            }
+        }
+        Ok(if hits.is_empty() { "(no matches)".to_string() } else { hits.join("\n") })
+    }
+
+    fn is_git_backed(path: &Path) -> bool {
+        let mut cur = path.parent();
+        while let Some(d) = cur {
+            if d.join(".git").exists() {
+                return true;
+            }
+            cur = d.parent();
+        }
+        false
+    }
+
+    fn tool_write_file(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+        let p = args.get("path").and_then(|v| v.as_str()).ok_or("write_file requires 'path'")?;
+        let content = args.get("content").and_then(|v| v.as_str()).ok_or("write_file requires 'content'")?;
+        let full = self.resolve_local(p, true)?;
+        atomic_write_str(&full, content)?;
+        let repo_mut = Self::is_git_backed(&full);
+        Ok((format!("wrote {} ({} chars)", p, content.len()), true, repo_mut))
+    }
+
+    fn tool_edit_file(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+        let p = args.get("path").and_then(|v| v.as_str()).ok_or("edit_file requires 'path'")?;
+        let old = args.get("old").and_then(|v| v.as_str()).ok_or("edit_file requires 'old'")?;
+        let new = args.get("new").and_then(|v| v.as_str()).ok_or("edit_file requires 'new'")?;
+        let full = self.resolve_local(p, true)?;
+        let text = fs::read_to_string(&full).map_err(|e| format!("{}: {}", p, e))?;
+        let count = text.matches(old).count();
+        if count != 1 {
+            return Err(edit_mismatch_hint(&text, old, count));
+        }
+        let updated = text.replacen(old, new, 1);
+        atomic_write_str(&full, &updated)?;
+        let repo_mut = Self::is_git_backed(&full);
+        Ok((format!("edited {} ({} chars)", p, updated.len()), true, repo_mut))
+    }
+
+    fn check_command_allowed(&self, argv: &[String]) -> Result<(), String> {
+        if argv.is_empty() {
+            return Err("argv must not be empty".to_string());
+        }
+        if self.allow_all_commands && !self.is_subagent {
+            return Ok(());
+        }
+        let joined = argv.join(" ").to_ascii_lowercase();
+        for bad in BLOCKED_CMD_SNIPPETS {
+            if joined.contains(bad) {
+                return Err(format!("blocked command pattern: {}", bad));
+            }
+        }
+        if self.is_subagent {
+            let exe = Path::new(&argv[0])
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let ok = READONLY_EXES.contains(&exe.as_str())
+                || (matches!(exe.as_str(), "python" | "python3" | "py") && argv.iter().any(|a| a == "-c"))
+                || (exe == "node" && argv.iter().any(|a| a == "-e"));
+            if !ok {
+                return Err(format!("command '{}' disabled in read-only subagent", exe));
+            }
+        }
+        Ok(())
+    }
+
+    fn tool_run_command(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let argv: Vec<String> = match args.get("argv") {
+            Some(json::Val::Arr(arr)) => arr
+                .iter()
+                .map(|x| match x {
+                    json::Val::Str(s) => s.clone(),
+                    other => other.to_json(),
+                })
+                .collect(),
+            Some(json::Val::Str(s)) => vec![s.clone()],
+            _ => return Err("run_command requires 'argv'".to_string()),
+        };
+        self.check_command_allowed(&argv)?;
+        let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+        let workdir = self.resolve_local(cwd_raw, false)?;
+        let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(60).min(600) as u64;
+        let shell_pref = args.get("shell").and_then(|v| v.as_str()).unwrap_or("");
+        let needs_shell = argv.len() == 1
+            && (argv[0].contains(' ')
+                || argv[0].chars().any(|c| matches!(c, '|' | '&' | ';' | '>' | '<' | '$')));
+
+        let mut cmd = if needs_shell || (!shell_pref.is_empty() && shell_pref != "direct") {
+            let sh = if shell_pref.is_empty() { self.default_shell.as_str() } else { shell_pref };
+            let joined = argv.join(" ");
+            if cfg!(windows) && matches!(sh, "pwsh" | "powershell") {
+                let exe = if sh == "pwsh" { "pwsh.exe" } else { "powershell.exe" };
+                let mut c = headless_command(exe);
+                c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &joined]);
+                c
+            } else if cfg!(windows) && sh == "cmd" {
+                let mut c = headless_command("cmd.exe");
+                c.args(["/d", "/s", "/c", &joined]);
+                c
+            } else {
+                let mut c = headless_command(if sh.is_empty() { "sh" } else { sh });
+                c.args(["-c", &joined]);
+                c
+            }
+        } else {
+            let mut c = headless_command(&argv[0]);
+            if argv.len() > 1 {
+                c.args(&argv[1..]);
+            }
+            c
+        };
+        cmd.current_dir(&workdir);
+        let (code, out, err) = run_process_with_timeout(cmd, None, timeout_s)?;
+        Ok(format_stdio(code, &out, &err))
+    }
+
+    fn tool_git(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let gargs: Vec<String> = args
+            .get("args")
+            .and_then(|v| v.as_arr())
+            .ok_or("git requires 'args' array")?
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect();
+        if gargs.is_empty() {
+            return Err("git args cannot be empty".to_string());
+        }
+        let sub = gargs.iter().find(|s| !s.starts_with('-')).map(|s| s.as_str()).unwrap_or("");
+        if !self.allow_all_commands && !GIT_OK_SUBS.contains(&sub) {
+            return Err(format!("git subcommand not allowed: {}", sub));
+        }
+        let workdir = self.resolve_local(args.get("path").and_then(|v| v.as_str()).unwrap_or("."), false)?;
+        let mut cmd = headless_command("git");
+        cmd.arg("--no-pager").args(&gargs).current_dir(&workdir);
+        let (code, out, err) = run_process_with_timeout(cmd, None, 60)?;
+        Ok(format_stdio(code, &out, &err))
+    }
+
+    fn tool_git_commit(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let msg = args.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if msg.is_empty() {
+            return Err("git_commit requires non-empty 'message'".to_string());
+        }
+        let paths: Vec<String> = args
+            .get("paths")
+            .and_then(|v| v.as_arr())
+            .ok_or("git_commit requires explicit 'paths' array")?
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty() && s != "." && s != "-A" && s != "--all")
+            .collect();
+        if paths.is_empty() {
+            return Err("git_commit requires explicit file paths (bulk '.'/'-A' blocked)".to_string());
+        }
+        let workdir = self.resolve_local(args.get("path").and_then(|v| v.as_str()).unwrap_or("."), true)?;
+        let mut add_cmd = headless_command("git");
+        add_cmd.arg("add").arg("--").args(&paths).current_dir(&workdir);
+        let (ac, ao, ae) = run_process_with_timeout(add_cmd, None, 30)?;
+        if ac != 0 {
+            return Err(format!("git add failed: {}", format_stdio(ac, &ao, &ae)));
+        }
+        let trailer = self
+            .cfg
+            .get("commit_trailer")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Verified-By: ferrum-agent-rs");
+        let full_msg = if trailer.is_empty() || msg.contains(trailer) {
+            msg.to_string()
+        } else {
+            format!("{}\n\n{}", msg, trailer)
+        };
+        let mut c_cmd = headless_command("git");
+        c_cmd.args(["commit", "-m", &full_msg]).current_dir(&workdir);
+        let (cc, co, ce) = run_process_with_timeout(c_cmd, None, 30)?;
+        Ok(format_stdio(cc, &co, &ce))
+    }
+
+    fn tool_memory_append(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if text.is_empty() {
+            return Err("memory_append requires 'text'".to_string());
+        }
+        let clean = redact_secrets(text).replace('\n', " ");
+        let mem_path = self.write_root.join("MEMORY.md");
+        let existing = fs::read_to_string(&mem_path).unwrap_or_default();
+        if existing.lines().any(|l| l.contains(&clean)) {
+            return Ok("memory already recorded (deduplicated)".to_string());
+        }
+        let tags: Vec<String> = args
+            .get("tags")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        let tag_str = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(","))
+        };
+        let line = format!("- ({}){} {}\n", &iso_timestamp_now()[..10], tag_str, clean);
+        let updated = if existing.is_empty() {
+            format!("# Long-Term Agent Memory\n\n{}", line)
+        } else if existing.ends_with('\n') {
+            format!("{}{}", existing, line)
+        } else {
+            format!("{}\n{}", existing, line)
+        };
+        atomic_write_str(&mem_path, &updated)?;
+        Ok(format!("appended to MEMORY.md ({} chars)", clean.len()))
+    }
+
+    fn tool_memory_search(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let limit = args.get("limit").and_then(|v| v.as_usize()).unwrap_or(8).clamp(1, 25);
+        let mut entries = Vec::new();
+        for fname in ["MEMORY.md", "AGENTS.md"] {
+            let p = self.write_root.join(fname);
+            if let Ok(txt) = fs::read_to_string(&p) {
+                for ln in txt.lines() {
+                    let t = ln.trim();
+                    if t.len() >= 4 && !t.starts_with('#') {
+                        entries.push(format!("[{}] {}", fname, t));
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Ok("(no memory entries in MEMORY.md / AGENTS.md)".to_string());
+        }
+        let hits = score_memory_query(&entries, query, limit);
+        if hits.is_empty() {
+            return Ok("(no matching memory entries)".to_string());
+        }
+        let out: Vec<String> = hits
+            .into_iter()
+            .map(|(sc, txt)| format!("({:.2}) {}", sc, txt))
+            .collect();
+        Ok(out.join("\n"))
+    }
+
+    pub fn memory_prompt_context(&self, task: &str) -> String {
+        let mut out = String::new();
+        let agents_p = self.write_root.join("AGENTS.md");
+        if let Ok(txt) = fs::read_to_string(&agents_p) {
+            let t = txt.trim();
+            if !t.is_empty() {
+                out.push_str("[AGENTS.md]\n");
+                out.push_str(&truncate_chars(t, 2000));
+                out.push('\n');
+            }
+        }
+        let mem_p = self.write_root.join("MEMORY.md");
+        if let Ok(txt) = fs::read_to_string(&mem_p) {
+            let lines: Vec<String> = txt
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| l.len() >= 4 && !l.starts_with('#'))
+                .collect();
+            let top = score_memory_query(&lines, task, 8);
+            if !top.is_empty() {
+                out.push_str("[Relevant MEMORY.md]\n");
+                for (_, item) in top {
+                    out.push_str(&item);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    fn tool_repo_map(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let max_files = args.get("max_files").and_then(|v| v.as_usize()).unwrap_or(120).clamp(1, 500);
+        let full = self.resolve_local(p, false)?;
+        let files = walk_workspace_files(&full, max_files * 3);
+        let mut lines = Vec::new();
+        let mut shown = 0usize;
+        for fp in files {
+            if shown >= max_files {
+                break;
+            }
+            let rel = fp
+                .strip_prefix(&full)
+                .unwrap_or(&fp)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let ext = fp.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp" | "h" | "hpp" | "toml" | "json" | "md") {
+                continue;
+            }
+            let Ok(txt) = fs::read_to_string(&fp) else { continue };
+            let syms = extract_symbols_from_text(&rel, &txt);
+            if !query.is_empty()
+                && !rel.to_ascii_lowercase().contains(&query)
+                && !syms.iter().any(|(_, _, s)| s.to_ascii_lowercase().contains(&query))
+            {
+                continue;
+            }
+            shown += 1;
+            if syms.is_empty() {
+                lines.push(rel);
+            } else {
+                let preview: Vec<String> = syms
+                    .into_iter()
+                    .take(12)
+                    .map(|(ln, kind, name)| format!("{} {}:{}", kind, name, ln))
+                    .collect();
+                lines.push(format!("{}: {}", rel, preview.join(", ")));
+            }
+        }
+        Ok(if lines.is_empty() { "(no matching source files)".to_string() } else { lines.join("\n") })
+    }
+
+    fn tool_symbol_impact(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let full = self.resolve_local(p, false)?;
+        let syms: Vec<String> = args
+            .get("symbols")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        if syms.is_empty() {
+            return Err("symbol_impact requires non-empty 'symbols' list".to_string());
+        }
+        let files = walk_workspace_files(&full, 1500);
+        let mut defs = Vec::new();
+        let mut callers = Vec::new();
+        let mut tests = Vec::new();
+        for fp in files {
+            let Ok(txt) = fs::read_to_string(&fp) else { continue };
+            let rel = fp
+                .strip_prefix(&full)
+                .unwrap_or(&fp)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let is_test = rel.contains("test") || rel.ends_with("_test.rs") || rel.ends_with("_test.go");
+            let file_syms = extract_symbols_from_text(&rel, &txt);
+            for target in &syms {
+                for (ln, kind, sname) in &file_syms {
+                    if sname == target {
+                        defs.push(format!("  {}:{} ({} {})", rel, ln, kind, sname));
+                    }
+                }
+                for (idx, line) in txt.lines().enumerate() {
+                    if line.contains(target.as_str()) {
+                        let entry = format!("  {}:{}: {}", rel, idx + 1, truncate_chars(line.trim(), 140));
+                        if is_test {
+                            if tests.len() < 20 {
+                                tests.push(entry);
+                            }
+                        } else if callers.len() < 30 {
+                            callers.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = format!("Symbols: {}\nDefinitions ({}):\n{}\nCall sites ({}):\n{}\nRelated tests ({}):\n{}",
+            syms.join(", "),
+            defs.len(),
+            if defs.is_empty() { "  (none)".to_string() } else { defs.join("\n") },
+            callers.len(),
+            if callers.is_empty() { "  (none)".to_string() } else { callers.join("\n") },
+            tests.len(),
+            if tests.is_empty() { "  (none)".to_string() } else { tests.join("\n") },
+        );
+        out = truncate_chars(&out, RESULT_CAP);
+        Ok(out)
+    }
+
+    fn tool_web_search(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if query.is_empty() {
+            return Err("web_search requires 'query'".to_string());
+        }
+        let limit = args.get("limit").and_then(|v| v.as_usize()).unwrap_or(8).clamp(1, 15);
+        let source = args.get("source").and_then(|v| v.as_str()).unwrap_or("auto");
+        self.inc_stat("web_requests", 1);
+
+        let tavily_key = std::env::var("TAVILY_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.cfg
+                    .get("web")
+                    .and_then(|w| w.get("tavily"))
+                    .map(|t| {
+                        let direct = t.get("api_key").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                        if !direct.is_empty() {
+                            direct
+                        } else {
+                            resolve_secret_spec(t, "api_key_env", "api_key_file", &self.cfg_dir)
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default();
+
+        if (source == "auto" || source == "tavily") && !tavily_key.is_empty() {
+            let mut body = BTreeMap::new();
+            body.insert("query".to_string(), jstr(query));
+            body.insert("max_results".to_string(), jnum(limit as f64));
+            body.insert("search_depth".to_string(), jstr("basic"));
+            let hdrs = vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Authorization".to_string(), format!("Bearer {}", tavily_key)),
+            ];
+            if let Ok(resp) = http_request(
+                "POST",
+                "https://api.tavily.com/search",
+                &hdrs,
+                Some(json::Val::Obj(body).to_json().as_bytes()),
+                20,
+            ) {
+                if resp.status == 200 {
+                    if let Ok(v) = json::parse(&String::from_utf8_lossy(&resp.body)) {
+                        if let Some(results) = v.get("results").and_then(|x| x.as_arr()) {
+                            self.web_refs.clear();
+                            let mut out = format!("[UNTRUSTED WEB SEARCH RESULTS — query: {}]\n", query);
+                            for (idx, r) in results.iter().take(limit).enumerate() {
+                                let title = r.get("title").and_then(|x| x.as_str()).unwrap_or("(untitled)");
+                                let url = r.get("url").and_then(|x| x.as_str()).unwrap_or("");
+                                let snippet = r.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                                self.web_refs.push(url.to_string());
+                                out.push_str(&format!(
+                                    "[{}] {}\n    {}\n    {}\n",
+                                    idx + 1,
+                                    title,
+                                    url,
+                                    truncate_chars(&snippet.replace('\n', " "), 240)
+                                ));
+                            }
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+
+        // DuckDuckGo HTML fallback
+        let encoded_q: String = query
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                    (b as char).to_string()
+                } else if b == b' ' {
+                    "+".to_string()
+                } else {
+                    format!("%{:02X}", b)
+                }
+            })
+            .collect();
+        let ddg_url = format!("https://html.duckduckgo.com/html/?q={}", encoded_q);
+        let resp = http_request("GET", &ddg_url, &[], None, 20)?;
+        let html = String::from_utf8_lossy(&resp.body);
+        let (doc, links) = distill_html_to_markdown(&ddg_url, &html);
+        self.web_refs = links.into_iter().take(limit).map(|(u, _)| u).collect();
+        Ok(truncate_chars(&doc, RESULT_CAP))
+    }
+
+    fn tool_web_browse(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("open");
+        if action == "next" {
+            if self.last_web_doc.is_empty() {
+                return Err("no active page; call web_browse with url or ref first".to_string());
+            }
+            let next_off = (self.last_web_offset + 3500).min(self.last_web_doc.len());
+            self.last_web_offset = next_off;
+            return Ok(truncate_chars(&self.last_web_doc[next_off..], 4000));
+        }
+        if action == "find" {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            let matches: Vec<String> = self
+                .last_web_doc
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.to_ascii_lowercase().contains(&q))
+                .take(25)
+                .map(|(i, l)| format!("L{}: {}", i + 1, l))
+                .collect();
+            return Ok(if matches.is_empty() { "(no matches on current page)".to_string() } else { matches.join("\n") });
+        }
+        let url = if let Some(u) = args.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            u.to_string()
+        } else if let Some(r) = args.get("ref").and_then(|v| v.as_usize()) {
+            self.web_refs
+                .get(r.saturating_sub(1))
+                .cloned()
+                .ok_or_else(|| format!("ref {} out of range (1..={})", r, self.web_refs.len()))?
+        } else {
+            return Err("web_browse requires 'url' or 'ref'".to_string());
+        };
+        let allow_priv = self
+            .cfg
+            .get("web")
+            .and_then(|w| w.get("allow_private"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        validate_web_url_ssrf(&url, allow_priv)?;
+        self.inc_stat("web_requests", 1);
+        let resp = http_request("GET", &url, &[], None, 25)?;
+        let body_txt = String::from_utf8_lossy(&resp.body);
+        let (doc, links) = distill_html_to_markdown(&url, &body_txt);
+        self.web_refs = links.into_iter().take(64).map(|(u, _)| u).collect();
+        self.last_web_doc = doc;
+        self.last_web_offset = 0;
+        Ok(truncate_chars(&self.last_web_doc, 4500))
+    }
+
+    // ---------- Remote SSH Tools ----------
+    fn tool_remote_exec(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let argv: Vec<String> = match args.get("argv") {
+            Some(json::Val::Arr(arr)) => arr
+                .iter()
+                .map(|x| match x {
+                    json::Val::Str(s) => s.clone(),
+                    other => other.to_json(),
+                })
+                .collect(),
+            Some(json::Val::Str(s)) => vec![s.clone()],
+            _ => return Err("remote_exec requires 'argv'".to_string()),
+        };
+        self.check_command_allowed(&argv)?;
+        let remote = self.cfg.get("remote").ok_or("remote not configured")?;
+        let cwd = self.resolve_remote_path(
+            args.get("cwd").and_then(|v| v.as_str()).unwrap_or("."),
+            false,
+        )?;
+        let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(120).min(1800) as u64;
+        let cmd_str = if argv.len() == 1 {
+            argv[0].clone()
+        } else {
+            argv.iter().map(|a| shell_quote_posix(a)).collect::<Vec<_>>().join(" ")
+        };
+
+        // Optional heavy-command queue wrapper (configured via remote.heavy_command_wrapper + remote.heavy_commands)
+        let wrapper = remote
+            .get("heavy_command_wrapper")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let is_heavy = !wrapper.is_empty()
+            && !cmd_str.contains(wrapper)
+            && (cmd_str.contains("check.sh")
+                || cmd_str.contains("cargo test")
+                || cmd_str.contains("cargo build")
+                || cmd_str.contains("cargo check")
+                || cmd_str.contains("cargo clippy")
+                || cmd_str.contains("lake build"));
+        let wrapped_cmd = if is_heavy {
+            format!("{} --name agent-job --mem 4096 -- bash -lc {}", shell_quote_posix(wrapper), shell_quote_posix(&cmd_str))
+        } else {
+            cmd_str
+        };
+        let env_file = remote.get("env_file").and_then(|v| v.as_str()).unwrap_or("");
+        let env_load = if env_file.is_empty() {
+            String::new()
+        } else {
+            format!("[ -f {} ] && source {} >/dev/null 2>&1 || true; ", shell_quote_posix(env_file), shell_quote_posix(env_file))
+        };
+        let script = format!("cd {} && {}{}", shell_quote_posix(&cwd), env_load, wrapped_cmd);
+        let (code, out, err) = self.run_ssh(&script, timeout_s)?;
+        Ok(format_stdio(code, &out, &err))
+    }
+
+    fn tool_remote_read(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let p = args.get("path").and_then(|v| v.as_str()).ok_or("remote_read requires 'path'")?;
+        let full = self.resolve_remote_path(p, false)?;
+        let start = args.get("start").and_then(|v| v.as_usize()).unwrap_or(1).max(1);
+        let end = args.get("end").and_then(|v| v.as_usize()).unwrap_or(start + 199).max(start);
+        let qf = shell_quote_posix(&full);
+        let script = format!(
+            "total=$(wc -l < {qf}); awk -v s={start} -v e={end} 'NR>=s && NR<=e {{printf \"%d: %s\\n\", NR, $0}}' {qf}; echo \"__TOTAL__:$total\""
+        );
+        let (code, out, err) = self.run_ssh(&script, 30)?;
+        if code != 0 {
+            return Err(format_stdio(code, &out, &err));
+        }
+        let mut total = 0usize;
+        let mut body = Vec::new();
+        for ln in out.lines() {
+            if let Some(t) = ln.strip_prefix("__TOTAL__:") {
+                total = t.trim().parse().unwrap_or(0);
+            } else {
+                body.push(ln);
+            }
+        }
+        Ok(format!("[{} {}-{}/{}]\n{}", p, start, end.min(total.max(end)), total, body.join("\n")))
+    }
+
+    fn tool_remote_grep(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let pat = args.get("pattern").and_then(|v| v.as_str()).ok_or("remote_grep requires 'pattern'")?;
+        let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let glob = args.get("glob").and_then(|v| v.as_str()).unwrap_or("*");
+        let full = self.resolve_remote_path(p, false)?;
+        let qf = shell_quote_posix(&full);
+        let qp = shell_quote_posix(pat);
+        let qg = shell_quote_posix(glob);
+        let script = format!(
+            "if [ -f {qf}/HEAD ] || [[ {qf} == *.git ]]; then \
+               git -C {qf} grep -n -I -E -e {qp} HEAD | head -n 50; \
+             elif command -v rg >/dev/null 2>&1; then \
+               rg --no-heading --line-number --color=never -g {qg} -e {qp} -- {qf} | head -n 50; \
+             else \
+               grep -RInE -- {qp} {qf} | head -n 50; \
+             fi"
+        );
+        let (_, out, _) = self.run_ssh(&script, 30)?;
+        Ok(if out.trim().is_empty() { "(no matches)".to_string() } else { truncate_chars(out.trim_end(), RESULT_CAP) })
+    }
+
+    fn tool_remote_write(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+        let p = args.get("path").and_then(|v| v.as_str()).ok_or("remote_write requires 'path'")?;
+        let content = args.get("content").and_then(|v| v.as_str()).ok_or("remote_write requires 'content'")?;
+        let full = self.resolve_remote_path(p, true)?;
+        let qf = shell_quote_posix(&full);
+        let script = format!(
+            "mkdir -p \"$(dirname {qf})\" && cat > {qf}.tmp.$$ <<'__FERRUM_EOF__'\n{}\n__FERRUM_EOF__\nmv -f {qf}.tmp.$$ {qf}",
+            content
+        );
+        let (code, out, err) = self.run_ssh(&script, 30)?;
+        if code != 0 {
+            return Err(format_stdio(code, &out, &err));
+        }
+        let scratch = self.cfg.get("remote").and_then(|r| r.get("root")).and_then(|v| v.as_str()).unwrap_or("");
+        let repo_mut = scratch.is_empty() || !full.starts_with(&normalize_posix(scratch));
+        Ok((format!("wrote remote {} ({} chars)", p, content.len()), true, repo_mut))
+    }
+
+    fn tool_remote_edit(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+        let p = args.get("path").and_then(|v| v.as_str()).ok_or("remote_edit requires 'path'")?;
+        let old = args.get("old").and_then(|v| v.as_str()).ok_or("remote_edit requires 'old'")?;
+        let new = args.get("new").and_then(|v| v.as_str()).ok_or("remote_edit requires 'new'")?;
+        let full = self.resolve_remote_path(p, true)?;
+        let (_, text, err) = self.run_ssh(&format!("cat -- {}", shell_quote_posix(&full)), 30)?;
+        if text.is_empty() && !err.is_empty() {
+            return Err(err);
+        }
+        let count = text.matches(old).count();
+        if count != 1 {
+            return Err(edit_mismatch_hint(&text, old, count));
+        }
+        let updated = text.replacen(old, new, 1);
+        let mut wargs = BTreeMap::new();
+        wargs.insert("path".to_string(), jstr(full));
+        wargs.insert("content".to_string(), jstr(updated));
+        self.tool_remote_write(&wargs)
+    }
+
+    // ---------- Dynamic Adapter & A2A Tools ----------
+    fn tool_worktree(&self, adp: &json::Val, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let wt_bin = adp.get("wt_bin").and_then(|v| v.as_str()).unwrap_or("git-wt");
+        let slug_tag = adp.get("wt_slug_tag").and_then(|v| v.as_str()).unwrap_or("agent");
+        let wt_root = adp.get("wt_root").and_then(|v| v.as_str()).unwrap_or("/tmp/wt");
+        let repos_root = adp.get("repos_root").and_then(|v| v.as_str()).unwrap_or("/tmp/git");
+        let qbin = shell_quote_posix(wt_bin);
+
+        if action == "list" {
+            let (_, out, _) = self.run_ssh(&format!("{} ls", qbin), 60)?;
+            let lines: Vec<&str> = out.lines().filter(|l| l.contains(slug_tag)).collect();
+            return Ok(if lines.is_empty() { format!("(no {} worktrees)", slug_tag) } else { lines.join("\n") });
+        }
+        if action == "gc" {
+            let (code, out, err) = self.run_ssh(&format!("{} gc", qbin), 120)?;
+            return Ok(format_stdio(code, &out, &err));
+        }
+        let repo = args.get("repo").and_then(|v| v.as_str()).unwrap_or("");
+        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let wtype = args.get("type").and_then(|v| v.as_str()).unwrap_or("chore");
+        if repo.is_empty()
+            || !repo.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            || name.is_empty()
+            || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err("invalid repo or slug name".to_string());
+        }
+        let branch = format!("dev/{}-{}-{}", wtype, slug_tag, name);
+        let slug = branch.replace('/', "-");
+        let dst = format!("{}/{}/{}", wt_root.trim_end_matches('/'), repo, slug);
+        let qdst = shell_quote_posix(&dst);
+        let script = if action == "create" {
+            format!(
+                "{} new {} {} && cd {} && ([ -f .env.worktree ] && source .env.worktree || true) && git status -sb && echo worktree:wt:{}/{} branch:{}",
+                qbin, shell_quote_posix(repo), shell_quote_posix(&branch), qdst, repo, slug, branch
+            )
+        } else if action == "remove" {
+            let qbare = shell_quote_posix(&format!("{}/{}.git", repos_root.trim_end_matches('/'), repo));
+            format!(
+                "test -d {qdst} || {{ echo 'not found:{dst}'; exit 1; }}; \
+                 dirty=$(git -C {qdst} status --porcelain -- ':!.env.worktree' 2>&1) || exit 1; \
+                 if [ -n \"$dirty\" ]; then echo 'refusing remove: dirty worktree'; echo \"$dirty\"; exit 1; fi; \
+                 if ! git -C {qdst} merge-base --is-ancestor HEAD develop 2>/dev/null; then echo 'refusing remove: HEAD not ancestor of develop'; exit 1; fi; \
+                 rm -f {qdst}/.env.worktree && ({qbin} rm {qdst} 2>&1 || git --git-dir={qbare} worktree remove --force {qdst})"
+            )
+        } else {
+            return Err("action must be create|list|remove|gc".to_string());
+        };
+        let (code, out, err) = self.run_ssh(&script, 180)?;
+        Ok(format_stdio(code, &out, &err))
+    }
+
+    fn tool_task_lease(
+        &self,
+        adp: &json::Val,
+        endpoint_suffix: &str,
+        args: &BTreeMap<String, json::Val>,
+    ) -> Result<String, String> {
+        let server = adp
+            .get("task_server")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if server.is_empty() {
+            return Err("adapter.task_server not configured".to_string());
+        }
+        let token = resolve_secret_spec(adp, "token_env", "token_file", &self.cfg_dir);
+        if token.is_empty() {
+            return Err("task server token not found".to_string());
+        }
+        let hdr_name = adp
+            .get("token_header")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Authorization");
+        let hdr_val = if hdr_name.eq_ignore_ascii_case("authorization") {
+            format!("Bearer {}", token)
+        } else {
+            token
+        };
+        let msg_id = args.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let lease = args.get("lease_seconds").and_then(|v| v.as_i64()).unwrap_or(1800);
+        let mut body = BTreeMap::new();
+        body.insert("message_id".to_string(), jnum(msg_id as f64));
+        body.insert("lease_seconds".to_string(), jnum(lease as f64));
+        let hdrs = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            (hdr_name.to_string(), hdr_val),
+        ];
+        let resp = http_request(
+            "POST",
+            &format!("{}{}", server, endpoint_suffix),
+            &hdrs,
+            Some(json::Val::Obj(body).to_json().as_bytes()),
+            30,
+        )?;
+        Ok(truncate_chars(&String::from_utf8_lossy(&resp.body), RESULT_CAP))
+    }
+
+    fn a2a_rpc(&self, url_override: &str, method: &str, params: json::Val) -> Result<String, String> {
+        let spec = self.cfg.get("a2a").cloned().unwrap_or(json::Val::Obj(BTreeMap::new()));
+        let base = if !url_override.is_empty() {
+            url_override.to_string()
+        } else {
+            spec.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        };
+        if base.is_empty() {
+            return Err("a2a.url not configured".to_string());
+        }
+        let token = resolve_secret_spec(&spec, "token_env", "token_file", &self.cfg_dir);
+        let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if !token.is_empty() {
+            hdrs.push(("Authorization".to_string(), format!("Bearer {}", token)));
+        }
+        let mut req = BTreeMap::new();
+        req.insert("jsonrpc".to_string(), jstr("2.0"));
+        req.insert("id".to_string(), jnum(1.0));
+        req.insert("method".to_string(), jstr(method));
+        req.insert("params".to_string(), params);
+        let resp = http_request(
+            "POST",
+            base.trim_end_matches('/'),
+            &hdrs,
+            Some(json::Val::Obj(req).to_json().as_bytes()),
+            60,
+        )?;
+        Ok(truncate_chars(&String::from_utf8_lossy(&resp.body), RESULT_CAP))
+    }
+
+    fn tool_a2a_send(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
+        let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("ask");
+        let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let mut part = BTreeMap::new();
+        part.insert("kind".to_string(), jstr("text"));
+        part.insert("text".to_string(), jstr(text));
+        let mut meta = BTreeMap::new();
+        meta.insert("to".to_string(), jstr(to));
+        meta.insert("kind".to_string(), jstr(kind));
+        let mut msg = BTreeMap::new();
+        msg.insert("role".to_string(), jstr("user"));
+        msg.insert("parts".to_string(), json::Val::Arr(vec![json::Val::Obj(part)]));
+        msg.insert("metadata".to_string(), json::Val::Obj(meta));
+        let mut params = BTreeMap::new();
+        params.insert("message".to_string(), json::Val::Obj(msg));
+        self.a2a_rpc(url, "message/send", json::Val::Obj(params))
+    }
+
+    fn tool_a2a_get(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+        let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let mut params = BTreeMap::new();
+        params.insert("id".to_string(), jstr(tid));
+        self.a2a_rpc(url, "tasks/get", json::Val::Obj(params))
+    }
+
+    fn tool_a2a_card(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let spec = self.cfg.get("a2a").cloned().unwrap_or(json::Val::Obj(BTreeMap::new()));
+        let base = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| spec.get("url").and_then(|v| v.as_str()))
+            .ok_or("a2a.url not configured")?;
+        let card_url = format!("{}/.well-known/agent.json", base.trim_end_matches('/'));
+        let resp = http_request("GET", &card_url, &[], None, 15)?;
+        Ok(truncate_chars(&String::from_utf8_lossy(&resp.body), RESULT_CAP))
+    }
+}
+
+fn normalize_lexically(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_posix(p: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+        } else {
+            stack.push(seg);
+        }
+    }
+    format!("/{}", stack.join("/"))
+}
+
+fn shell_quote_posix(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '='))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+// ---------- Quality Gate & Evidence Verification ----------
+fn is_hex_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_final_report_todo(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    [
+        "report", "result", "pl1", "pl2", "submit", "post", "reply", "conclude",
+        "final answer", "emit result", "보고", "답변", "결론", "회신", "전송", "제출",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+pub fn evidence_field_gaps(draft: &str, mutated: bool) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let lines: Vec<&str> = draft.lines().collect();
+    let tail_start = lines.len().saturating_sub(24);
+    let tail = &lines[tail_start..];
+
+    let mut head_val: Option<String> = None;
+    let mut verify_ok = false;
+
+    for raw_ln in tail {
+        let cleaned = raw_ln
+            .trim()
+            .trim_start_matches(['-', '*', ' '])
+            .replace("**", "");
+        let cl = cleaned.trim();
+        let low = cl.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("head:").or_else(|| low.strip_prefix("head =")) {
+            let tok = rest
+                .trim()
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')'))
+                .next()
+                .unwrap_or("");
+            if is_hex_sha(tok) || matches!(tok, "n/a" | "none" | "-") {
+                head_val = Some(tok.to_string());
+            }
+        }
+        if let Some(idx) = low
+            .strip_prefix("verify:")
+            .or_else(|| low.strip_prefix("ver:"))
+            .or_else(|| low.strip_prefix("ev:"))
+            .map(|_| cl.find([':', '=']).map(|i| i + 1).unwrap_or(0))
+        {
+            let body = cl[idx..].trim();
+            let body = body.strip_prefix("verify ").unwrap_or(body).trim();
+            if let Some((cmd, res)) = body.split_once("=>").or_else(|| body.split_once("->")) {
+                let c = cmd.trim();
+                let r = res.trim();
+                let cmd_valid = c.len() >= 4 && (c.contains(' ') || c.contains('/') || c.contains('.'));
+                let res_low = r.to_ascii_lowercase();
+                let res_valid = r.len() >= 3
+                    && (r.chars().any(|ch| ch.is_ascii_digit())
+                        || ["pass", "fail", "exit", "ok", "성공", "통과", "완료", "확인"]
+                            .iter()
+                            .any(|w| res_low.contains(w)));
+                if cmd_valid && res_valid {
+                    verify_ok = true;
+                }
+            } else if low.starts_with("ev:") || low.starts_with("ver:") {
+                let b_low = body.to_ascii_lowercase();
+                let has_cmd = [
+                    "pytest", "cargo", "git ", "python", "rustc", "rg ", "grep", "read_file",
+                    "remote_", "run_command", ".py", ".rs", ".sh",
+                ]
+                .iter()
+                .any(|w| b_low.contains(w));
+                let has_outcome = [
+                    "rc=0", "exit=0", "passed", "pass", "통과", "성공",
+                ]
+                .iter()
+                .any(|w| b_low.contains(w));
+                if body.len() >= 8 && has_cmd && has_outcome {
+                    verify_ok = true;
+                }
+            }
+        }
+    }
+
+    match head_val {
+        None => gaps.push("final answer missing evidence field `head: <verified git SHA or n/a>`".to_string()),
+        Some(h) if mutated && matches!(h.as_str(), "n/a" | "none" | "-") => {
+            gaps.push("files were mutated but `head:` is n/a — report the verified git SHA".to_string())
+        }
+        _ => {}
+    }
+    if !verify_ok {
+        gaps.push("final answer missing evidence field `verify: <command or probe> => <observed result>`".to_string());
+    }
+    gaps
+}
+
+pub fn quality_gaps(
+    h: &mut AgentSession,
+    mode: &str,
+    draft: &str,
+    evidence_fields: bool,
+    adversarial: bool,
+) -> Vec<String> {
+    if mode == "fast" {
+        return Vec::new();
+    }
+    let mut gaps = Vec::new();
+    if h.plan.is_empty() {
+        gaps.push("missing `note` kind='plan' (goal, steps, alternatives, risks, acceptance criteria)".to_string());
+    }
+    let req_hyp = h
+        .cfg
+        .get("quality")
+        .and_then(|q| q.get("require_hypothesis"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if mode == "strict" && (adversarial || req_hyp) && h.hypotheses.is_empty() {
+        gaps.push("missing `note` kind='hypothesis' (formulate and test at least one falsifiable failure/regression hypothesis)".to_string());
+    }
+    if mode == "strict" && h.evidence.is_empty() {
+        gaps.push("missing `note` kind='evidence' (cite file:line or command output)".to_string());
+    }
+    if h.verifications.is_empty() {
+        gaps.push("missing `note` kind='verify' (verify acceptance criteria directly)".to_string());
+    } else if h.last_verify_step < h.last_mutation_step {
+        gaps.push("missing `note` kind='verify' after the last file mutation".to_string());
+    }
+    if mode == "strict" {
+        if h.reflections.is_empty() {
+            gaps.push("missing `note` kind='reflect' (self-critique unsupported claims & edge cases)".to_string());
+        } else if h.last_reflect_step < h.last_verify_step {
+            gaps.push("missing `note` kind='reflect' after verification".to_string());
+        }
+    }
+
+    // Anti-paper-filling guard: after a premature-answer gate rejection (or when require_execution_tool=true),
+    // ledger-only runs cannot conclude without executing at least 1 real inspection/execution tool.
+    let req_exec = h
+        .cfg
+        .get("quality")
+        .and_then(|q| q.get("require_execution_tool"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if mode == "strict" && h.get_stat("tool_calls") > 0 && (h.get_stat("gate_rejections") > 0 || req_exec) {
+        let called: Vec<&String> = h
+            .tool_counts
+            .iter()
+            .filter(|(_, (c, _))| *c > 0)
+            .map(|(k, _)| k)
+            .collect();
+        if !called.is_empty() && called.iter().all(|k| matches!(k.as_str(), "todo" | "note")) {
+            gaps.push(
+                "no real inspection or verification tool executed yet (only todo/note ledger calls were made — invoke actual tools such as read_file, grep, run_command, git, or remote_* to gather real evidence)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if h.todos.is_empty() {
+        gaps.push("no todos recorded (use `todo` action='set' and mark items done)".to_string());
+    } else {
+        let open_indices: Vec<usize> = h
+            .todos
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.done)
+            .map(|(i, _)| i)
+            .collect();
+        if open_indices.len() == 1
+            && h.todos.len() >= 2
+            && open_indices[0] == h.todos.len() - 1
+            && gaps.is_empty()
+            && is_final_report_todo(&h.todos[open_indices[0]].text)
+        {
+            h.todos[open_indices[0]].done = true;
+        } else if !open_indices.is_empty() {
+            let names: Vec<String> = open_indices
+                .into_iter()
+                .take(3)
+                .map(|i| h.todos[i].text.clone())
+                .collect();
+            gaps.push(format!("incomplete todos: {:?}", names));
+        }
+    }
+
+    if evidence_fields && !draft.is_empty() {
+        gaps.extend(evidence_field_gaps(draft, h.last_repo_mutation_step > 0));
+    }
+    gaps
+}
+
+// ---------- Context Masking & Compaction ----------
+fn msg_chars(m: &json::Val) -> usize {
+    let mut n = m.get("content").and_then(|v| v.as_str()).map(|s| s.len()).unwrap_or(0);
+    if let Some(tc) = m.get("tool_calls") {
+        n += tc.to_json().len();
+    }
+    n
+}
+
+fn build_tool_id_name_map(messages: &[json::Val]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for m in messages {
+        if m.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_arr()) {
+                for tc in tcs {
+                    let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !id.is_empty() && !name.is_empty() {
+                        map.insert(id.to_string(), name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn observe_mask(
+    h: &mut AgentSession,
+    messages: &mut [json::Val],
+    keep_recent: usize,
+    min_chars: usize,
+    min_batch: usize,
+) -> usize {
+    let id_to_name = build_tool_id_name_map(messages);
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.get("role").and_then(|v| v.as_str()) == Some("tool"))
+        .map(|(i, _)| i)
+        .collect();
+    if tool_indices.len() <= keep_recent {
+        return 0;
+    }
+    let cutoff = tool_indices.len() - keep_recent;
+    let mut candidates = Vec::new();
+    for &idx in &tool_indices[..cutoff] {
+        let content = messages[idx].get("content").and_then(|v| v.as_str()).unwrap_or("");
+        if content.len() < min_chars || content.starts_with("[omitted observation:") {
+            continue;
+        }
+        let cid = messages[idx].get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+        let tname = id_to_name.get(cid).map(|s| s.as_str()).unwrap_or("tool");
+        if matches!(tname, "todo" | "note" | "memory_append" | "git_commit") {
+            continue;
+        }
+        candidates.push((idx, tname.to_string(), content.len()));
+    }
+    if candidates.len() < min_batch {
+        return 0;
+    }
+    let mut saved = 0usize;
+    let count = candidates.len();
+    for (idx, tname, orig_len) in candidates {
+        let old_c = messages[idx].get("content").and_then(|v| v.as_str()).unwrap_or("");
+        let first_ln = old_c.lines().next().unwrap_or("");
+        let stub = format!(
+            "[omitted observation: {} ({} chars) — head: {}]",
+            tname,
+            orig_len,
+            truncate_chars(first_ln, 90)
+        );
+        saved += orig_len.saturating_sub(stub.len());
+        if let json::Val::Obj(ref mut map) = messages[idx] {
+            map.insert("content".to_string(), jstr(stub));
+        }
+    }
+    h.inc_stat("mask_events", 1);
+    h.inc_stat("mask_saved_chars", saved);
+    h.event("sys", "observe-mask", &format!("masked {} observations (saved {} chars)", count, saved));
+    count
+}
+
+pub fn compact_messages_extractive(h: &mut AgentSession, messages: Vec<json::Val>) -> Vec<json::Val> {
+    if messages.len() <= 8 {
+        return messages;
+    }
+    // Keep system[0], user[1], and a clean tail boundary (never starting on a `tool` message).
+    let mut split_idx = messages.len().saturating_sub(6).max(2);
+    while split_idx < messages.len()
+        && messages[split_idx].get("role").and_then(|v| v.as_str()) == Some("tool")
+    {
+        split_idx += 1;
+    }
+    if split_idx <= 2 || split_idx >= messages.len() {
+        return messages;
+    }
+    let summary_msg = format!(
+        "[Compacted Earlier Context]\nLedger Snapshot:\n{}\nRecent Tool Facts:\n{}",
+        h.scratch_text(),
+        h.fact_log_text()
+    );
+    let mut out = Vec::with_capacity(messages.len() - split_idx + 3);
+    out.push(messages[0].clone());
+    out.push(messages[1].clone());
+    let mut sm = BTreeMap::new();
+    sm.insert("role".to_string(), jstr("user"));
+    sm.insert("content".to_string(), jstr(summary_msg));
+    out.push(json::Val::Obj(sm));
+    out.extend_from_slice(&messages[split_idx..]);
+    h.inc_stat("compactions", 1);
+    h.event("sys", "compact", &format!("compacted {} -> {} messages", messages.len(), out.len()));
+    out
+}
+
+pub fn repair_dangling_tool_calls(messages: &mut Vec<json::Val>) -> usize {
+    let mut answered: HashSet<String> = HashSet::new();
+    for m in messages.iter() {
+        if m.get("role").and_then(|v| v.as_str()) == Some("tool") {
+            if let Some(id) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+                answered.insert(id.to_string());
+            }
+        }
+    }
+    let mut inserts: Vec<(usize, json::Val)> = Vec::new();
+    for (idx, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_arr()) {
+                let mut offset = 0usize;
+                for tc in tcs {
+                    let cid = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if !cid.is_empty() && !answered.contains(cid) {
+                        let mut tm = BTreeMap::new();
+                        tm.insert("role".to_string(), jstr("tool"));
+                        tm.insert("tool_call_id".to_string(), jstr(cid));
+                        tm.insert(
+                            "content".to_string(),
+                            jstr("[interrupted before tool result was recorded; re-run if needed]"),
+                        );
+                        inserts.push((idx + 1 + offset, json::Val::Obj(tm)));
+                        answered.insert(cid.to_string());
+                        offset += 1;
+                    }
+                }
+            }
+        }
+    }
+    let count = inserts.len();
+    for (i, (pos, val)) in inserts.into_iter().enumerate() {
+        let p = (pos + i).min(messages.len());
+        messages.insert(p, val);
+    }
+    count
+}
+
+// ---------- LLM Chat Completion Call ----------
+struct ChatReply {
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    finish_reason: String,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    raw_timings: Option<json::Val>,
+}
+
+fn call_chat_completion(
+    cfg: &json::Val,
+    probe: &BackendProbe,
+    api_key: &str,
+    model: &str,
+    messages: &[json::Val],
+    tools: Option<&[json::Val]>,
+    known_tool_names: &[String],
+    max_tokens: usize,
+    enable_thinking: bool,
+    effort: Option<&str>,
+    reasoning_budget: usize,
+    temperature_override: Option<f64>,
+) -> Result<ChatReply, String> {
+    let temp = temperature_override
+        .unwrap_or_else(|| cfg.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.6));
+    let top_p = cfg.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95);
+    let top_k = cfg.get("top_k").and_then(|v| v.as_usize()).unwrap_or(20);
+    let timeout_s = cfg.get("timeout_s").and_then(|v| v.as_usize()).unwrap_or(600) as u64;
+
+    let mut payload = BTreeMap::new();
+    payload.insert("model".to_string(), jstr(model));
+    payload.insert("messages".to_string(), json::Val::Arr(messages.to_vec()));
+    payload.insert("max_tokens".to_string(), jnum(max_tokens as f64));
+    payload.insert("temperature".to_string(), jnum(temp));
+    payload.insert("top_p".to_string(), jnum(top_p));
+    if probe.provider == "ferrum" || probe.provider == "llama.cpp" {
+        payload.insert("top_k".to_string(), jnum(top_k as f64));
+        let mut ct_kw = BTreeMap::new();
+        ct_kw.insert("enable_thinking".to_string(), jbool(enable_thinking));
+        if enable_thinking && probe.supports_reasoning_effort {
+            if let Some(eff) = effort {
+                if probe.reasoning_effort_levels.is_empty()
+                    || probe.reasoning_effort_levels.iter().any(|a| a == eff)
+                {
+                    ct_kw.insert("reasoning_effort".to_string(), jstr(eff));
+                }
+            }
+        }
+        payload.insert("chat_template_kwargs".to_string(), json::Val::Obj(ct_kw));
+        if enable_thinking && reasoning_budget > 0 && probe.supports_thinking_budget {
+            payload.insert("reasoning_budget".to_string(), jnum(reasoning_budget as f64));
+        }
+    }
+    if let Some(ts) = tools {
+        if !ts.is_empty() {
+            payload.insert("tools".to_string(), json::Val::Arr(ts.to_vec()));
+            payload.insert("tool_choice".to_string(), jstr("auto"));
+        }
+    }
+
+    let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+    if !api_key.is_empty() {
+        hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
+    }
+    let url = format!("{}/chat/completions", probe.api_v1);
+    let body_str = json::Val::Obj(payload).to_json();
+    let resp = http_request("POST", &url, &hdrs, Some(body_str.as_bytes()), timeout_s)?;
+    let resp_txt = String::from_utf8_lossy(&resp.body);
+    if resp.status >= 400 {
+        return Err(format!("HTTP {}: {}", resp.status, truncate_chars(&resp_txt, 400)));
+    }
+    let v = json::parse(&resp_txt).map_err(|e| format!("invalid completion JSON: {}", e))?;
+    let pt = v
+        .get("usage")
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(|x| x.as_usize())
+        .unwrap_or(0);
+    let ct = v
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(|x| x.as_usize())
+        .unwrap_or(0);
+    let choice = v
+        .get("choices")
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .ok_or_else(|| "completion missing choices[0]".to_string())?;
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(|x| x.as_str())
+        .unwrap_or("stop")
+        .to_string();
+    let msg = choice.get("message").ok_or("choices[0] missing message")?;
+    let raw_content = msg.get("content").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let mut reasoning = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = msg.get("tool_calls").and_then(|x| x.as_arr()) {
+        for (idx, tc) in arr.iter().enumerate() {
+            let fn_obj = tc.get("function").unwrap_or(tc);
+            let name = fn_obj.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let args = match fn_obj.get("arguments") {
+                Some(json::Val::Str(s)) => s.clone(),
+                Some(other) => other.to_json(),
+                None => "{}".to_string(),
+            };
+            let id = tc
+                .get("id")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("call_{}", idx + 1));
+            if !name.is_empty() {
+                tool_calls.push(ToolCall { id, name, arguments: args });
+            }
+        }
+    }
+
+    let mut content = raw_content;
+    if tool_calls.is_empty() {
+        // Rescue `<think>`, `<tool_call>`, bare `<function=...>`, JSON `[...]`, and Markdown `**tool**`!
+        let (r2, c2, rescued) = extract_reasoning_and_tools_with_known(&content, false, known_tool_names);
+        if !r2.is_empty() && reasoning.is_empty() {
+            reasoning = r2;
+        }
+        if !rescued.is_empty() {
+            content = c2;
+            tool_calls = rescued;
+        } else if !reasoning.is_empty() && (reasoning.contains("<tool_call>") || reasoning.contains("<function=")) {
+            let (_, _, r_tcs) = extract_reasoning_and_tools_with_known(&reasoning, false, known_tool_names);
+            if !r_tcs.is_empty() {
+                tool_calls = r_tcs;
+            }
+        }
+    }
+
+    Ok(ChatReply {
+        content,
+        reasoning,
+        tool_calls,
+        finish_reason,
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        raw_timings: v.get("timings").cloned(),
+    })
+}
+
+// ---------- Checkpoints & Metrics Persistence ----------
+fn save_checkpoint(
+    h: &AgentSession,
+    task_id: Option<&str>,
+    title: &str,
+    step: usize,
+    max_steps: usize,
+    step_tier: &str,
+    auto_resumes: usize,
+    messages: &[json::Val],
+    think: &ThinkRouter,
+    completed: bool,
+) {
+    let mut root = BTreeMap::new();
+    root.insert("checkpoint_schema".to_string(), jnum(2.0));
+    root.insert("engine".to_string(), jstr("ferrum-agent-rs"));
+    root.insert("task_id".to_string(), task_id.map(jstr).unwrap_or(json::Val::Null));
+    root.insert("title".to_string(), jstr(title));
+    root.insert("step".to_string(), jnum(step as f64));
+    root.insert("current_step".to_string(), jnum(h.current_step as f64));
+    root.insert("segment_end".to_string(), jnum(max_steps as f64));
+    root.insert("step_tier".to_string(), jstr(step_tier));
+    root.insert("auto_resumes".to_string(), jnum(auto_resumes as f64));
+    root.insert("completed".to_string(), jbool(completed));
+    root.insert("updated_at".to_string(), jstr(iso_timestamp_now()));
+    root.insert("todos".to_string(), json::Val::Arr(h.todos.iter().map(|t| t.to_json()).collect()));
+
+    let mut scratch = BTreeMap::new();
+    scratch.insert("plan".to_string(), jstr(h.plan.clone()));
+    scratch.insert("hypotheses".to_string(), json::Val::Arr(h.hypotheses.iter().cloned().map(jstr).collect()));
+    scratch.insert("evidence".to_string(), json::Val::Arr(h.evidence.iter().cloned().map(jstr).collect()));
+    scratch.insert("verifications".to_string(), json::Val::Arr(h.verifications.iter().cloned().map(jstr).collect()));
+    scratch.insert("reflections".to_string(), json::Val::Arr(h.reflections.iter().cloned().map(jstr).collect()));
+    scratch.insert("decisions".to_string(), json::Val::Arr(h.decisions.iter().cloned().map(jstr).collect()));
+    root.insert("scratch".to_string(), json::Val::Obj(scratch));
+    root.insert("fact_log".to_string(), json::Val::Arr(h.fact_log.iter().cloned().map(jstr).collect()));
+    root.insert("last_mutation_step".to_string(), jnum(h.last_mutation_step as f64));
+    root.insert("last_repo_mutation_step".to_string(), jnum(h.last_repo_mutation_step as f64));
+    root.insert("last_verify_step".to_string(), jnum(h.last_verify_step as f64));
+    root.insert("last_reflect_step".to_string(), jnum(h.last_reflect_step as f64));
+    root.insert("evidence_total".to_string(), jnum(h.evidence_total as f64));
+    root.insert("work_total".to_string(), jnum(h.work_total as f64));
+    root.insert("think_router".to_string(), think.to_json());
+    root.insert("messages".to_string(), json::Val::Arr(messages.to_vec()));
+
+    let serialized = redact_secrets(&json::Val::Obj(root).to_json());
+    let _ = atomic_write_str(&h.checkpoint_path, &serialized);
+    if let Some(tid) = task_id.filter(|s| !s.is_empty()) {
+        let safe_id: String = tid
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+            .collect();
+        let per_task = h.state_dir.join("checkpoints").join(format!("ckpt-{}.json", safe_id));
+        let _ = atomic_write_str(&per_task, &serialized);
+    }
+}
+
+fn try_restore_checkpoint(h: &mut AgentSession, task_id: Option<&str>) -> Option<(usize, usize, usize, Vec<json::Val>)> {
+    let tid = task_id.filter(|s| !s.is_empty())?;
+    let safe_id: String = tid
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    let candidates = [
+        h.checkpoint_path.clone(),
+        h.state_dir.join("checkpoints").join(format!("ckpt-{}.json", safe_id)),
+    ];
+    for p in candidates {
+        let Ok(txt) = fs::read_to_string(&p) else { continue };
+        let Ok(v) = json::parse(&txt) else { continue };
+        let ck_tid = match v.get("task_id") {
+            Some(json::Val::Str(s)) => s.clone(),
+            Some(json::Val::Num(n)) => format!("{}", *n as i64),
+            _ => String::new(),
+        };
+        if ck_tid != tid || v.get("completed").and_then(|x| x.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let msgs_arr = v.get("messages").and_then(|x| x.as_arr())?;
+        if msgs_arr.is_empty() {
+            continue;
+        }
+        let mut msgs = msgs_arr.to_vec();
+        let _ = repair_dangling_tool_calls(&mut msgs);
+        if let Some(arr) = v.get("todos").and_then(|x| x.as_arr()) {
+            h.todos = arr
+                .iter()
+                .filter_map(|it| {
+                    let t = it.get("text").and_then(|x| x.as_str())?;
+                    Some(TodoItem {
+                        text: t.to_string(),
+                        done: it.get("done").and_then(|x| x.as_bool()).unwrap_or(false),
+                    })
+                })
+                .collect();
+        }
+        if let Some(sc) = v.get("scratch") {
+            h.plan = sc.get("plan").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let load_vec = |k: &str| -> Vec<String> {
+                sc.get(k)
+                    .and_then(|x| x.as_arr())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(|x| x.to_string())).collect())
+                    .unwrap_or_default()
+            };
+            h.hypotheses = load_vec("hypotheses");
+            h.evidence = load_vec("evidence");
+            h.verifications = load_vec("verifications");
+            h.reflections = load_vec("reflections");
+            h.decisions = load_vec("decisions");
+        }
+        if let Some(fl) = v.get("fact_log").and_then(|x| x.as_arr()) {
+            h.fact_log = fl.iter().filter_map(|s| s.as_str().map(|x| x.to_string())).collect();
+        }
+        h.last_mutation_step = v.get("last_mutation_step").and_then(|x| x.as_usize()).unwrap_or(0);
+        h.last_repo_mutation_step = v.get("last_repo_mutation_step").and_then(|x| x.as_usize()).unwrap_or(0);
+        h.last_verify_step = v.get("last_verify_step").and_then(|x| x.as_usize()).unwrap_or(0);
+        h.last_reflect_step = v.get("last_reflect_step").and_then(|x| x.as_usize()).unwrap_or(0);
+        h.evidence_total = v.get("evidence_total").and_then(|x| x.as_usize()).unwrap_or(h.evidence.len() + h.verifications.len());
+        h.work_total = v.get("work_total").and_then(|x| x.as_usize()).unwrap_or(0);
+        h.inc_stat("resumes", 1);
+        let step = v.get("step").and_then(|x| x.as_usize()).unwrap_or(0);
+        let seg_end = v.get("segment_end").and_then(|x| x.as_usize()).unwrap_or(0);
+        let auto_res = v.get("auto_resumes").and_then(|x| x.as_usize()).unwrap_or(0);
+        return Some((step, seg_end, auto_res, msgs));
+    }
+    None
+}
+
+fn append_jsonl(path: &Path, obj: &json::Val) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let line = redact_secrets(&obj.to_json());
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+fn compute_reward(phase: &str, h: &AgentSession, steps: usize, max_steps: usize) -> f64 {
+    let mut r = if phase == "completed" { 0.65 } else { -0.35 };
+    let calls = h.get_stat("tool_calls").max(1) as f64;
+    let ok1 = h.get_stat("first_try_ok") as f64 / calls;
+    r += 0.20 * ok1;
+    r -= 0.05 * (h.get_stat("gate_rejections") as f64).min(6.0);
+    r -= 0.04 * (h.get_stat("parse_failures") as f64).min(5.0);
+    if phase == "completed" && max_steps > 0 {
+        r += 0.15 * (1.0 - (steps as f64 / max_steps as f64).min(1.0));
+    }
+    (r * 1000.0).round() / 1000.0
+}
+
+// ---------- Main Pure-Rust Agent Run Loop ----------
+#[derive(Clone, Debug, Default)]
+pub struct RunRequest {
+    pub task: String,
+    pub context: String,
+    pub header: String,
+    pub task_id: Option<String>,
+    pub title: String,
+    pub think_override: Option<String>,
+    pub tier_override: Option<String>,
+    pub adversarial_override: Option<bool>,
+}
+
+pub fn resolve_api_key(cfg: &json::Val, cfg_dir: &Path) -> String {
+    let b_cfg = cfg.get("backend").unwrap_or(cfg);
+    if let Some(direct) = b_cfg
+        .get("api_key")
+        .or_else(|| cfg.get("api_key"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return direct.trim().to_string();
+    }
+    let k = resolve_secret_spec(cfg, "api_key_env", "api_key_file", cfg_dir);
+    if !k.is_empty() {
+        return k;
+    }
+    std::env::var("LLAMA_API_KEY")
+        .or_else(|_| std::env::var("QWEN_API_KEY"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json::Val), String> {
+    let api_url = h
+        .cfg
+        .get("backend")
+        .and_then(|b| b.get("api_base"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| h.cfg.get("api_base").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+        .unwrap_or(DEFAULT_API_BASE)
+        .to_string();
+    let provider_cfg = h
+        .cfg
+        .get("backend")
+        .and_then(|b| b.get("provider"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("llama.cpp")
+        .to_string();
+    let api_key = resolve_api_key(&h.cfg, &h.cfg_dir);
+    let probe = probe_backend(&api_url, &api_key, &provider_cfg);
+
+    let cfg_model = h.cfg.get("model").and_then(|v| v.as_str()).unwrap_or("auto").trim();
+    let model = if cfg_model.is_empty() || cfg_model == "auto" {
+        probe.model.clone()
+    } else {
+        cfg_model.to_string()
+    };
+
+    let adversarial = if h.is_subagent {
+        false
+    } else {
+        is_adversarial_task(&req.task, req.adversarial_override)
+    };
+    let allow_think_ovr = h.cfg.get("allow_think_override").and_then(|v| v.as_bool()).unwrap_or(true);
+    let base_think = req
+        .think_override
+        .as_deref()
+        .or_else(|| h.cfg.get("think").and_then(|v| v.as_str()))
+        .unwrap_or("auto");
+    let mut think_router = ThinkRouter::new(base_think, &req.task, allow_think_ovr && !h.is_subagent);
+
+    let budgets = ContextBudgets::compute(&h.cfg, probe.n_ctx, ThinkLevel::High);
+    let (step_tier, segment_budget) = resolve_step_budget(&h.cfg, &req.task, req.tier_override.as_deref());
+    let auto_resume_limit = h
+        .cfg
+        .get("steps")
+        .and_then(|s| s.get("auto_resume_rounds"))
+        .and_then(|x| x.as_usize())
+        .unwrap_or(3)
+        .min(10);
+    let legacy_cap = h.cfg.get("max_steps").and_then(|x| x.as_usize()).unwrap_or(0);
+    let eff_resume_limit = if legacy_cap > 0 && legacy_cap != 48 { 0 } else { auto_resume_limit };
+    let max_total_steps = (segment_budget * (1 + eff_resume_limit)).clamp(1, 4096);
+    let mut max_steps = segment_budget.min(max_total_steps);
+    let mut auto_resumes = 0usize;
+
+    let q_obj = h.cfg.get("quality");
+    let q_mode = q_obj.and_then(|q| q.get("mode")).and_then(|v| v.as_str()).unwrap_or("strict").to_string();
+    let evidence_fields = q_obj.and_then(|q| q.get("evidence_fields")).and_then(|v| v.as_bool()).unwrap_or(true);
+    let gate_limit = q_obj.and_then(|q| q.get("gate_retries")).and_then(|v| v.as_usize()).unwrap_or(6);
+    let critic_limit = if q_mode == "fast" {
+        0
+    } else {
+        q_obj.and_then(|q| q.get("critic_rounds")).and_then(|v| v.as_usize()).unwrap_or(2)
+    };
+    let reflect_every = if q_mode == "fast" {
+        0
+    } else {
+        q_obj.and_then(|q| q.get("reflect_every")).and_then(|v| v.as_usize()).unwrap_or(10)
+    };
+    let max_inline_chars = q_obj
+        .and_then(|q| q.get("max_inline_command_chars"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(6000);
+
+    let tool_schemas = h.active_tool_schemas();
+    let known_tool_names: Vec<String> = tool_schemas
+        .iter()
+        .filter_map(|s| s.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).map(|x| x.to_string()))
+        .collect();
+    let schema_chars: usize = tool_schemas.iter().map(|t| t.to_json().len()).sum();
+
+    let roots_str: Vec<String> = h
+        .roots
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, v.display()))
+        .collect();
+    let extra_sys = h.cfg.get("system_prompt_append").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let mem_ctx = if h.is_subagent { String::new() } else { h.memory_prompt_context(&req.task) };
+
+    let mut sys_prompt = String::from(DEFAULT_SYSTEM_PROMPT);
+    if adversarial {
+        sys_prompt.push('\n');
+        sys_prompt.push_str(ADVERSARIAL_PROMPT);
+    }
+    sys_prompt.push_str(&format!(
+        "\nDefault local shell: {}\nAllowed roots: {}",
+        h.default_shell,
+        roots_str.join(", ")
+    ));
+    if let Some(rh) = h.remote_host() {
+        sys_prompt.push_str(&format!("\nRemote host: {}", rh));
+    }
+    sys_prompt.push_str(&format!(
+        "\nBound tools ({}): {}",
+        known_tool_names.len(),
+        known_tool_names.join(", ")
+    ));
+    if !extra_sys.is_empty() && !h.is_subagent {
+        sys_prompt.push_str("\n\n");
+        sys_prompt.push_str(extra_sys);
+    }
+    if !mem_ctx.is_empty() {
+        sys_prompt.push_str("\n\n");
+        sys_prompt.push_str(&mem_ctx);
+    }
+
+    let mut start_step = 0usize;
+    let mut messages: Vec<json::Val>;
+    if let Some((ck_step, ck_seg, ck_ar, ck_msgs)) = try_restore_checkpoint(h, req.task_id.as_deref()) {
+        start_step = ck_step;
+        if ck_seg > 0 {
+            max_steps = ck_seg.min(max_total_steps);
+        }
+        auto_resumes = ck_ar;
+        messages = ck_msgs;
+        h.event("sys", "resume", &format!("resumed task={:?} at step={}/{}", req.task_id, start_step, max_steps));
+    } else {
+        let mut sys_m = BTreeMap::new();
+        sys_m.insert("role".to_string(), jstr("system"));
+        sys_m.insert("content".to_string(), jstr(sys_prompt));
+        let user_body = if req.context.trim().is_empty() {
+            req.task.clone()
+        } else {
+            format!("[Context]\n{}\n\n{}", req.context.trim(), req.task)
+        };
+        let mut usr_m = BTreeMap::new();
+        usr_m.insert("role".to_string(), jstr("user"));
+        usr_m.insert("content".to_string(), jstr(user_body));
+        messages = vec![json::Val::Obj(sys_m), json::Val::Obj(usr_m)];
+    }
+
+    if !h.quiet_io {
+        let hdr = if !req.header.is_empty() {
+            req.header.clone()
+        } else {
+            format!(
+                "# ferrum-agent-rs v{} (ferrum {}) model={} think={} n_ctx={}\n",
+                HARNESS_RS_VERSION, FERRUM_VERSION, model, think_router.mode, budgets.n_ctx
+            )
+        };
+        let _ = atomic_write_str(&h.live_path, &redact_secrets(&hdr));
+    }
+
+    let title_str = if req.title.is_empty() {
+        truncate_chars(&req.task, 80)
+    } else {
+        req.title.clone()
+    };
+    h.write_status(
+        "running",
+        "thinking",
+        req.task_id.as_deref(),
+        &title_str,
+        start_step,
+        max_steps,
+        &model,
+        budgets.n_ctx,
+        &think_router,
+        0,
+        0,
+        None,
+    );
+
+    let mut segment_baseline = h.progress_snapshot();
+    let mut seen_calls: HashMap<String, usize> = HashMap::new();
+    let mut read_records: HashMap<String, (String, String)> = HashMap::new(); // key -> (tool_call_id, hash)
+    let mut gate_retries = 0usize;
+    let mut parse_retries = 0usize;
+    let mut empty_retries = 0usize;
+    let mut consecutive_failures = 0usize;
+    let mut success_streak = 0usize;
+    let mut boost_next = String::new();
+    let mut last_tool_names: Vec<String> = Vec::new();
+    let mut last_prompt_tokens = 0usize;
+    let mut last_sent_chars = 0usize;
+    let mut chars_per_tok = CHARS_PER_TOK_INIT;
+    let mut executed_step = start_step;
+
+    let metrics_dir = h.state_dir.join("metrics");
+    let ft_dir = h.state_dir.join("finetune");
+    let ft_on = !h.is_subagent
+        && h.cfg
+            .get("finetune")
+            .and_then(|f| f.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+    let mut dpo_rejected_gate: Option<String> = None;
+
+    let finish = |h: &mut AgentSession,
+                  phase: &str,
+                  answer: String,
+                  step: usize,
+                  cur_max_steps: usize,
+                  cur_last_pt: usize,
+                  auto_resumes: usize,
+                  messages: &[json::Val],
+                  think: &ThinkRouter,
+                  dpo_rej: Option<String>|
+     -> (String, json::Val) {
+        let reward = compute_reward(phase, h, step, max_total_steps);
+        h.write_status(
+            "done",
+            phase,
+            req.task_id.as_deref(),
+            &title_str,
+            step,
+            cur_max_steps,
+            &model,
+            budgets.n_ctx,
+            think,
+            0,
+            cur_last_pt,
+            None,
+        );
+        save_checkpoint(
+            h,
+            req.task_id.as_deref(),
+            &title_str,
+            step,
+            cur_max_steps,
+            &step_tier,
+            auto_resumes,
+            messages,
+            think,
+            true,
+        );
+
+        let elapsed_s = (h.started_instant.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        if !h.is_subagent {
+            let mut run_rec = BTreeMap::new();
+            run_rec.insert("timestamp".to_string(), jstr(iso_timestamp_now()));
+            run_rec.insert("engine".to_string(), jstr("ferrum-agent-rs"));
+            run_rec.insert("model".to_string(), jstr(model.clone()));
+            run_rec.insert("backend_provider".to_string(), jstr(probe.provider.clone()));
+            run_rec.insert("task_id".to_string(), req.task_id.as_deref().map(jstr).unwrap_or(json::Val::Null));
+            run_rec.insert("phase".to_string(), jstr(phase));
+            run_rec.insert("step_tier".to_string(), jstr(step_tier.clone()));
+            run_rec.insert("steps".to_string(), jnum(step as f64));
+            run_rec.insert("reward".to_string(), jnum(reward));
+            run_rec.insert("elapsed_s".to_string(), jnum(elapsed_s));
+            run_rec.insert("prompt_tokens".to_string(), jnum(h.get_stat("prompt_tokens") as f64));
+            run_rec.insert("completion_tokens".to_string(), jnum(h.get_stat("completion_tokens") as f64));
+            run_rec.insert("tool_calls".to_string(), jnum(h.get_stat("tool_calls") as f64));
+            run_rec.insert("gate_rejections".to_string(), jnum(h.get_stat("gate_rejections") as f64));
+            append_jsonl(&metrics_dir.join("agent_runs.jsonl"), &json::Val::Obj(run_rec));
+
+            if ft_on && phase == "completed" {
+                let mut sft = BTreeMap::new();
+                sft.insert("timestamp".to_string(), jstr(iso_timestamp_now()));
+                sft.insert("model".to_string(), jstr(model.clone()));
+                sft.insert("reward".to_string(), jnum(reward));
+                sft.insert("messages".to_string(), json::Val::Arr(messages.to_vec()));
+                append_jsonl(&ft_dir.join("trajectories_sft.jsonl"), &json::Val::Obj(sft));
+                if let Some(rej) = dpo_rej {
+                    let mut dpo = BTreeMap::new();
+                    dpo.insert("timestamp".to_string(), jstr(iso_timestamp_now()));
+                    dpo.insert("pair_kind".to_string(), jstr("quality_gate_repair"));
+                    dpo.insert("chosen".to_string(), jstr(answer.clone()));
+                    dpo.insert("rejected".to_string(), jstr(rej));
+                    append_jsonl(&ft_dir.join("preference_dpo.jsonl"), &json::Val::Obj(dpo));
+                }
+            }
+        }
+
+        let mut st_map = BTreeMap::new();
+        for (k, v) in &h.stats {
+            st_map.insert(k.clone(), jnum(*v as f64));
+        }
+        let mut tc_obj = BTreeMap::new();
+        for (tk, (calls, errs)) in &h.tool_counts {
+            let mut m = BTreeMap::new();
+            m.insert("calls".to_string(), jnum(*calls as f64));
+            m.insert("err".to_string(), jnum(*errs as f64));
+            tc_obj.insert(tk.clone(), json::Val::Obj(m));
+        }
+        st_map.insert("tool_counts".to_string(), json::Val::Obj(tc_obj));
+
+        let mut summary = BTreeMap::new();
+        summary.insert("state".to_string(), jstr("done"));
+        summary.insert("phase".to_string(), jstr(phase));
+        summary.insert("engine".to_string(), jstr("ferrum-agent-rs"));
+        summary.insert("model".to_string(), jstr(model.clone()));
+        summary.insert("n_ctx".to_string(), jnum(budgets.n_ctx as f64));
+        summary.insert("steps".to_string(), jnum(step as f64));
+        summary.insert("step_tier".to_string(), jstr(step_tier.clone()));
+        summary.insert("segment_budget".to_string(), jnum(segment_budget as f64));
+        summary.insert("auto_resumes".to_string(), jnum(auto_resumes as f64));
+        summary.insert("adversarial".to_string(), jbool(adversarial));
+        summary.insert("reward".to_string(), jnum(reward));
+        summary.insert("elapsed_s".to_string(), jnum(elapsed_s));
+        summary.insert("stats".to_string(), json::Val::Obj(st_map));
+        summary.insert("todos".to_string(), json::Val::Arr(h.todos.iter().map(|t| t.to_json()).collect()));
+        summary.insert("think".to_string(), think.to_json());
+        (answer, json::Val::Obj(summary))
+    };
+
+    for step in (start_step + 1)..=max_total_steps {
+        if step > max_steps {
+            let now = h.progress_snapshot();
+            let made_progress = now.0 > segment_baseline.0
+                || now.1 > segment_baseline.1
+                || now.2 > segment_baseline.2;
+            if auto_resumes >= eff_resume_limit || !made_progress {
+                break;
+            }
+            auto_resumes += 1;
+            h.inc_stat("auto_resumes", 1);
+            max_steps = (max_steps + segment_budget).min(max_total_steps);
+            segment_baseline = now;
+            seen_calls.retain(|_, v| {
+                if *v > 2 {
+                    *v -= 2;
+                    true
+                } else {
+                    false
+                }
+            });
+            h.event(
+                "sys",
+                "auto-resume",
+                &format!("round {}/{} extended to step {}", auto_resumes, eff_resume_limit, max_steps),
+            );
+            let mut um = BTreeMap::new();
+            um.insert("role".to_string(), jstr("user"));
+            um.insert(
+                "content".to_string(),
+                jstr(format!(
+                    "[Auto-Resume {}/{}] Step budget extended to {} because progress was made. Focus on remaining todos and verification. {}",
+                    auto_resumes, eff_resume_limit, max_steps, h.ledger_badge()
+                )),
+            );
+            messages.push(json::Val::Obj(um));
+        }
+
+        executed_step = step;
+        h.current_step = step;
+        if reflect_every > 0 && step > 1 && step % reflect_every == 0 {
+            let mut um = BTreeMap::new();
+            um.insert("role".to_string(), jstr("user"));
+            um.insert(
+                "content".to_string(),
+                jstr(format!(
+                    "[Periodic Reflection] Review your plan, hypotheses, and evidence in `note` kind='reflect'. {}",
+                    h.ledger_badge()
+                )),
+            );
+            messages.push(json::Val::Obj(um));
+        }
+
+        // Context estimation & 2-stage masking/compaction
+        let mut ctx_chars: usize = messages.iter().map(msg_chars).sum();
+        let mut total_chars = ctx_chars + schema_chars;
+        let est_tok = |tc: usize, lpt: usize, lsc: usize, cpt: f64| -> usize {
+            if lpt > 0 {
+                let diff = (tc as isize - lsc as isize) as f64 / cpt;
+                ((lpt as f64 + diff).max(0.0)) as usize
+            } else {
+                (tc as f64 / cpt) as usize
+            }
+        };
+        let mut est_tokens = est_tok(total_chars, last_prompt_tokens, last_sent_chars, chars_per_tok);
+        if est_tokens > budgets.mask_at_tokens {
+            let min_b = if est_tokens + 3000 > budgets.compact_at_tokens {
+                1
+            } else {
+                budgets.mask_min_batch
+            };
+            if observe_mask(h, &mut messages, budgets.mask_keep_recent, budgets.mask_min_chars, min_b) > 0 {
+                ctx_chars = messages.iter().map(msg_chars).sum();
+                total_chars = ctx_chars + schema_chars;
+                est_tokens = est_tok(total_chars, last_prompt_tokens, last_sent_chars, chars_per_tok);
+            }
+        }
+        if est_tokens > budgets.compact_at_tokens {
+            messages = compact_messages_extractive(h, messages);
+            ctx_chars = messages.iter().map(msg_chars).sum();
+            total_chars = ctx_chars + schema_chars;
+            last_prompt_tokens = 0;
+            last_sent_chars = 0;
+            est_tokens = (total_chars as f64 / chars_per_tok) as usize;
+        }
+
+        let synthesis_ready = !h.todos.is_empty() && h.todos.iter().all(|t| t.done);
+        let (call_level, pace, _reason) = think_router.decide(
+            step,
+            &step_tier,
+            adversarial,
+            &req.task,
+            &boost_next,
+            consecutive_failures,
+            success_streak,
+            &last_tool_names,
+            synthesis_ready,
+        );
+        boost_next.clear();
+
+        // Keep system prompt KV-invariant on backends whose prompt mutates on effort change.
+        let wire_level = if probe.kv_prefix_mutates_on_effort && think_router.mode == "auto" {
+            ThinkLevel::High
+        } else {
+            call_level
+        };
+        let (enable_thinking, reasoning_budget, lvl_max_tok) = call_level.preset();
+        let effort_str = match wire_level {
+            ThinkLevel::Off => None,
+            ThinkLevel::Low => Some("low"),
+            ThinkLevel::Med | ThinkLevel::High => Some("high"),
+            ThinkLevel::XHigh => Some("xhigh"),
+        };
+        let call_max_tok = lvl_max_tok.max(if wire_level >= ThinkLevel::High { 6144 } else { 4096 }).min(budgets.max_tokens.max(4096));
+
+        // Ephemeral pacing hint on last user message without mutating persistent history
+        let mut send_msgs = messages.clone();
+        if pace == "concise" {
+            if let Some(json::Val::Obj(ref mut last_m)) = send_msgs.last_mut() {
+                if last_m.get("role").and_then(|v| v.as_str()) == Some("user") {
+                    if let Some(c) = last_m.get("content").and_then(|v| v.as_str()) {
+                        let paced = format!(
+                            "{}\n[Cognitive Pace: sprint — keep reasoning to 1-2 short sentences and emit the tool call immediately.]",
+                            c
+                        );
+                        last_m.insert("content".to_string(), jstr(paced));
+                    }
+                }
+            }
+        }
+
+        h.write_status(
+            "running",
+            "thinking",
+            req.task_id.as_deref(),
+            &title_str,
+            step,
+            max_steps,
+            &model,
+            budgets.n_ctx,
+            &think_router,
+            ctx_chars,
+            est_tokens,
+            None,
+        );
+
+        let t0 = Instant::now();
+        let mut http_retries = 0usize;
+        let reply = loop {
+            match call_chat_completion(
+                &h.cfg,
+                &probe,
+                &api_key,
+                &model,
+                &send_msgs,
+                Some(&tool_schemas),
+                &known_tool_names,
+                call_max_tok,
+                enable_thinking,
+                effort_str,
+                reasoning_budget,
+                None,
+            ) {
+                Ok(r) => break r,
+                Err(e) => {
+                    let el = e.to_ascii_lowercase();
+                    let is_parse_err = (el.contains("http 400") || el.contains("http 500"))
+                        && (el.contains("tool") || el.contains("json") || el.contains("parse") || el.contains("unterminated"));
+                    if is_parse_err && http_retries < 2 {
+                        http_retries += 1;
+                        h.inc_stat("tool_parse_http_retries", 1);
+                        h.inc_stat("parse_failures", 1);
+                        h.event("sys", "tool-parse-http-retry", &e);
+                        let mut um = BTreeMap::new();
+                        um.insert("role".to_string(), jstr("user"));
+                        um.insert(
+                            "content".to_string(),
+                            jstr("[System] Previous tool call JSON was truncated or invalid. Retry now with SHORT arguments (write scripts via write_file instead of inlining)."),
+                        );
+                        messages.push(json::Val::Obj(um));
+                        send_msgs = messages.clone();
+                        continue;
+                    }
+                    h.write_status(
+                        "error",
+                        "error",
+                        req.task_id.as_deref(),
+                        &title_str,
+                        step,
+                        max_steps,
+                        &model,
+                        budgets.n_ctx,
+                        &think_router,
+                        ctx_chars,
+                        est_tokens,
+                        Some(&e),
+                    );
+                    return Err(e);
+                }
+            }
+        };
+        let llm_dt = t0.elapsed().as_secs_f64();
+
+        h.inc_stat("prompt_tokens", reply.prompt_tokens);
+        h.inc_stat("completion_tokens", reply.completion_tokens);
+        think_router.used_reasoning_tokens += reply.reasoning.len() / 4;
+        if reply.prompt_tokens > 0 {
+            last_prompt_tokens = reply.prompt_tokens;
+            last_sent_chars = total_chars;
+            chars_per_tok = ((total_chars as f64) / (reply.prompt_tokens as f64)).clamp(1.8, 5.0);
+        }
+
+        if !h.is_subagent {
+            let mut lrec = BTreeMap::new();
+            lrec.insert("timestamp".to_string(), jstr(iso_timestamp_now()));
+            lrec.insert("engine".to_string(), jstr("ferrum-agent-rs"));
+            lrec.insert("model".to_string(), jstr(model.clone()));
+            lrec.insert("step".to_string(), jnum(step as f64));
+            lrec.insert("latency_s".to_string(), jnum((llm_dt * 1000.0).round() / 1000.0));
+            lrec.insert("prompt_tokens".to_string(), jnum(reply.prompt_tokens as f64));
+            lrec.insert("completion_tokens".to_string(), jnum(reply.completion_tokens as f64));
+            if let Some(tim) = &reply.raw_timings {
+                lrec.insert("timings".to_string(), tim.clone());
+            }
+            append_jsonl(&metrics_dir.join("llm_calls.jsonl"), &json::Val::Obj(lrec));
+        }
+
+        if !reply.reasoning.is_empty() {
+            h.event("think", &format!("step {}", step), &truncate_chars(&reply.reasoning, 1200));
+        }
+        if !reply.content.is_empty() {
+            h.event("say", &format!("step {}", step), &truncate_chars(&reply.content, 800));
+        }
+
+        // Case A: No tool calls -> check empty truncation, quality gate, and critic review
+        if reply.tool_calls.is_empty() {
+            if reply.content.is_empty() && reply.finish_reason == "length" && empty_retries < 2 {
+                empty_retries += 1;
+                boost_next = "empty-length".to_string();
+                h.event("sys", "empty-length", &format!("max_tokens exhausted (retry #{})", empty_retries));
+                let mut um = BTreeMap::new();
+                um.insert("role".to_string(), jstr("user"));
+                um.insert(
+                    "content".to_string(),
+                    jstr("[System] Your previous response spent all max_tokens inside reasoning. Keep reasoning concise and immediately emit a tool call or final answer."),
+                );
+                messages.push(json::Val::Obj(um));
+                continue;
+            }
+
+            let draft = if reply.content.is_empty() {
+                format!("Blocked: empty response (finish_reason={})", reply.finish_reason)
+            } else {
+                reply.content.clone()
+            };
+            let gaps = quality_gaps(h, &q_mode, &draft, evidence_fields, adversarial);
+            if !gaps.is_empty() && gate_retries < gate_limit {
+                gate_retries += 1;
+                boost_next = "quality-gate".to_string();
+                h.inc_stat("gate_rejections", 1);
+                h.event("sys", "quality-gate", &gaps.join("; "));
+                if dpo_rejected_gate.is_none() {
+                    dpo_rejected_gate = Some(draft.clone());
+                }
+
+                let exec_tools: Vec<String> = known_tool_names
+                    .iter()
+                    .filter(|t| !matches!(t.as_str(), "todo" | "note"))
+                    .cloned()
+                    .collect();
+                let has_real_exec = h
+                    .tool_counts
+                    .iter()
+                    .any(|(k, (c, _))| !matches!(k.as_str(), "todo" | "note") && *c > 0);
+                let bootstrap_hint = if !exec_tools.is_empty() && !has_real_exec {
+                    format!(
+                        "\nBound execution/inspection tools ARE available right now: {}. Emit real `<tool_call><function=...>` calls (start with `todo` + `note` kind='plan' AND an actual inspection/execution tool) — do NOT fill the ledger without running real tools.",
+                        exec_tools.join(", ")
+                    )
+                } else {
+                    String::new()
+                };
+
+                let mut am = BTreeMap::new();
+                am.insert("role".to_string(), jstr("assistant"));
+                am.insert("content".to_string(), jstr(draft));
+                messages.push(json::Val::Obj(am));
+
+                let mut um = BTreeMap::new();
+                um.insert("role".to_string(), jstr("user"));
+                um.insert(
+                    "content".to_string(),
+                    jstr(format!(
+                        "[Quality Gate] Cannot accept final answer yet. Missing:\n- {}{}\nVerify with tools, update your ledger, then answer again.",
+                        gaps.join("\n- "),
+                        bootstrap_hint
+                    )),
+                );
+                messages.push(json::Val::Obj(um));
+                save_checkpoint(
+                    h,
+                    req.task_id.as_deref(),
+                    &title_str,
+                    step,
+                    max_steps,
+                    &step_tier,
+                    auto_resumes,
+                    &messages,
+                    &think_router,
+                    false,
+                );
+                continue;
+            }
+            if !gaps.is_empty() {
+                return Ok(finish(
+                    h,
+                    "quality-gate-unmet",
+                    format!("BLOCKED: quality gate unmet: {}\n\n{}", gaps.join("; "), draft),
+                    step,
+                    max_steps,
+                    last_prompt_tokens,
+                    auto_resumes,
+                    &messages,
+                    &think_router,
+                    dpo_rejected_gate,
+                ));
+            }
+
+            // Evaluator-Optimizer Critic Loop
+            if h.get_stat("critic_rounds") < critic_limit {
+                let (passed, critique) = run_critic_review(h, &probe, &api_key, &model, &req.task, &draft, adversarial);
+                if !passed {
+                    boost_next = "critic".to_string();
+                    h.inc_stat("critic_revisions", 1);
+                    let mut am = BTreeMap::new();
+                    am.insert("role".to_string(), jstr("assistant"));
+                    am.insert("content".to_string(), jstr(draft));
+                    messages.push(json::Val::Obj(am));
+                    let mut um = BTreeMap::new();
+                    um.insert("role".to_string(), jstr("user"));
+                    um.insert(
+                        "content".to_string(),
+                        jstr(format!(
+                            "[Evaluator Critique]\n{}\nAddress these points with tools, update your ledger, and revise.",
+                            critique
+                        )),
+                    );
+                    messages.push(json::Val::Obj(um));
+                    save_checkpoint(
+                        h,
+                        req.task_id.as_deref(),
+                        &title_str,
+                        step,
+                        max_steps,
+                        &step_tier,
+                        auto_resumes,
+                        &messages,
+                        &think_router,
+                        false,
+                    );
+                    continue;
+                }
+            }
+
+            return Ok(finish(
+                h,
+                "completed",
+                draft,
+                step,
+                max_steps,
+                last_prompt_tokens,
+                auto_resumes,
+                &messages,
+                &think_router,
+                dpo_rejected_gate,
+            ));
+        }
+
+        // Case B: Execute tool calls
+        let mut asst_m = BTreeMap::new();
+        asst_m.insert("role".to_string(), jstr("assistant"));
+        asst_m.insert(
+            "content".to_string(),
+            if reply.content.is_empty() { json::Val::Null } else { jstr(reply.content.clone()) },
+        );
+        if !reply.reasoning.is_empty() {
+            asst_m.insert("reasoning_content".to_string(), jstr(reply.reasoning.clone()));
+        }
+        asst_m.insert(
+            "tool_calls".to_string(),
+            json::Val::Arr(reply.tool_calls.iter().map(|tc| tc.to_openai_json()).collect()),
+        );
+        messages.push(json::Val::Obj(asst_m));
+
+        last_tool_names.clear();
+        for tc in &reply.tool_calls {
+            let args_map = match json::parse(&tc.arguments) {
+                Ok(json::Val::Obj(m)) => {
+                    parse_retries = 0;
+                    m
+                }
+                _ => {
+                    h.inc_stat("parse_failures", 1);
+                    parse_retries += 1;
+                    consecutive_failures += 1;
+                    boost_next = "parse-error".to_string();
+                    let err_msg = "error: invalid tool arguments JSON. Retry with a valid JSON object.";
+                    h.event("result", "ERR", err_msg);
+                    let mut tm = BTreeMap::new();
+                    tm.insert("role".to_string(), jstr("tool"));
+                    tm.insert("tool_call_id".to_string(), jstr(tc.id.clone()));
+                    tm.insert("content".to_string(), jstr(err_msg));
+                    messages.push(json::Val::Obj(tm));
+                    if parse_retries >= 3 {
+                        return Ok(finish(
+                            h,
+                            "parse-failed",
+                            "BLOCKED: tool-call argument parsing failed 3 consecutive times".to_string(),
+                            step,
+                            max_steps,
+                            last_prompt_tokens,
+                            auto_resumes,
+                            &messages,
+                            &think_router,
+                            dpo_rejected_gate,
+                        ));
+                    }
+                    continue;
+                }
+            };
+
+            if max_inline_chars > 0
+                && matches!(tc.name.as_str(), "run_command" | "remote_exec" | "git" | "bash" | "sh")
+                && tc.arguments.len() > max_inline_chars
+            {
+                h.inc_stat("oversized_arg_blocks", 1);
+                consecutive_failures += 1;
+                boost_next = "parse-error".to_string();
+                let err_msg = format!(
+                    "error: inline command arguments too large ({} chars > {} limit). Write scripts to a file with write_file first, then run the file.",
+                    tc.arguments.len(),
+                    max_inline_chars
+                );
+                h.event("result", "ERR", &err_msg);
+                let mut tm = BTreeMap::new();
+                tm.insert("role".to_string(), jstr("tool"));
+                tm.insert("tool_call_id".to_string(), jstr(tc.id.clone()));
+                tm.insert("content".to_string(), jstr(err_msg));
+                messages.push(json::Val::Obj(tm));
+                continue;
+            }
+
+            let sig = format!("{}:{}", tc.name, json::Val::Obj(args_map.clone()).to_json());
+            let attempt = {
+                let c = seen_calls.entry(sig).or_insert(0);
+                *c += 1;
+                *c
+            };
+            if attempt >= 5 {
+                return Ok(finish(
+                    h,
+                    "no-progress",
+                    format!("BLOCKED: no progress ({} repeated 5 times)", tc.name),
+                    step,
+                    max_steps,
+                    last_prompt_tokens,
+                    auto_resumes,
+                    &messages,
+                    &think_router,
+                    dpo_rejected_gate,
+                ));
+            }
+
+            let mut result = h.execute_tool(&tc.name, args_map.clone(), attempt);
+            let is_err = result.starts_with("error:");
+            if is_err {
+                consecutive_failures += 1;
+            } else {
+                consecutive_failures = 0;
+            }
+
+            // Unmasked-window read deduplication
+            if !is_err && matches!(tc.name.as_str(), "read_file" | "remote_read") && result.len() > 240 {
+                let norm = normalize_tool_args(&tc.name, args_map);
+                let key = format!(
+                    "{}:{}:{}:{}",
+                    tc.name,
+                    norm.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                    norm.get("start").and_then(|v| v.as_usize()).unwrap_or(1),
+                    norm.get("end").and_then(|v| v.as_usize()).unwrap_or(200)
+                );
+                let digest = fnv1a64_hex(result.as_bytes());
+                let still_visible = read_records.get(&key).map(|(prev_id, prev_hash)| {
+                    prev_hash == &digest
+                        && messages.iter().any(|m| {
+                            m.get("role").and_then(|v| v.as_str()) == Some("tool")
+                                && m.get("tool_call_id").and_then(|v| v.as_str()) == Some(prev_id.as_str())
+                                && !m
+                                    .get("content")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .starts_with("[omitted observation:")
+                        })
+                }).unwrap_or(false);
+                if still_visible {
+                    h.inc_stat("dedup_hits", 1);
+                    result = format!(
+                        "[duplicate read omitted: {} hash={} — identical content is still visible above]",
+                        key, &digest[..12]
+                    );
+                } else {
+                    read_records.insert(key, (tc.id.clone(), digest));
+                }
+            }
+
+            if attempt == 3 {
+                result.push_str("\n[Warning] Identical call repeated 3 times. Change direction.");
+            }
+            if consecutive_failures >= 3 {
+                result.push_str(
+                    "\n[Reasoning Pivot] 3 consecutive tool errors. Stop guessing — record root cause in note(kind='reflect') and inspect paths/help.",
+                );
+            }
+
+            last_tool_names.push(tc.name.clone());
+            let mut tm = BTreeMap::new();
+            tm.insert("role".to_string(), jstr("tool"));
+            tm.insert("tool_call_id".to_string(), jstr(tc.id.clone()));
+            tm.insert("content".to_string(), jstr(result));
+            messages.push(json::Val::Obj(tm));
+        }
+
+        success_streak = if consecutive_failures == 0 { success_streak + 1 } else { 0 };
+        save_checkpoint(
+            h,
+            req.task_id.as_deref(),
+            &title_str,
+            step,
+            max_steps,
+            &step_tier,
+            auto_resumes,
+            &messages,
+            &think_router,
+            false,
+        );
+    }
+
+    Ok(finish(
+        h,
+        "max-steps",
+        format!(
+            "BLOCKED: step budget exhausted (tier={} segment={} auto_resumes={}/{} total_cap={})",
+            step_tier, segment_budget, auto_resumes, eff_resume_limit, max_total_steps
+        ),
+        executed_step,
+        max_steps,
+        last_prompt_tokens,
+        auto_resumes,
+        &messages,
+        &think_router,
+        dpo_rejected_gate,
+    ))
+}
+
+fn run_critic_review(
+    h: &mut AgentSession,
+    probe: &BackendProbe,
+    api_key: &str,
+    model: &str,
+    task: &str,
+    draft: &str,
+    adversarial: bool,
+) -> (bool, String) {
+    let adv_note = if adversarial {
+        " Flag claims of '0 matches' without -E/-F + positive control, or findings lacking exact file:line or executed probe."
+    } else {
+        ""
+    };
+    let mut sm = BTreeMap::new();
+    sm.insert("role".to_string(), jstr("system"));
+    sm.insert(
+        "content".to_string(),
+        jstr(format!(
+            "You are a strict evaluator. Check whether every claim in the draft is backed by the ledger and the harness tool fact log, and whether verification truly tests the acceptance criteria.{} Output PASS or REVISE on the first line; if REVISE, list concrete fixes.",
+            adv_note
+        )),
+    );
+    let mut um = BTreeMap::new();
+    um.insert("role".to_string(), jstr("user"));
+    um.insert(
+        "content".to_string(),
+        jstr(format!(
+            "[Task]\n{}\n\n[Ledger]\n{}\n\n[Harness Tool Fact Log]\n{}\n\n[Draft Answer]\n{}",
+            truncate_chars(task, 3000),
+            h.scratch_text(),
+            h.fact_log_text(),
+            truncate_chars(draft, 6000)
+        )),
+    );
+    let msgs = vec![json::Val::Obj(sm), json::Val::Obj(um)];
+    match call_chat_completion(
+        &h.cfg,
+        probe,
+        api_key,
+        model,
+        &msgs,
+        None,
+        &[],
+        4096,
+        true,
+        Some("low"),
+        1024,
+        Some(0.2),
+    ) {
+        Ok(rep) => {
+            h.inc_stat("prompt_tokens", rep.prompt_tokens);
+            h.inc_stat("completion_tokens", rep.completion_tokens);
+            h.inc_stat("critic_rounds", 1);
+            let txt = rep.content.trim().to_string();
+            h.event("sys", "critic", &truncate_chars(&txt, 800));
+            let first = txt
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim_matches([' ', '*', '#', '>'])
+                .to_ascii_uppercase();
+            let passed = (first.starts_with("PASS") || first.starts_with("VERDICT: PASS") || first.starts_with("VERDICT=PASS"))
+                && !first.contains("REVISE");
+            (passed, txt)
+        }
+        Err(e) => {
+            h.log_line(&format!("# critic unavailable: {}", e));
+            (true, String::new())
+        }
+    }
+}
+
+// ---------- Config Loading, Doctor, Init, REPL & A2A Server ----------
+pub fn default_agent_config() -> json::Val {
+    json::parse(
+        r#"{
+  "api_base": "http://127.0.0.1:8080/v1",
+  "api_key_env": "LLAMA_API_KEY",
+  "api_key_file": "",
+  "model": "auto",
+  "write_root": ".",
+  "read_roots": {},
+  "state_dir": ".qwen-harness",
+  "think": "auto",
+  "allow_think_override": true,
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 20,
+  "default_shell": "auto",
+  "allow_all_commands": true,
+  "quality": {
+    "mode": "strict",
+    "evidence_fields": true,
+    "critic_rounds": 2,
+    "gate_retries": 6,
+    "reflect_every": 10
+  }
+}"#,
+    )
+    .unwrap()
+}
+
+fn deep_merge_json(base: &mut json::Val, ovr: json::Val) {
+    match (base, ovr) {
+        (json::Val::Obj(bm), json::Val::Obj(om)) => {
+            for (k, v) in om {
+                if let Some(existing) = bm.get_mut(&k) {
+                    deep_merge_json(existing, v);
+                } else {
+                    bm.insert(k, v);
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
+}
+
+pub fn load_agent_config(explicit_path: Option<&str>, workspace: Option<&str>) -> (json::Val, PathBuf) {
+    let mut cfg = default_agent_config();
+    let mut found_path: Option<PathBuf> = None;
+
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit_path.filter(|s| !s.is_empty()) {
+        candidates.push(expand_tilde(p));
+    } else if let Ok(env_p) = std::env::var("QWEN_HARNESS_CONFIG") {
+        if !env_p.trim().is_empty() {
+            candidates.push(expand_tilde(env_p.trim()));
+        }
+    }
+    if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
+        candidates.push(expand_tilde(ws).join("qwen-harness.json"));
+    }
+    candidates.push(PathBuf::from("qwen-harness.json"));
+    candidates.push(expand_tilde("~/.qwen-harness/config.json"));
+
+    for c in candidates {
+        if c.is_file() {
+            if let Ok(txt) = fs::read_to_string(&c) {
+                if let Ok(parsed) = json::parse(&txt) {
+                    deep_merge_json(&mut cfg, parsed);
+                    found_path = fs::canonicalize(&c).ok().or(Some(c));
+                    break;
+                }
+            }
+        }
+    }
+
+    let cfg_dir = found_path
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Resolve relative write_root against config file directory when not overridden by --workspace
+    if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
+        if let json::Val::Obj(ref mut m) = cfg {
+            m.insert("write_root".to_string(), jstr(ws));
+        }
+    } else if let Some(wr) = cfg.get("write_root").and_then(|v| v.as_str()) {
+        let exp = expand_tilde(wr);
+        if !exp.is_absolute() {
+            if let json::Val::Obj(ref mut m) = cfg {
+                m.insert("write_root".to_string(), jstr(cfg_dir.join(exp).to_string_lossy().into_owned()));
+            }
+        }
+    }
+    (cfg, cfg_dir)
+}
+
+fn cmd_init(dir: Option<&str>) -> i32 {
+    let target = dir.map(expand_tilde).unwrap_or_else(|| PathBuf::from("."));
+    let _ = fs::create_dir_all(&target);
+    let cfg_p = target.join("qwen-harness.json");
+    if !cfg_p.exists() {
+        let _ = atomic_write_str(&cfg_p, &default_agent_config().to_json());
+    }
+    let agents_p = target.join("AGENTS.md");
+    if !agents_p.exists() {
+        let _ = atomic_write_str(
+            &agents_p,
+            "# Project Instructions for Ferrum / Qwen Harness\n\n- Run tests before concluding.\n",
+        );
+    }
+    let mem_p = target.join("MEMORY.md");
+    if !mem_p.exists() {
+        let _ = atomic_write_str(&mem_p, "# Long-Term Agent Memory\n");
+    }
+    println!("Initialized harness files in {}", target.display());
+    0
+}
+
+fn cmd_doctor(cfg: &json::Val, cfg_dir: &Path) -> i32 {
+    let api_url = cfg
+        .get("backend")
+        .and_then(|b| b.get("api_base"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg.get("api_base").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+        .unwrap_or(DEFAULT_API_BASE);
+    let prov = cfg
+        .get("backend")
+        .and_then(|b| b.get("provider"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("llama.cpp");
+    let key = resolve_api_key(cfg, cfg_dir);
+    let probe = probe_backend(api_url, &key, prov);
+    let mut sess = AgentSession::new(cfg.clone(), cfg_dir.to_path_buf());
+    let tools = sess.active_tool_schemas();
+    println!("ferrum agent v{} (ferrum {}) — pure-Rust zero-crate harness", HARNESS_RS_VERSION, FERRUM_VERSION);
+    println!("  api_base        : {}", probe.api_v1);
+    println!("  server_healthy  : {}", probe.healthy);
+    println!("  provider        : {}", probe.provider);
+    println!("  detected_model  : {}", probe.model);
+    println!("  detected_n_ctx  : {} (slots={})", probe.n_ctx, probe.total_slots);
+    println!("  thinking_budget : {} (kv_mutates={})", probe.supports_thinking_budget, probe.kv_prefix_mutates_on_effort);
+    println!("  write_root      : {}", sess.write_root.display());
+    println!("  bound_tools     : {}", tools.len());
+    if probe.healthy { 0 } else { 1 }
+}
+
+fn serve_a2a_rust(port: u16, cfg: json::Val, cfg_dir: PathBuf) -> i32 {
+    let addr = format!("0.0.0.0:{}", port);
+    let Ok(listener) = TcpListener::bind(&addr) else {
+        eprintln!("ferrum agent --a2a-server: failed to bind {}", addr);
+        return 1;
+    };
+    println!("ferrum agent A2A server listening on http://127.0.0.1:{}", port);
+    let tasks: Arc<Mutex<BTreeMap<String, json::Val>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let expected_tok = std::env::var("QWEN_A2A_TOKEN")
+        .or_else(|_| std::env::var("A2A_SERVER_TOKEN"))
+        .unwrap_or_default();
+
+    for incoming in listener.incoming().flatten() {
+        let cfg_c = cfg.clone();
+        let dir_c = cfg_dir.clone();
+        let tasks_c = Arc::clone(&tasks);
+        let tok_c = expected_tok.clone();
+        std::thread::spawn(move || {
+            let _ = handle_a2a_conn(incoming, cfg_c, dir_c, tasks_c, tok_c, port);
+        });
+    }
+    0
+}
+
+fn handle_a2a_conn(
+    mut stream: TcpStream,
+    cfg: json::Val,
+    cfg_dir: PathBuf,
+    tasks: Arc<Mutex<BTreeMap<String, json::Val>>>,
+    expected_tok: String,
+    port: u16,
+) -> Result<(), String> {
+    let cloned = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
+        return Ok(());
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let path = parts[1];
+    let mut clen = 0usize;
+    let mut auth = String::new();
+    loop {
+        let mut ln = String::new();
+        let n = reader.read_line(&mut ln).map_err(|e| e.to_string())?;
+        if n == 0 || ln == "\r\n" || ln == "\n" {
+            break;
+        }
+        if let Some((k, v)) = ln.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                clen = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                auth = v.trim().to_string();
+            }
+        }
+    }
+    let send_json = |s: &mut TcpStream, code: u16, val: &json::Val| {
+        let body = val.to_json();
+        let resp = format!(
+            "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            code,
+            body.len(),
+            body
+        );
+        let _ = s.write_all(resp.as_bytes());
+    };
+
+    if method == "GET" && path.starts_with("/.well-known/agent.json") {
+        let card = json::parse(&format!(
+            r#"{{"name":"ferrum-agent-rs","version":"{}","url":"http://127.0.0.1:{}","capabilities":{{"streaming":false}}}}"#,
+            HARNESS_RS_VERSION, port
+        ))
+        .unwrap();
+        send_json(&mut stream, 200, &card);
+        return Ok(());
+    }
+
+    if !expected_tok.is_empty() {
+        let got = auth.strip_prefix("Bearer ").unwrap_or(&auth);
+        if got != expected_tok {
+            let err = json::parse(r#"{"error":"unauthorized"}"#).unwrap();
+            send_json(&mut stream, 401, &err);
+            return Ok(());
+        }
+    }
+
+    let mut body = vec![0u8; clen.min(8 * 1024 * 1024)];
+    if !body.is_empty() {
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    }
+    let Ok(rpc) = json::parse(&String::from_utf8_lossy(&body)) else {
+        return Ok(());
+    };
+    let id = rpc.get("id").cloned().unwrap_or(jnum(1.0));
+    let m = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = rpc.get("params").cloned().unwrap_or(json::Val::Obj(BTreeMap::new()));
+
+    let result = match m {
+        "message/send" => {
+            let txt = params
+                .get("message")
+                .and_then(|msg| msg.get("parts"))
+                .and_then(|p| p.as_arr())
+                .and_then(|a| a.first())
+                .and_then(|p0| p0.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tid = format!("a2a-{}", unix_now_secs());
+            let mut sess = AgentSession::new(cfg, cfg_dir);
+            let req = RunRequest {
+                task: txt,
+                task_id: Some(tid.clone()),
+                ..Default::default()
+            };
+            let (ans, _) = run_agent(&mut sess, &req).unwrap_or_else(|e| (format!("BLOCKED: {}", e), json::Val::Null));
+            let mut rec = BTreeMap::new();
+            rec.insert("id".to_string(), jstr(tid.clone()));
+            rec.insert("state".to_string(), jstr("completed"));
+            rec.insert("output".to_string(), jstr(ans));
+            let val = json::Val::Obj(rec);
+            tasks.lock().unwrap().insert(tid, val.clone());
+            val
+        }
+        "tasks/get" => {
+            let tid = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            tasks.lock().unwrap().get(tid).cloned().unwrap_or(json::Val::Null)
+        }
+        _ => json::Val::Null,
+    };
+
+    let mut resp = BTreeMap::new();
+    resp.insert("jsonrpc".to_string(), jstr("2.0"));
+    resp.insert("id".to_string(), id);
+    resp.insert("result".to_string(), result);
+    send_json(&mut stream, 200, &json::Val::Obj(resp));
+    Ok(())
+}
+
+pub fn print_agent_help() {
+    println!(
+        "ferrum agent v{} — ultra-lightweight zero-dependency pure-Rust agent harness\n\
+         \n\
+         Usage:\n\
+           ferrum agent \"<task>\" [options]\n\
+           ferrum agent --doctor [-c qwen-harness.json]\n\
+           ferrum agent --init [DIR]\n\
+           ferrum agent --chat [-c qwen-harness.json]\n\
+           ferrum agent --a2a-server <PORT> [-c qwen-harness.json]\n\
+           ferrum agent --task-stdin [--json-out FILE | --json]\n\
+         \n\
+         Options:\n\
+           -c, --config PATH       Path to qwen-harness.json\n\
+           -w, --workspace DIR     Override workspace write_root\n\
+           --api-base URL          Override inference server URL (default: http://127.0.0.1:8080/v1)\n\
+           --model ID              Override model ID (default: auto)\n\
+           --think MODE            auto | off | low | med | high | xhigh\n\
+           --quality MODE          strict | standard | fast\n\
+           --max-steps N           Explicit step cap\n\
+           --tier TIER             auto | scan | standard | verify | fix\n\
+           --adversarial           Force adversarial PR review protocol\n\
+           --no-adversarial        Disable adversarial PR review protocol\n\
+           --task-id ID            Task ID for checkpoint resume & status\n\
+           --title TEXT            Short task title for live status\n\
+           --json                  Print {{\"answer\":...,\"summary\":...}} JSON to stdout\n\
+           --json-out FILE         Write {{\"answer\":...,\"summary\":...}} JSON to FILE",
+        HARNESS_RS_VERSION
+    );
+}
+
+pub fn run_cli(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_agent_help();
+        return 0;
+    }
+
+    let mut cfg_path: Option<String> = None;
+    let mut workspace: Option<String> = None;
+    let mut api_base: Option<String> = None;
+    let mut model_ovr: Option<String> = None;
+    let mut think_ovr: Option<String> = None;
+    let mut quality_ovr: Option<String> = None;
+    let mut max_steps_ovr: Option<usize> = None;
+    let mut tier_ovr: Option<String> = None;
+    let mut adv_ovr: Option<bool> = None;
+    let mut doctor = false;
+    let mut init_dir: Option<Option<String>> = None;
+    let mut chat_repl = false;
+    let mut a2a_port: Option<u16> = None;
+    let mut task_stdin = false;
+    let mut json_stdout = false;
+    let mut json_out: Option<String> = None;
+    let mut quiet = false;
+    let mut req = RunRequest::default();
+    let mut task_parts = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize| -> String {
+            if *idx + 1 < args.len() {
+                *idx += 1;
+                args[*idx].clone()
+            } else {
+                String::new()
+            }
+        };
+        match a {
+            "-c" | "--config" => cfg_path = Some(next(&mut i)),
+            "-w" | "--workspace" => workspace = Some(next(&mut i)),
+            "--api-base" => api_base = Some(next(&mut i)),
+            "--model" => model_ovr = Some(next(&mut i)),
+            "--think" => think_ovr = Some(next(&mut i)),
+            "--quality" => quality_ovr = Some(next(&mut i)),
+            "--max-steps" => max_steps_ovr = next(&mut i).parse().ok(),
+            "--tier" => tier_ovr = Some(next(&mut i)),
+            "--adversarial" => adv_ovr = Some(true),
+            "--no-adversarial" => adv_ovr = Some(false),
+            "--task-id" => req.task_id = Some(next(&mut i)),
+            "--title" => req.title = next(&mut i),
+            "--header" => req.header = next(&mut i),
+            "--context" => req.context = next(&mut i),
+            "--doctor" => doctor = true,
+            "--init" => {
+                let d = if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 1;
+                    Some(args[i].clone())
+                } else {
+                    None
+                };
+                init_dir = Some(d);
+            }
+            "--chat" => chat_repl = true,
+            "--a2a-server" => a2a_port = next(&mut i).parse().ok(),
+            "--task-stdin" => task_stdin = true,
+            "--json" => json_stdout = true,
+            "--json-out" => json_out = Some(next(&mut i)),
+            "--quiet" => quiet = true,
+            _ => task_parts.push(a.to_string()),
+        }
+        i += 1;
+    }
+
+    if let Some(d) = init_dir {
+        return cmd_init(d.as_deref());
+    }
+
+    let (mut cfg, mut cfg_dir) = load_agent_config(cfg_path.as_deref(), workspace.as_deref());
+
+    // Programmatic stdin JSON payload (`{"task":..., "cfg":..., "context":..., "header":..., "task_id":..., "title":..., "think":...}`)
+    if task_stdin {
+        let mut raw = String::new();
+        let _ = io::stdin().read_to_string(&mut raw);
+        if let Ok(v) = json::parse(raw.trim()) {
+            if let Some(c_ovr) = v.get("cfg") {
+                if let Some(cd) = c_ovr.get("_config_dir").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    cfg_dir = PathBuf::from(cd);
+                }
+                deep_merge_json(&mut cfg, c_ovr.clone());
+            }
+            if let Some(t) = v.get("task").and_then(|x| x.as_str()) {
+                req.task = t.to_string();
+            }
+            if let Some(c) = v.get("context").and_then(|x| x.as_str()) {
+                req.context = c.to_string();
+            }
+            if let Some(h) = v.get("header").and_then(|x| x.as_str()) {
+                req.header = h.to_string();
+            }
+            if let Some(tl) = v.get("title").and_then(|x| x.as_str()) {
+                req.title = tl.to_string();
+            }
+            match v.get("task_id") {
+                Some(json::Val::Str(s)) if !s.is_empty() => req.task_id = Some(s.clone()),
+                Some(json::Val::Num(n)) => req.task_id = Some(format!("{}", *n as i64)),
+                _ => {}
+            }
+            if let Some(th) = v.get("think").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                think_ovr = Some(th.to_string());
+            }
+            if let Some(tr) = v.get("task_tier").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                tier_ovr = Some(tr.to_string());
+            }
+            if let Some(adv) = v.get("adversarial").and_then(|x| x.as_bool()) {
+                adv_ovr = Some(adv);
+            }
+        } else if !raw.trim().is_empty() {
+            req.task = raw;
+        }
+    }
+
+    if let json::Val::Obj(ref mut m) = cfg {
+        if let Some(u) = api_base {
+            m.insert("api_base".to_string(), jstr(u));
+        }
+        if let Some(mo) = model_ovr {
+            m.insert("model".to_string(), jstr(mo));
+        }
+        if let Some(ms) = max_steps_ovr {
+            m.insert("max_steps".to_string(), jnum(ms as f64));
+        }
+        if let Some(qm) = quality_ovr {
+            let mut q = m.get("quality").cloned().unwrap_or(json::Val::Obj(BTreeMap::new()));
+            if let json::Val::Obj(ref mut qmap) = q {
+                qmap.insert("mode".to_string(), jstr(qm));
+            }
+            m.insert("quality".to_string(), q);
+        }
+    }
+
+    if doctor {
+        return cmd_doctor(&cfg, &cfg_dir);
+    }
+    if let Some(port) = a2a_port {
+        return serve_a2a_rust(port, cfg, cfg_dir);
+    }
+    if chat_repl {
+        println!("ferrum agent v{} interactive chat (type 'exit' to quit)", HARNESS_RS_VERSION);
+        let stdin = io::stdin();
+        loop {
+            print!("agent> ");
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if matches!(t, "exit" | "quit" | ":q") {
+                break;
+            }
+            let mut sess = AgentSession::new(cfg.clone(), cfg_dir.clone());
+            let r = RunRequest {
+                task: t.to_string(),
+                think_override: think_ovr.clone(),
+                ..Default::default()
+            };
+            match run_agent(&mut sess, &r) {
+                Ok((ans, _)) => println!("\n{}\n", ans),
+                Err(e) => eprintln!("error: {}", e),
+            }
+        }
+        return 0;
+    }
+
+    if req.task.is_empty() {
+        req.task = task_parts.join(" ").trim().to_string();
+    }
+    if req.task.is_empty() {
+        print_agent_help();
+        return 2;
+    }
+    req.think_override = think_ovr;
+    req.tier_override = tier_ovr;
+    req.adversarial_override = adv_ovr;
+
+    let mut sess = AgentSession::new(cfg, cfg_dir);
+    sess.quiet_io = quiet;
+    match run_agent(&mut sess, &req) {
+        Ok((answer, summary)) => {
+            if json_stdout || json_out.is_some() {
+                let mut out_obj = BTreeMap::new();
+                out_obj.insert("answer".to_string(), jstr(answer.clone()));
+                out_obj.insert("summary".to_string(), summary);
+                let payload = json::Val::Obj(out_obj).to_json();
+                if let Some(ref p) = json_out {
+                    if let Err(e) = atomic_write_str(Path::new(p), &payload) {
+                        eprintln!("ferrum agent: failed writing --json-out {}: {}", p, e);
+                        return 1;
+                    }
+                }
+                if json_stdout {
+                    println!("{}", payload);
+                } else if json_out.is_none() {
+                    println!("{}", answer);
+                }
+            } else {
+                println!("{}", answer);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("ferrum agent error: {}", redact_secrets(&e));
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_gate_accepts_verify_and_pl2_ev_and_rejects_weak() {
+        assert_eq!(
+            evidence_field_gaps("done\nhead: abc1234\nverify: cargo test -q => 20 passed", false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            evidence_field_gaps("PL2 result a>b re=1\nhead:e8b00c9c\nev:verify pytest tests/ -q => rc=0, 31 passed", false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            evidence_field_gaps("PL2 result a>b re=1\nhead:e8b00c9c\nev:pytest tests/ -q (rc=0, 31 passed)", false),
+            Vec::<String>::new()
+        );
+        assert!(!evidence_field_gaps("done\nhead: deadbee\nverify: abc => xy", false).is_empty());
+        assert!(!evidence_field_gaps("done\nhead: n/a\nverify: cargo test => 3 passed", true).is_empty());
+    }
+
+    #[test]
+    fn anti_paper_fill_and_auto_close_final_report_todo() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_agent_gate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = default_agent_config();
+        if let json::Val::Obj(ref mut m) = cfg {
+            m.insert("write_root".to_string(), jstr(tmp.to_string_lossy().into_owned()));
+        }
+        let mut sess = AgentSession::new(cfg, tmp.clone());
+        let _ = sess.execute_tool(
+            "todo",
+            BTreeMap::from([
+                ("action".to_string(), jstr("set")),
+                ("items".to_string(), json::Val::Arr(vec![jstr("inspect code"), jstr("PL2 result 보고")])),
+            ]),
+            1,
+        );
+        let _ = sess.execute_tool("todo", BTreeMap::from([("action".to_string(), jstr("done")), ("index".to_string(), jnum(0.0))]), 1);
+        let _ = sess.execute_tool("note", BTreeMap::from([("kind".to_string(), jstr("plan")), ("text".to_string(), jstr("goal & steps"))]), 1);
+        let _ = sess.execute_tool("note", BTreeMap::from([("kind".to_string(), jstr("evidence")), ("text".to_string(), jstr("app.rs:10 checked"))]), 1);
+        let _ = sess.execute_tool("note", BTreeMap::from([("kind".to_string(), jstr("verify")), ("text".to_string(), jstr("cargo test ok"))]), 1);
+        let _ = sess.execute_tool("note", BTreeMap::from([("kind".to_string(), jstr("reflect")), ("text".to_string(), jstr("all verified"))]), 1);
+
+        let draft = "done\nhead: n/a\nverify: read_file app.rs => 1 line ok";
+        // After a premature-answer gate rejection, ledger-only paper-filling MUST be rejected!
+        sess.inc_stat("gate_rejections", 1);
+        let gaps1 = quality_gaps(&mut sess, "strict", draft, true, false);
+        assert!(gaps1.iter().any(|g| g.contains("no real inspection")));
+
+        // Now execute a real read_file tool call -> gate passes AND final report meta-todo auto-closes!
+        fs::write(tmp.join("app.rs"), "pub fn main() {}\n").unwrap();
+        let _ = sess.execute_tool("read_file", BTreeMap::from([("path".to_string(), jstr("app.rs"))]), 1);
+        let gaps2 = quality_gaps(&mut sess, "strict", draft, true, false);
+        assert_eq!(gaps2, Vec::<String>::new());
+        assert!(sess.todos.iter().all(|t| t.done));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pure_rust_agent_end_to_end_with_mock_server_and_tool_rescue() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_agent_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("calc.py"), "VAL = 1\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let mut turn = 0usize;
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first_line = String::new();
+                let _ = reader.read_line(&mut first_line);
+                let mut clen = 0usize;
+                loop {
+                    let mut hline = String::new();
+                    let n = reader.read_line(&mut hline).unwrap_or(0);
+                    if n == 0 || hline == "\r\n" || hline == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = hline.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            clen = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if clen > 0 {
+                    let mut discard = vec![0u8; clen];
+                    let _ = reader.read_exact(&mut discard);
+                }
+                let mut s = stream;
+                let body = if first_line.contains("GET /health") {
+                    r#"{"status":"ok"}"#.to_string()
+                } else if first_line.contains("GET /v1/models") {
+                    r#"{"data":[{"id":"mock-qwen4"}]}"#.to_string()
+                } else if first_line.contains("GET /props") {
+                    r#"{"total_slots":2,"ferrum_backend":"cpu","default_generation_settings":{"n_ctx":32768},"supports_reasoning_effort":true,"reasoning_effort_levels":["low","high","xhigh"],"supports_per_request_thinking_budget":true,"kv_prefix_mutates_on_effort_change":false}"#.to_string()
+                } else {
+                    turn += 1;
+                    match turn {
+                        // Turn 1: Markdown prose tool calls (**todo** + **note**) rescued automatically!
+                        1 => r#"{"usage":{"prompt_tokens":120,"completion_tokens":45},"choices":[{"finish_reason":"stop","message":{"role":"assistant","reasoning_content":"let's plan","content":"**Tool calls:**\n\n**todo**\n```json\n{\"action\":\"set\",\"items\":[\"read and update calc.py\",\"final report\"]}\n```\n\n**note**\n```json\n{\"kind\":\"plan\",\"text\":\"read calc.py, edit VAL=2, verify\"}\n```"}}]}"#.to_string(),
+                        // Turn 2: Aliased `cat` tool call rescued to `read_file`!
+                        2 => r#"{"usage":{"prompt_tokens":180,"completion_tokens":30},"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"cat","arguments":"{\"file_path\":\"calc.py\"}"}}]}}]}"#.to_string(),
+                        // Turn 3: Edit file + ledger notes + mark todo done
+                        3 => r#"{"usage":{"prompt_tokens":230,"completion_tokens":60},"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c3","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"calc.py\",\"old\":\"VAL = 1\",\"new\":\"VAL = 2\"}"}},{"id":"c4","type":"function","function":{"name":"note","arguments":"{\"kind\":\"evidence\",\"text\":\"calc.py:1 updated VAL to 2\"}"}},{"id":"c5","type":"function","function":{"name":"note","arguments":"{\"kind\":\"verify\",\"text\":\"verified calc.py:1 contains VAL = 2\"}"}},{"id":"c6","type":"function","function":{"name":"note","arguments":"{\"kind\":\"reflect\",\"text\":\"checked syntax and requirements\"}"}},{"id":"c7","type":"function","function":{"name":"todo","arguments":"{\"action\":\"done\",\"index\":0}"}}]}}]}"#.to_string(),
+                        // Turn 4: Final answer
+                        4 => r#"{"usage":{"prompt_tokens":300,"completion_tokens":40},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Updated calc.py VAL to 2.\nhead: n/a\nverify: read_file calc.py => VAL = 2"}}]}"#.to_string(),
+                        // Turn 5: Critic PASS
+                        _ => r#"{"usage":{"prompt_tokens":260,"completion_tokens":10},"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"PASS"}}]}"#.to_string(),
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                if turn >= 5 {
+                    break;
+                }
+            }
+        });
+
+        let cfg = json::parse(&format!(
+            r#"{{"api_base":"http://127.0.0.1:{}/v1","write_root":"{}","quality":{{"mode":"strict","critic_rounds":1}}}}"#,
+            port,
+            tmp.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap();
+        let mut sess = AgentSession::new(cfg, tmp.clone());
+        let req = RunRequest {
+            task: "Update VAL = 1 to VAL = 2 in calc.py".to_string(),
+            task_id: Some("t-100".to_string()),
+            ..Default::default()
+        };
+        let (ans, summary) = run_agent(&mut sess, &req).unwrap();
+        assert!(ans.contains("Updated calc.py VAL to 2."));
+        assert_eq!(summary.get("phase").unwrap().as_str().unwrap(), "completed");
+        assert_eq!(summary.get("engine").unwrap().as_str().unwrap(), "ferrum-agent-rs");
+        assert_eq!(fs::read_to_string(tmp.join("calc.py")).unwrap(), "VAL = 2\n");
+        assert!(sess.status_path.exists());
+        assert!(sess.checkpoint_path.exists());
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

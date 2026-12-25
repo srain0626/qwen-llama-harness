@@ -105,6 +105,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("finetune.enabled", "Collect Fine-Tuning Data", "bool", None, "Dataset & Backend"),
     ("finetune.collect_dpo", "Collect DPO Pairs", "bool", None, "Dataset & Backend"),
     ("finetune.dir", "Fine-Tuning Dataset Dir", "str", None, "Dataset & Backend"),
+    ("harness_runtime", "Agent Harness Runtime", "enum", ("auto", "rust", "python"), "Dataset & Backend"),
     ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "ferrum", "openai-compat", "custom"), "Dataset & Backend"),
     ("backend.model_path", "Server GGUF Model Path", "str", None, "Dataset & Backend"),
     ("backend.start_cmd", "Server Custom Start Cmd", "str", None, "Dataset & Backend"),
@@ -2615,14 +2616,31 @@ class HarnessController:
 
         def _worker():
             try:
-                ans, summary = harness.run_agent(
-                    text, cfg=run_cfg, think=think or None, harness=h,
-                    task_id=tid, title=text[:60],
-                    conversation_messages=self._conv_messages if keep_context else None,
-                    task_tier=None if (not tier or tier == "auto") else tier,
-                    adversarial=True if adversarial else None,
-                    cancel_event=cancel_ev,
+                rt = str(run_cfg.get("harness_runtime") or "auto").strip().lower()
+                can_rust = (
+                    not keep_context
+                    and rt in ("auto", "rust")
+                    and hasattr(harness, "run_rust_agent")
+                    and bool(harness.find_ferrum_binary(run_cfg))
+                    and not hasattr(harness.run_agent, "assert_called")
                 )
+                if can_rust:
+                    ans, summary = harness.run_rust_agent(
+                        text, cfg=run_cfg, think=think or None,
+                        task_id=tid, title=text[:60],
+                        task_tier=None if (not tier or tier == "auto") else tier,
+                        adversarial=True if adversarial else None,
+                        cancel_event=cancel_ev,
+                    )
+                else:
+                    ans, summary = harness.run_agent(
+                        text, cfg=run_cfg, think=think or None, harness=h,
+                        task_id=tid, title=text[:60],
+                        conversation_messages=self._conv_messages if keep_context else None,
+                        task_tier=None if (not tier or tier == "auto") else tier,
+                        adversarial=True if adversarial else None,
+                        cancel_event=cancel_ev,
+                    )
                 with self._lock:
                     self.last_answer = ans
                     self.last_summary = summary

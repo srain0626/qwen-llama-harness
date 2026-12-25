@@ -202,8 +202,28 @@ pub mod json {
                                 .map_err(|_| "bad utf8 in \\u")?;
                             self.i += 4;
                             let code = u32::from_str_radix(hex, 16).map_err(|_| "bad hex in \\u")?;
+                            if (0xD800..=0xDBFF).contains(&code)
+                                && self.i + 6 <= self.s.len()
+                                && self.s[self.i] == b'\\'
+                                && self.s[self.i + 1] == b'u'
+                            {
+                                if let Ok(hex2) = std::str::from_utf8(&self.s[self.i + 2..self.i + 6]) {
+                                    if let Ok(low) = u32::from_str_radix(hex2, 16) {
+                                        if (0xDC00..=0xDFFF).contains(&low) {
+                                            self.i += 6;
+                                            let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                            if let Some(ch) = char::from_u32(cp) {
+                                                out.push(ch);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(ch) = char::from_u32(code) {
                                 out.push(ch);
+                            } else {
+                                out.push('\u{FFFD}');
                             }
                         }
                         other => out.push(other as char),
@@ -295,6 +315,83 @@ impl ToolCall {
     }
 }
 
+/// Render a single OpenAI tool schema in canonical key order (`type` -> `function` -> `name`, `description`, `parameters`)
+/// so Qwen3/4 immediately sees the tool `name` at the beginning of each `<tools>` line.
+pub fn render_tool_schema_json(t: &json::Val) -> String {
+    let fn_val = if let Some(f) = t.get("function") { f } else { t };
+    let json::Val::Obj(fn_map) = fn_val else {
+        return t.to_json();
+    };
+    let mut out = String::from("{\"type\":\"function\",\"function\":{");
+    let mut first = true;
+    let push_kv = |out: &mut String, first: &mut bool, k: &str, v: &json::Val| {
+        if !*first {
+            out.push(',');
+        }
+        *first = false;
+        json::write_str(out, k);
+        out.push(':');
+        if k == "parameters" {
+            if let json::Val::Obj(pmap) = v {
+                out.push('{');
+                let mut pf = true;
+                for pk in ["type", "properties", "required", "additionalProperties"] {
+                    if let Some(pv) = pmap.get(pk) {
+                        if !pf { out.push(','); }
+                        pf = false;
+                        json::write_str(out, pk);
+                        out.push(':');
+                        pv.write_to(out);
+                    }
+                }
+                for (pk, pv) in pmap {
+                    if !matches!(pk.as_str(), "type" | "properties" | "required" | "additionalProperties") {
+                        if !pf { out.push(','); }
+                        pf = false;
+                        json::write_str(out, pk);
+                        out.push(':');
+                        pv.write_to(out);
+                    }
+                }
+                out.push('}');
+                return;
+            }
+        }
+        v.write_to(out);
+    };
+    for k in ["name", "description", "parameters"] {
+        if let Some(v) = fn_map.get(k) {
+            push_kv(&mut out, &mut first, k, v);
+        }
+    }
+    for (k, v) in fn_map {
+        if !matches!(k.as_str(), "name" | "description" | "parameters") {
+            push_kv(&mut out, &mut first, k, v);
+        }
+    }
+    out.push_str("}}");
+    out
+}
+
+/// Collect tool names from an OpenAI `tools` JSON array.
+pub fn collect_tool_names(tools: Option<&[json::Val]>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(ts) = tools {
+        for t in ts {
+            let name = t
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| t.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !name.is_empty() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
 fn msg_content_str(msg: &json::Val) -> String {
     match msg.get("content") {
         Some(json::Val::Str(s)) => s.clone(),
@@ -349,19 +446,7 @@ pub fn format_chat_prompt(
                      You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
                 );
                 for t in ts {
-                    if t.get("type").and_then(|v| v.as_str()) == Some("function") && t.get("function").is_some() {
-                        prompt.push_str(&t.to_json());
-                    } else if let Some(f) = t.get("function") {
-                        let mut wrap = BTreeMap::new();
-                        wrap.insert("type".to_string(), json::Val::Str("function".to_string()));
-                        wrap.insert("function".to_string(), f.clone());
-                        prompt.push_str(&json::Val::Obj(wrap).to_json());
-                    } else {
-                        let mut wrap = BTreeMap::new();
-                        wrap.insert("type".to_string(), json::Val::Str("function".to_string()));
-                        wrap.insert("function".to_string(), t.clone());
-                        prompt.push_str(&json::Val::Obj(wrap).to_json());
-                    }
+                    prompt.push_str(&render_tool_schema_json(t));
                     prompt.push('\n');
                 }
                 prompt.push_str(
@@ -474,7 +559,7 @@ pub fn format_chat_prompt(
                  You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
             );
             for t in ts {
-                tools_block.push_str(&t.to_json());
+                tools_block.push_str(&render_tool_schema_json(t));
                 tools_block.push('\n');
             }
             tools_block.push_str(
@@ -574,9 +659,51 @@ pub fn format_chat_prompt(
     (prompt, enable_thinking == Some(true))
 }
 
+pub const COMMON_TOOL_ALIASES: &[&str] = &[
+    "bash", "sh", "shell", "terminal", "exec", "cmd", "powershell", "pwsh",
+    "cat", "view_file", "open_file", "read", "write", "edit", "replace",
+    "rg", "search", "find_files", "ls", "dir",
+];
+
+fn is_allowed_fallback_tool(name: &str, known_tools: &[String]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with("mcp__") {
+        return true;
+    }
+    if known_tools.iter().any(|k| k == name) {
+        return true;
+    }
+    if COMMON_TOOL_ALIASES.contains(&name) {
+        return true;
+    }
+    if known_tools.is_empty() {
+        return matches!(
+            name,
+            "todo" | "note" | "list_dir" | "read_file" | "grep" | "write_file" | "edit_file"
+                | "run_command" | "git" | "git_commit" | "remote_exec" | "remote_read"
+                | "remote_grep" | "remote_write" | "remote_edit" | "memory_append"
+                | "memory_search" | "repo_map" | "symbol_impact" | "web_search" | "web_browse"
+                | "a2a_send" | "a2a_get" | "a2a_card" | "delegate_subtasks" | "worktree"
+                | "peerlink_claim" | "peerlink_heartbeat"
+        );
+    }
+    false
+}
+
 /// Extract `<think>...</think>` reasoning text and `<tool_call>...</tool_call>`
-/// calls (both JSON and Qwen XML `<function=...><parameter=...>`) from assistant output.
+/// calls (both JSON and Qwen XML `<function=...><parameter=...>`, plus truncated-think,
+/// unclosed-tag, JSON-array/object, and Markdown prose tool-call rescue) from assistant output.
 pub fn extract_reasoning_and_tools(raw: &str, started_in_think: bool) -> (String, String, Vec<ToolCall>) {
+    extract_reasoning_and_tools_with_known(raw, started_in_think, &[])
+}
+
+pub fn extract_reasoning_and_tools_with_known(
+    raw: &str,
+    started_in_think: bool,
+    known_tools: &[String],
+) -> (String, String, Vec<ToolCall>) {
     let mut reasoning = String::new();
     let mut rest = raw;
 
@@ -584,6 +711,13 @@ pub fn extract_reasoning_and_tools(raw: &str, started_in_think: bool) -> (String
         if let Some(end_p) = rest.find("</think>") {
             reasoning = rest[..end_p].trim().to_string();
             rest = &rest[end_p + "</think>".len()..];
+        } else if let Some(tc_p) = rest.find("<tool_call>") {
+            // Rescue tool calls emitted when `</think>` was omitted or truncated.
+            reasoning = rest[..tc_p].trim().to_string();
+            rest = &rest[tc_p..];
+        } else if let Some(fn_p) = rest.find("<function=") {
+            reasoning = rest[..fn_p].trim().to_string();
+            rest = &rest[fn_p..];
         } else {
             return (rest.trim().to_string(), String::new(), Vec::new());
         }
@@ -594,16 +728,26 @@ pub fn extract_reasoning_and_tools(raw: &str, started_in_think: bool) -> (String
             let mut combined = String::with_capacity(rest.len());
             combined.push_str(&rest[..st]);
             combined.push_str(&after[ed + "</think>".len()..]);
-            return extract_tools_only(&combined, reasoning);
+            return extract_tools_with_fallbacks(&combined, reasoning, known_tools);
+        } else if let Some(tc_p) = after.find("<tool_call>") {
+            reasoning = after[..tc_p].trim().to_string();
+            let mut combined = String::with_capacity(rest.len());
+            combined.push_str(&rest[..st]);
+            combined.push_str(&after[tc_p..]);
+            return extract_tools_with_fallbacks(&combined, reasoning, known_tools);
         } else {
             reasoning = after.trim().to_string();
             return (reasoning, rest[..st].trim().to_string(), Vec::new());
         }
     }
-    extract_tools_only(rest, reasoning)
+    extract_tools_with_fallbacks(rest, reasoning, known_tools)
 }
 
-fn extract_tools_only(text: &str, reasoning: String) -> (String, String, Vec<ToolCall>) {
+fn extract_tools_with_fallbacks(
+    text: &str,
+    reasoning: String,
+    known_tools: &[String],
+) -> (String, String, Vec<ToolCall>) {
     let mut content = String::new();
     let mut calls = Vec::new();
     let mut rest = text;
@@ -612,30 +756,207 @@ fn extract_tools_only(text: &str, reasoning: String) -> (String, String, Vec<Too
     while let Some(st) = rest.find("<tool_call>") {
         content.push_str(&rest[..st]);
         let after = &rest[st + "<tool_call>".len()..];
-        let Some(ed) = after.find("</tool_call>") else {
-            content.push_str(&rest[st..]);
+        if let Some(ed) = after.find("</tool_call>") {
+            let body = after[..ed].trim();
+            if let Some(tc) = parse_tool_call_body(body, idx) {
+                calls.push(tc);
+                idx += 1;
+            }
+            rest = &after[ed + "</tool_call>".len()..];
+        } else {
+            // Rescue unclosed trailing `<tool_call><function=...>` truncated at EOS.
+            let body = after.trim();
+            if let Some(tc) = parse_tool_call_body(body, idx) {
+                calls.push(tc);
+            } else {
+                content.push_str(&rest[st..]);
+            }
             rest = "";
             break;
-        };
-        let body = after[..ed].trim();
-        if let Some(tc) = parse_tool_call_body(body, idx) {
-            calls.push(tc);
-            idx += 1;
         }
-        rest = &after[ed + "</tool_call>".len()..];
     }
     content.push_str(rest);
+
+    // Rescue bare `<function=NAME>...</function>` without outer `<tool_call>` tags.
+    if calls.is_empty() && content.contains("<function=") {
+        if let Some(fpos) = content.find("<function=") {
+            if let Some(tc) = parse_tool_call_body(&content[fpos..], 0) {
+                if is_allowed_fallback_tool(&tc.name, known_tools) {
+                    let prefix = content[..fpos].trim().to_string();
+                    return (reasoning, prefix, vec![tc]);
+                }
+            }
+        }
+    }
+
+    // Rescue JSON object/array (`[{"name":"bash","input":{...}}]` or `{"tool":"...","arguments":{...}}`)
+    // and Markdown `**tool_name**\n```json\n{...}\n```` when no `<tool_call>` tag was emitted.
+    if calls.is_empty() {
+        let rescued = rescue_prose_or_json_tool_calls(&content, known_tools);
+        if !rescued.is_empty() {
+            return (reasoning, String::new(), rescued);
+        }
+    }
+
     (reasoning, content.trim().to_string(), calls)
+}
+
+fn extract_json_tool_obj(v: &json::Val, idx: usize, known_tools: &[String]) -> Option<ToolCall> {
+    let json::Val::Obj(map) = v else { return None };
+    let name = map
+        .get("name")
+        .or_else(|| map.get("tool"))
+        .and_then(|x| x.as_str())
+        .or_else(|| map.get("function").and_then(|f| f.get("name")).and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .trim();
+    if !is_allowed_fallback_tool(name, known_tools) {
+        return None;
+    }
+    let args_val = map
+        .get("arguments")
+        .or_else(|| map.get("args"))
+        .or_else(|| map.get("input"))
+        .or_else(|| map.get("parameters"))
+        .or_else(|| map.get("function").and_then(|f| f.get("arguments")));
+    let args_str = match args_val {
+        Some(json::Val::Str(s)) => {
+            if json::parse(s).is_ok() { s.clone() } else { return None; }
+        }
+        Some(obj @ json::Val::Obj(_)) => obj.to_json(),
+        None => {
+            // Flat JSON tool call `{"tool":"read_file","path":"a.py"}` requires at least 1 extra field
+            // or explicit `"tool"` key so normal prose objects `{"name":"foo"}` are never misparsed.
+            if !map.contains_key("tool") && map.len() <= 1 {
+                return None;
+            }
+            let mut flat = BTreeMap::new();
+            for (k, val) in map {
+                if !matches!(k.as_str(), "tool" | "name" | "id" | "type") {
+                    flat.insert(k.clone(), val.clone());
+                }
+            }
+            json::Val::Obj(flat).to_json()
+        }
+        _ => return None,
+    };
+    let id = map
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("call_{}", idx + 1));
+    Some(ToolCall {
+        id,
+        name: name.to_string(),
+        arguments: args_str,
+    })
+}
+
+pub fn rescue_prose_or_json_tool_calls(text: &str, known_tools: &[String]) -> Vec<ToolCall> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // 1. Direct JSON array `[{"id":"toolu_...","name":"bash","input":{...}}]` or JSON object
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim_end_matches("```").trim())
+        .unwrap_or(trimmed);
+    if stripped.starts_with('[') || stripped.starts_with('{') {
+        if let Ok(v) = json::parse(stripped) {
+            match v {
+                json::Val::Arr(items) => {
+                    let mut out = Vec::new();
+                    for it in &items {
+                        if let Some(tc) = extract_json_tool_obj(it, out.len(), known_tools) {
+                            out.push(tc);
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+                obj @ json::Val::Obj(_) => {
+                    if let Some(tc) = extract_json_tool_obj(&obj, 0, known_tools) {
+                        return vec![tc];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Markdown `**tool_name**\n```json\n{...}\n```` blocks (e.g. `**Tool calls:**\n\n**todo**\n```json...`)
+    let mut md_calls = Vec::new();
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut li = 0usize;
+    while li < lines.len() {
+        let ln = lines[li].trim();
+        let cand_name = ln
+            .strip_prefix("**")
+            .and_then(|s| s.strip_suffix("**"))
+            .or_else(|| ln.strip_prefix("### ").map(|s| s.trim_matches('`').trim_matches('*')))
+            .or_else(|| ln.strip_prefix("- `").and_then(|s| s.strip_suffix('`')))
+            .map(|s| s.trim().trim_end_matches(':').trim())
+            .unwrap_or("");
+        if is_allowed_fallback_tool(cand_name, known_tools) {
+            // Look ahead up to 2 lines for a fenced JSON block or `{...}` line.
+            let mut nj = li + 1;
+            while nj < lines.len() && lines[nj].trim().is_empty() {
+                nj += 1;
+            }
+            if nj < lines.len() {
+                let next_ln = lines[nj].trim();
+                if next_ln.starts_with("```") {
+                    let mut jbody = String::new();
+                    nj += 1;
+                    while nj < lines.len() && !lines[nj].trim().starts_with("```") {
+                        jbody.push_str(lines[nj]);
+                        jbody.push('\n');
+                        nj += 1;
+                    }
+                    if let Ok(jv @ json::Val::Obj(_)) = json::parse(jbody.trim()) {
+                        md_calls.push(ToolCall {
+                            id: format!("call_{}", md_calls.len() + 1),
+                            name: cand_name.to_string(),
+                            arguments: jv.to_json(),
+                        });
+                        li = nj + 1;
+                        continue;
+                    }
+                } else if next_ln.starts_with('{') {
+                    if let Ok(jv @ json::Val::Obj(_)) = json::parse(next_ln) {
+                        md_calls.push(ToolCall {
+                            id: format!("call_{}", md_calls.len() + 1),
+                            name: cand_name.to_string(),
+                            arguments: jv.to_json(),
+                        });
+                        li = nj + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        li += 1;
+    }
+    md_calls
 }
 
 fn parse_tool_call_body(body: &str, idx: usize) -> Option<ToolCall> {
     let id = format!("call_{}", idx + 1);
-    // 1. JSON format: {"name": "...", "arguments": {...}}
+    // 1. JSON format: {"name": "...", "arguments": {...}} or {"name": "...", "input": {...}}
     if body.starts_with('{') {
         if let Ok(v) = json::parse(body) {
-            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let name = v
+                .get("name")
+                .or_else(|| v.get("tool"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             if !name.is_empty() {
-                let args = match v.get("arguments") {
+                let args = match v.get("arguments").or_else(|| v.get("input")).or_else(|| v.get("args")) {
                     Some(json::Val::Str(s)) => s.clone(),
                     Some(other) => other.to_json(),
                     None => "{}".to_string(),
@@ -653,17 +974,29 @@ fn parse_tool_call_body(body: &str, idx: usize) -> Option<ToolCall> {
             if let Some(fe) = fbody.find("</function>") {
                 fbody = &fbody[..fe];
             }
+            let ftrimmed = fbody.trim();
+            if ftrimmed.starts_with('{') && !ftrimmed.contains("<parameter=") {
+                if let Ok(jv @ json::Val::Obj(_)) = json::parse(ftrimmed) {
+                    if !name.is_empty() {
+                        return Some(ToolCall { id, name, arguments: jv.to_json() });
+                    }
+                }
+            }
             let mut args = BTreeMap::new();
             while let Some(ppos) = fbody.find("<parameter=") {
                 let after_p = &fbody[ppos + "<parameter=".len()..];
                 let Some(pgt) = after_p.find('>') else { break };
                 let pkey = after_p[..pgt].trim().trim_matches('"').to_string();
                 let pval_raw = &after_p[pgt + 1..];
-                let Some(pe) = pval_raw.find("</parameter>") else { break };
-                let pval_s = pval_raw[..pe].trim();
+                let (pval_slice, rest_slice) = if let Some(pe) = pval_raw.find("</parameter>") {
+                    (&pval_raw[..pe], &pval_raw[pe + "</parameter>".len()..])
+                } else {
+                    (pval_raw, "")
+                };
+                let pval_s = pval_slice.trim();
                 let jv = json::parse(pval_s).unwrap_or_else(|_| json::Val::Str(pval_s.to_string()));
                 args.insert(pkey, jv);
-                fbody = &pval_raw[pe + "</parameter>".len()..];
+                fbody = rest_slice;
             }
             if !name.is_empty() {
                 return Some(ToolCall { id, name, arguments: json::Val::Obj(args).to_json() });
@@ -726,5 +1059,33 @@ mod tests {
         assert!(p_keep.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
         assert!(p_keep.contains("<think>old thought</think>"));
         assert!(p_keep.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
+
+    #[test]
+    fn rescue_surrogate_pairs_missing_think_close_json_array_and_markdown_tools() {
+        let parsed = json::parse(r#"{"msg":"rocket \uD83D\uDE80 ok"}"#).unwrap();
+        assert_eq!(parsed.get("msg").unwrap().as_str().unwrap(), "rocket 🚀 ok");
+
+        // Missing </think> before <tool_call> and unclosed trailing </tool_call>
+        let raw_trunc = "analyzing repo...\n<tool_call>\n<function=remote_exec>\n<parameter=argv>\n[\"git\",\"status\"]\n</parameter>";
+        let (r, c, tcs) = extract_reasoning_and_tools_with_known(raw_trunc, true, &[String::from("remote_exec")]);
+        assert_eq!(r, "analyzing repo...");
+        assert!(c.is_empty());
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "remote_exec");
+
+        // Anthropic-style JSON array fallback
+        let raw_anth = "need command</think>\n[{\"id\":\"toolu_01\",\"name\":\"bash\",\"input\":{\"command\":\"git rev-parse HEAD\"}}]";
+        let (_, _, tcs2) = extract_reasoning_and_tools_with_known(raw_anth, true, &[String::from("run_command")]);
+        assert_eq!(tcs2.len(), 1);
+        assert_eq!(tcs2[0].name, "bash");
+        assert!(tcs2[0].arguments.contains("git rev-parse HEAD"));
+
+        // Markdown `**Tool calls:**` fallback
+        let raw_md = "planning</think>\n**Tool calls:**\n\n**todo**\n```json\n{\"action\":\"set\",\"items\":[\"step 1\"]}\n```\n\n**note**\n```json\n{\"kind\":\"plan\",\"text\":\"check diff\"}\n```";
+        let (_, _, tcs3) = extract_reasoning_and_tools_with_known(raw_md, true, &[String::from("todo"), String::from("note")]);
+        assert_eq!(tcs3.len(), 2);
+        assert_eq!(tcs3[0].name, "todo");
+        assert_eq!(tcs3[1].name, "note");
     }
 }

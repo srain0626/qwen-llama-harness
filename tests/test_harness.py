@@ -2891,6 +2891,89 @@ class PublicHarnessTests(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_pure_rust_agent_harness_and_tool_rescue_and_pl2_gates(self):
+        # 1. Python tool-call rescues (Markdown, Anthropic input, bash/cat aliases)
+        md_calls = harness.parse_all_text_tool_calls(
+            "**Tool calls:**\n\n**todo**\n```json\n{\"action\":\"set\",\"items\":[\"check a.py\",\"final report\"]}\n```\n\n"
+            "**note**\n```json\n{\"kind\":\"plan\",\"text\":\"inspect and verify\"}\n```"
+        )
+        self.assertEqual(len(md_calls), 2)
+        self.assertEqual(md_calls[0][0], "todo")
+        self.assertEqual(md_calls[1][0], "note")
+
+        anth_calls = harness.parse_all_text_tool_calls(
+            '[{"id":"toolu_1","name":"bash","input":{"command":"git rev-parse HEAD"}}]'
+        )
+        self.assertEqual(anth_calls, [("bash", {"command": "git rev-parse HEAD"})])
+        mapped, margs = harness._resolve_tool_alias("bash", {"command": "echo hi"}, has_remote=False)
+        self.assertEqual(mapped, "run_command")
+        self.assertEqual(margs["command"], "echo hi")
+
+        # 2. Structured `ev: verify ... => ...` & anti-paper-filling real-tool gate
+        self.assertEqual(
+            harness.evidence_field_gaps("PL2 result a>b re=7\nhead:abc1234\nev:verify pytest -q => rc=0, 12 passed"),
+            [],
+        )
+        h2 = harness.Harness(dict(self.cfg))
+        try:
+            h2.call("todo", {"action": "set", "items": ["inspect target.py", "submit final result"]})
+            h2.call("todo", {"action": "done", "index": 0})
+            h2.call("note", {"kind": "plan", "text": "goal and steps"})
+            h2.call("note", {"kind": "evidence", "text": "target.py:1 VAL=1"})
+            h2.call("note", {"kind": "verify", "text": "checked target.py"})
+            h2.call("note", {"kind": "reflect", "text": "all good"})
+            h2.stats["gate_rejections"] = 1
+            draft = "done\nhead: n/a\nverify: read_file target.py => 1 line ok"
+            gaps_paper = harness.quality_gaps(h2, mode="strict", draft=draft)
+            self.assertTrue(any("no real inspection" in g for g in gaps_paper))
+            with open(os.path.join(self.tmp.name, "target.py"), "w", encoding="utf-8") as f:
+                f.write("VAL = 1\n")
+            h2.call("cat", {"file_path": "target.py"})
+            self.assertEqual(harness.quality_gaps(h2, mode="strict", draft=draft), [])
+            self.assertTrue(all(t["done"] for t in h2.todos))
+        finally:
+            h2.close()
+
+        # 3. Pure-Rust `ferrum agent` delegation via `run_rust_agent`
+        ferrum_bin = harness.ensure_ferrum_binary(self.h.state_dir, self.cfg, build=True)
+        if not ferrum_bin:
+            self.skipTest("ferrum binary not available")
+        responses = [
+            {"usage": {"prompt_tokens": 110, "completion_tokens": 35},
+             "choices": [{"finish_reason": "stop", "message": {
+                 "reasoning_content": "plan first",
+                 "content": "**Tool calls:**\n\n**todo**\n```json\n{\"action\":\"set\",\"items\":[\"edit target.py\",\"final report\"]}\n```\n\n**note**\n```json\n{\"kind\":\"plan\",\"text\":\"read and update target.py\"}\n```"
+             }}]},
+            {"usage": {"prompt_tokens": 160, "completion_tokens": 40},
+             "choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+                 {"id": "r1", "type": "function", "function": {"name": "cat", "arguments": "{\"file_path\":\"target.py\"}"}},
+                 {"id": "r2", "type": "function", "function": {"name": "edit_file", "arguments": "{\"path\":\"target.py\",\"old\":\"VAL = 1\",\"new\":\"VAL = 9\"}"}},
+                 {"id": "r3", "type": "function", "function": {"name": "note", "arguments": "{\"kind\":\"evidence\",\"text\":\"target.py:1 updated to 9\"}"}},
+                 {"id": "r4", "type": "function", "function": {"name": "note", "arguments": "{\"kind\":\"verify\",\"text\":\"verified target.py:1 VAL = 9\"}"}},
+                 {"id": "r5", "type": "function", "function": {"name": "note", "arguments": "{\"kind\":\"reflect\",\"text\":\"verified edge cases\"}"}},
+                 {"id": "r6", "type": "function", "function": {"name": "todo", "arguments": "{\"action\":\"done\",\"index\":0}"}},
+             ]}}]},
+            {"usage": {"prompt_tokens": 220, "completion_tokens": 30},
+             "choices": [{"finish_reason": "stop", "message": {
+                 "content": "Updated target.py to 9.\nhead: n/a\nev:verify read_file target.py => VAL = 9 (1 line ok)"
+             }}]},
+            {"usage": {"prompt_tokens": 190, "completion_tokens": 8},
+             "choices": [{"finish_reason": "stop", "message": {"content": "PASS"}}]},
+        ]
+        srv = MockLlamaServer(responses).start()
+        try:
+            rcfg = dict(self.cfg)
+            rcfg["api_base"] = srv.base_url
+            rcfg["quality"] = {"mode": "strict", "critic_rounds": 1}
+            ans, summary = harness.run_rust_agent("Update VAL to 9 in target.py", cfg=rcfg, task_id="rust-e2e-1")
+            self.assertIn("Updated target.py to 9.", ans)
+            self.assertEqual(summary.get("phase"), "completed")
+            self.assertEqual(summary.get("engine"), "ferrum-agent-rs")
+            with open(os.path.join(self.tmp.name, "target.py"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "VAL = 9\n")
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
