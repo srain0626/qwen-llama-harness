@@ -416,12 +416,22 @@ fn generate_for_prompt(
                 break;
             }
 
-            // Optional lossless N-gram speculative lookahead verification (also fallback for DraftMtp when n_nextn_layers == 0)
+            // Optional lossless speculative lookahead verification (true MTP nextn draft when present, else N-gram)
             logits = state.model.eval_tokens(&mut slot, &[next_id]);
+            let want_mtp = state.model.opts.spec_type == SpecType::DraftMtp && state.model.cfg.n_nextn_layers > 0;
             let use_ngram = state.model.opts.spec_type == SpecType::Ngram
                 || (state.model.opts.spec_type == SpecType::DraftMtp && state.model.cfg.n_nextn_layers == 0);
-            if use_ngram && state.model.opts.spec_draft_n_max > 0 {
-                let drafts = state.model.propose_ngram_drafts(&history, state.model.opts.spec_draft_n_max);
+            if (want_mtp || use_ngram) && state.model.opts.spec_draft_n_max > 0 {
+                let drafts = if want_mtp {
+                    let pos = slot.n_past.saturating_sub(1);
+                    state
+                        .model
+                        .draft_mtp_token(&mut slot, next_id, pos)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                } else {
+                    state.model.propose_ngram_drafts(&history, state.model.opts.spec_draft_n_max)
+                };
                 for &d_tok in &drafts {
                     if gen_ids.len() >= max_gen || slot.n_past >= slot.n_ctx {
                         break;

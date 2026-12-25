@@ -27,7 +27,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.1.0";
+pub const FERRUM_VERSION: &str = "0.2.0";
 
 fn print_help() {
     println!(
@@ -52,6 +52,7 @@ fn print_help() {
            --cpu-gpu-split F         Explicit GPU row/expert fraction in [0.0..1.0]\n\
            -ngl, --n-gpu-layers N    Number of layers eligible for GPU (default: 999)\n\
            --n-cpu-moe N             Keep MoE experts for first N layers on CPU (default: 0)\n\
+           --vram-reserve-mb N       VRAM headroom to leave free in MiB (default: 512)\n\
            -ot, --override-tensor S  Placement rule PATTERN=CPU|GPU (repeatable)\n\
            -np, --parallel N         Number of concurrent KV slots (default: 1)\n\
            -kvu, --kv-unified        Share unified KV pool across slots\n\
@@ -146,6 +147,7 @@ fn main() {
             "--cpu-gpu-split" => gpu_ratio = next(&mut i).parse().ok(),
             "-ngl" | "--n-gpu-layers" => opts.n_gpu_layers = next(&mut i).parse().unwrap_or(999),
             "--n-cpu-moe" => opts.n_cpu_moe = next(&mut i).parse().unwrap_or(0),
+            "--vram-reserve-mb" => opts.vram_reserve_mb = next(&mut i).parse().unwrap_or(512),
             "-ot" | "--override-tensor" => {
                 if let Some(r) = PlacementRule::parse(&next(&mut i)) {
                     opts.tensor_overrides.push(r);

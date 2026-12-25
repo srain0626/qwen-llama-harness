@@ -734,7 +734,7 @@ impl VulkanBackend {
         }
 
         let max_x = 65536usize;
-        let max_y = 65536usize;
+        let max_y = 262144usize;
         let x_buf = alloc_buffer(&api, device, &mem_props, max_x * 4, 0x80 /* STORAGE */, 0x06 /* HOST_VISIBLE|COHERENT */)?;
         let y_buf = alloc_buffer(&api, device, &mem_props, max_y * 4, 0x80 /* STORAGE */, 0x06 /* HOST_VISIBLE|COHERENT */)?;
         if x_buf.mapped.is_null() || y_buf.mapped.is_null() {

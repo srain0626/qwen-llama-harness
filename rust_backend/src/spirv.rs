@@ -568,15 +568,22 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
         GgmlType::Q8_0 => {
             let c32 = c.const_u32(32);
             let c34 = c.const_u32(34);
+            let c3 = c.const_u32(3);
+            let c16 = c.const_u32(16);
             let nb = c.udiv(cols, c32);
             let base = c.iadd(w_off_bytes, c.imul(row, c.imul(nb, c34)));
-            c.loop_for(lid, nb, c.c_ls, |c, bi| {
+            // 4 threads per 32-elem block (j0 = sub * 8, 8 elements per thread)
+            let sub = c.band(lid, c3);
+            let bi_start = c.shr(lid, c.c2_u);
+            let j0 = c.shl(sub, c.const_u32(3));
+            let j_end = c.iadd(j0, c.c8_u);
+            c.loop_for(bi_start, nb, c16, |c, bi| {
                 let blk = c.iadd(base, c.imul(bi, c34));
                 let d = c.unpack_f16(c.load_w_u16(blk));
                 let qbase = c.iadd(blk, c.c2_u);
                 let xbase = c.imul(bi, c32);
                 let bacc = c.fn_var_f32(c.c0_f);
-                c.loop_for(c.c0_u, c32, c.c1_u, |c, j| {
+                c.loop_for(j0, j_end, c.c1_u, |c, j| {
                     let qf = c.i8_to_f(c.load_w_byte(c.iadd(qbase, j)));
                     let xv = c.load_x(c.iadd(xbase, j));
                     let p = c.fadd(c.load_f(bacc), c.fmul(qf, xv));
@@ -590,6 +597,8 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
             let c32 = c.const_u32(32);
             let c18 = c.const_u32(18);
             let c15 = c.const_u32(15);
+            let c3 = c.const_u32(3);
+            let c16 = c.const_u32(16);
             let c8_f = c.const_f32(8.0);
             let is_nl = qtype == GgmlType::IQ4NL;
             let lut_var = if is_nl {
@@ -612,13 +621,18 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
             };
             let nb = c.udiv(cols, c32);
             let base = c.iadd(w_off_bytes, c.imul(row, c.imul(nb, c18)));
-            c.loop_for(lid, nb, c.c_ls, |c, bi| {
+            // 4 threads per 32-elem block (j0 = sub * 4, 4 packed bytes = 8 weights per thread)
+            let sub = c.band(lid, c3);
+            let bi_start = c.shr(lid, c.c2_u);
+            let j0 = c.shl(sub, c.c2_u);
+            let j_end = c.iadd(j0, c.c4_u);
+            c.loop_for(bi_start, nb, c16, |c, bi| {
                 let blk = c.iadd(base, c.imul(bi, c18));
                 let d = c.unpack_f16(c.load_w_u16(blk));
                 let qbase = c.iadd(blk, c.c2_u);
                 let xbase = c.imul(bi, c32);
                 let bacc = c.fn_var_f32(c.c0_f);
-                c.loop_for(c.c0_u, c.c16_u, c.c1_u, |c, j| {
+                c.loop_for(j0, j_end, c.c1_u, |c, j| {
                     let byte = c.load_w_byte(c.iadd(qbase, j));
                     let lo_n = c.band(byte, c15);
                     let hi_n = c.shr(byte, c.c4_u);
@@ -672,6 +686,8 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
             let c32 = c.const_u32(32);
             let c15 = c.const_u32(15);
             let c3 = c.const_u32(3);
+            let c24 = c.const_u32(24);
+            let c255 = c.const_u32(0xff);
             let c32_f = c.const_f32(32.0);
             let t_arr = c.id();
             c.et(OP_TYPE_ARRAY, &[t_arr, c.t_f32, c.c16_u]);
@@ -688,36 +704,44 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
             }
             let nb = c.udiv(cols, c256);
             let base = c.iadd(w_off_bytes, c.imul(row, c.imul(nb, c136)));
-            c.loop_for(lid, nb, c.c_ls, |c, bi| {
+            // 16 threads per 256-elem superblock; IQ4_XS is 4-byte aligned so load 2 u32 words (8 packed bytes)
+            let sub = c.band(lid, c15);
+            let bi_start = c.shr(lid, c.c4_u);
+            let ib = c.shr(sub, c.c1_u);
+            let j0 = c.shl(c.band(sub, c.c1_u), c.const_u32(3));
+            let shifts = [c.c0_u, c.c8_u, c.c16_u, c24];
+            c.loop_for(bi_start, nb, c.c4_u, |c, bi| {
                 let blk = c.iadd(base, c.imul(bi, c136));
                 let d = c.unpack_f16(c.load_w_u16(blk));
                 let sh = c.load_w_u16(c.iadd(blk, c.c2_u));
                 let sl_base = c.iadd(blk, c.c4_u);
-                let qs_base = c.iadd(blk, c.c8_u);
-                let x_blk = c.imul(bi, c256);
-                c.loop_for(c.c0_u, c.c8_u, c.c1_u, |c, ib| {
-                    let sl_b = c.load_w_byte(c.iadd(sl_base, c.shr(ib, c.c1_u)));
-                    let lo_ls = c.band(c.shr(sl_b, c.imul(c.band(ib, c.c1_u), c.c4_u)), c15);
-                    let hi_ls = c.shl(c.band(c.shr(sh, c.shl(ib, c.c1_u)), c3), c.c4_u);
-                    let ls = c.bor(lo_ls, hi_ls);
-                    let dl = c.fmul(d, c.fsub(c.u2f(ls), c32_f));
-                    let q_ib = c.iadd(qs_base, c.imul(ib, c.c16_u));
-                    let x_ib = c.iadd(x_blk, c.imul(ib, c32));
-                    let bacc = c.fn_var_f32(c.c0_f);
-                    c.loop_for(c.c0_u, c.c16_u, c.c1_u, |c, j| {
-                        let byte = c.load_w_byte(c.iadd(q_ib, j));
+                let sl_b = c.load_w_byte(c.iadd(sl_base, c.shr(ib, c.c1_u)));
+                let lo_ls = c.band(c.shr(sl_b, c.imul(c.band(ib, c.c1_u), c.c4_u)), c15);
+                let hi_ls = c.shl(c.band(c.shr(sh, c.shl(ib, c.c1_u)), c3), c.c4_u);
+                let ls = c.bor(lo_ls, hi_ls);
+                let dl = c.fmul(d, c.fsub(c.u2f(ls), c32_f));
+                let q_addr = c.iadd(c.iadd(blk, c.c8_u), c.iadd(c.imul(ib, c.c16_u), j0));
+                let q_wi = c.shr(q_addr, c.c2_u);
+                let x_ib = c.iadd(c.imul(bi, c256), c.iadd(c.imul(ib, c32), j0));
+                let bacc = c.fn_var_f32(c.c0_f);
+                for wi in 0..2u32 {
+                    let word = c.load_w_word(if wi == 0 { q_wi } else { c.iadd(q_wi, c.c1_u) });
+                    let base_j = c.const_u32(wi * 4);
+                    for (bi_idx, &sh_c) in shifts.iter().enumerate() {
+                        let byte = c.band(if bi_idx == 0 { word } else { c.shr(word, sh_c) }, c255);
                         let p0 = c.id();
                         c.eb(OP_ACCESS_CHAIN, &[c.t_ptr_f32_fn, p0, lut_var, c.band(byte, c15)]);
                         let p1 = c.id();
                         c.eb(OP_ACCESS_CHAIN, &[c.t_ptr_f32_fn, p1, lut_var, c.shr(byte, c.c4_u)]);
-                        let x0 = c.load_x(c.iadd(x_ib, j));
-                        let x1 = c.load_x(c.iadd(x_ib, c.iadd(j, c.c16_u)));
+                        let jj = c.iadd(base_j, c.const_u32(bi_idx as u32));
+                        let x0 = c.load_x(c.iadd(x_ib, jj));
+                        let x1 = c.load_x(c.iadd(x_ib, c.iadd(jj, c.c16_u)));
                         let nv = c.fadd(c.load_f(bacc), c.fadd(c.fmul(c.load_f(p0), x0), c.fmul(c.load_f(p1), x1)));
                         c.eb(OP_STORE, &[bacc, nv]);
-                    });
-                    let tot = c.fadd(c.load_f(acc), c.fmul(dl, c.load_f(bacc)));
-                    c.eb(OP_STORE, &[acc, tot]);
-                });
+                    }
+                }
+                let tot = c.fadd(c.load_f(acc), c.fmul(dl, c.load_f(bacc)));
+                c.eb(OP_STORE, &[acc, tot]);
             });
         }
         GgmlType::Q4K | GgmlType::Q5K => {
@@ -731,7 +755,17 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
             let c6 = c.const_u32(6);
             let nb = c.udiv(cols, c256);
             let base = c.iadd(w_off_bytes, c.imul(row, c.imul(nb, b_sz)));
-            c.loop_for(lid, nb, c.c_ls, |c, bi| {
+            // 16 threads per 256-elem superblock (j = sub >> 2 in 0..3, l0 = (sub & 3) * 8)
+            let sub = c.band(lid, c15);
+            let bi_start = c.shr(lid, c.c4_u);
+            let j = c.shr(sub, c.c2_u);
+            let l0 = c.shl(c.band(sub, c.const_u32(3)), c.const_u32(3));
+            let l_end = c.iadd(l0, c.c8_u);
+            let is0 = c.shl(j, c.c1_u);
+            let is1 = c.iadd(is0, c.c1_u);
+            let u1 = c.shl(c.c1_u, is0);
+            let u2 = c.shl(c.c1_u, is1);
+            c.loop_for(bi_start, nb, c.c4_u, |c, bi| {
                 let blk = c.iadd(base, c.imul(bi, b_sz));
                 let d = c.unpack_f16(c.load_w_u16(blk));
                 let dmin = c.unpack_f16(c.load_w_u16(c.iadd(blk, c.c2_u)));
@@ -739,69 +773,63 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
                 let qh_base = c.iadd(blk, c.c16_u);
                 let qs_base = c.iadd(blk, c.const_u32(if is_q5 { 48 } else { 16 }));
                 let x_blk = c.imul(bi, c256);
-                c.loop_for(c.c0_u, c.c4_u, c.c1_u, |c, j| {
-                    let is0 = c.shl(j, c.c1_u);
-                    let is1 = c.iadd(is0, c.c1_u);
-                    let cond_lt = c.id();
-                    c.eb(OP_ULESS_THAN, &[c.t_bool, cond_lt, is0, c.c4_u]);
-                    let lt_lbl = c.id();
-                    let ge_lbl = c.id();
-                    let mg_lbl = c.id();
-                    let sc0_v = c.fn_var_u32(c.c0_u);
-                    let mn0_v = c.fn_var_u32(c.c0_u);
-                    let sc1_v = c.fn_var_u32(c.c0_u);
-                    let mn1_v = c.fn_var_u32(c.c0_u);
-                    c.eb(OP_SELECTION_MERGE, &[mg_lbl, 0]);
-                    c.eb(OP_BRANCH_CONDITIONAL, &[cond_lt, lt_lbl, ge_lbl]);
-                    c.eb(OP_LABEL, &[lt_lbl]);
-                    let v0 = c.band(c.load_w_byte(c.iadd(sc_base, is0)), c63);
-                    let v1 = c.band(c.load_w_byte(c.iadd(sc_base, c.iadd(is0, c.c4_u))), c63);
-                    let v2 = c.band(c.load_w_byte(c.iadd(sc_base, is1)), c63);
-                    let v3 = c.band(c.load_w_byte(c.iadd(sc_base, c.iadd(is1, c.c4_u))), c63);
-                    c.eb(OP_STORE, &[sc0_v, v0]);
-                    c.eb(OP_STORE, &[mn0_v, v1]);
-                    c.eb(OP_STORE, &[sc1_v, v2]);
-                    c.eb(OP_STORE, &[mn1_v, v3]);
-                    c.eb(OP_BRANCH, &[mg_lbl]);
-                    c.eb(OP_LABEL, &[ge_lbl]);
-                    for (idx_s, sv, mv) in [(is0, sc0_v, mn0_v), (is1, sc1_v, mn1_v)] {
-                        let q_p4 = c.load_w_byte(c.iadd(sc_base, c.iadd(idx_s, c.c4_u)));
-                        let q_m4 = c.load_w_byte(c.iadd(sc_base, c.isub(idx_s, c.c4_u)));
-                        let q_0 = c.load_w_byte(c.iadd(sc_base, idx_s));
-                        let sc_x = c.bor(c.band(q_p4, c15), c.shl(c.shr(q_m4, c6), c.c4_u));
-                        let mn_x = c.bor(c.shr(q_p4, c.c4_u), c.shl(c.shr(q_0, c6), c.c4_u));
-                        c.eb(OP_STORE, &[sv, sc_x]);
-                        c.eb(OP_STORE, &[mv, mn_x]);
-                    }
-                    c.eb(OP_BRANCH, &[mg_lbl]);
-                    c.eb(OP_LABEL, &[mg_lbl]);
+                let cond_lt = c.id();
+                c.eb(OP_ULESS_THAN, &[c.t_bool, cond_lt, is0, c.c4_u]);
+                let lt_lbl = c.id();
+                let ge_lbl = c.id();
+                let mg_lbl = c.id();
+                let sc0_v = c.fn_var_u32(c.c0_u);
+                let mn0_v = c.fn_var_u32(c.c0_u);
+                let sc1_v = c.fn_var_u32(c.c0_u);
+                let mn1_v = c.fn_var_u32(c.c0_u);
+                c.eb(OP_SELECTION_MERGE, &[mg_lbl, 0]);
+                c.eb(OP_BRANCH_CONDITIONAL, &[cond_lt, lt_lbl, ge_lbl]);
+                c.eb(OP_LABEL, &[lt_lbl]);
+                let v0 = c.band(c.load_w_byte(c.iadd(sc_base, is0)), c63);
+                let v1 = c.band(c.load_w_byte(c.iadd(sc_base, c.iadd(is0, c.c4_u))), c63);
+                let v2 = c.band(c.load_w_byte(c.iadd(sc_base, is1)), c63);
+                let v3 = c.band(c.load_w_byte(c.iadd(sc_base, c.iadd(is1, c.c4_u))), c63);
+                c.eb(OP_STORE, &[sc0_v, v0]);
+                c.eb(OP_STORE, &[mn0_v, v1]);
+                c.eb(OP_STORE, &[sc1_v, v2]);
+                c.eb(OP_STORE, &[mn1_v, v3]);
+                c.eb(OP_BRANCH, &[mg_lbl]);
+                c.eb(OP_LABEL, &[ge_lbl]);
+                for (idx_s, sv, mv) in [(is0, sc0_v, mn0_v), (is1, sc1_v, mn1_v)] {
+                    let q_p4 = c.load_w_byte(c.iadd(sc_base, c.iadd(idx_s, c.c4_u)));
+                    let q_m4 = c.load_w_byte(c.iadd(sc_base, c.isub(idx_s, c.c4_u)));
+                    let q_0 = c.load_w_byte(c.iadd(sc_base, idx_s));
+                    let sc_x = c.bor(c.band(q_p4, c15), c.shl(c.shr(q_m4, c6), c.c4_u));
+                    let mn_x = c.bor(c.shr(q_p4, c.c4_u), c.shl(c.shr(q_0, c6), c.c4_u));
+                    c.eb(OP_STORE, &[sv, sc_x]);
+                    c.eb(OP_STORE, &[mv, mn_x]);
+                }
+                c.eb(OP_BRANCH, &[mg_lbl]);
+                c.eb(OP_LABEL, &[mg_lbl]);
 
-                    let d1 = c.fmul(d, c.u2f(c.load_u(sc0_v)));
-                    let mm1 = c.fmul(dmin, c.u2f(c.load_u(mn0_v)));
-                    let d2 = c.fmul(d, c.u2f(c.load_u(sc1_v)));
-                    let mm2 = c.fmul(dmin, c.u2f(c.load_u(mn1_v)));
-                    let u1 = c.shl(c.c1_u, is0);
-                    let u2 = c.shl(c.c1_u, is1);
-                    let q_chunk = c.iadd(qs_base, c.imul(j, c32));
-                    let x_chunk = c.iadd(x_blk, c.imul(j, c64));
-                    c.loop_for(c.c0_u, c32, c.c1_u, |c, l| {
-                        let byte = c.load_w_byte(c.iadd(q_chunk, l));
-                        let mut q1 = c.band(byte, c15);
-                        let mut q2 = c.shr(byte, c.c4_u);
-                        if is_q5 {
-                            let hbyte = c.load_w_byte(c.iadd(qh_base, l));
-                            let b1 = c.shr(c.band(hbyte, u1), is0);
-                            let b2 = c.shr(c.band(hbyte, u2), is1);
-                            q1 = c.iadd(q1, c.shl(b1, c.c4_u));
-                            q2 = c.iadd(q2, c.shl(b2, c.c4_u));
-                        }
-                        let w1 = c.fsub(c.fmul(d1, c.u2f(q1)), mm1);
-                        let w2 = c.fsub(c.fmul(d2, c.u2f(q2)), mm2);
-                        let x1 = c.load_x(c.iadd(x_chunk, l));
-                        let x2 = c.load_x(c.iadd(x_chunk, c.iadd(l, c32)));
-                        let nv = c.fadd(c.load_f(acc), c.fadd(c.fmul(w1, x1), c.fmul(w2, x2)));
-                        c.eb(OP_STORE, &[acc, nv]);
-                    });
+                let d1 = c.fmul(d, c.u2f(c.load_u(sc0_v)));
+                let mm1 = c.fmul(dmin, c.u2f(c.load_u(mn0_v)));
+                let d2 = c.fmul(d, c.u2f(c.load_u(sc1_v)));
+                let mm2 = c.fmul(dmin, c.u2f(c.load_u(mn1_v)));
+                let q_chunk = c.iadd(qs_base, c.imul(j, c32));
+                let x_chunk = c.iadd(x_blk, c.imul(j, c64));
+                c.loop_for(l0, l_end, c.c1_u, |c, l| {
+                    let byte = c.load_w_byte(c.iadd(q_chunk, l));
+                    let mut q1 = c.band(byte, c15);
+                    let mut q2 = c.shr(byte, c.c4_u);
+                    if is_q5 {
+                        let hbyte = c.load_w_byte(c.iadd(qh_base, l));
+                        let b1 = c.shr(c.band(hbyte, u1), is0);
+                        let b2 = c.shr(c.band(hbyte, u2), is1);
+                        q1 = c.iadd(q1, c.shl(b1, c.c4_u));
+                        q2 = c.iadd(q2, c.shl(b2, c.c4_u));
+                    }
+                    let w1 = c.fsub(c.fmul(d1, c.u2f(q1)), mm1);
+                    let w2 = c.fsub(c.fmul(d2, c.u2f(q2)), mm2);
+                    let x1 = c.load_x(c.iadd(x_chunk, l));
+                    let x2 = c.load_x(c.iadd(x_chunk, c.iadd(l, c32)));
+                    let nv = c.fadd(c.load_f(acc), c.fadd(c.fmul(w1, x1), c.fmul(w2, x2)));
+                    c.eb(OP_STORE, &[acc, nv]);
                 });
             });
         }
@@ -820,39 +848,38 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
             let c32_f = c.const_f32(32.0);
             let nb = c.udiv(cols, c256);
             let base = c.iadd(w_off_bytes, c.imul(row, c.imul(nb, c210)));
-            c.loop_for(lid, nb, c.c_ls, |c, bi| {
+            // 16 threads per 256-elem superblock (half = sub >> 3, l0 = (sub & 7) * 4)
+            let sub = c.band(lid, c15);
+            let bi_start = c.shr(lid, c.c4_u);
+            let half = c.shr(sub, c.const_u32(3));
+            let l0 = c.shl(c.band(sub, c.const_u32(7)), c.c2_u);
+            let l_end = c.iadd(l0, c.c4_u);
+            let is = c.shr(l0, c.c4_u);
+            c.loop_for(bi_start, nb, c.c4_u, |c, bi| {
                 let blk = c.iadd(base, c.imul(bi, c210));
-                let ql_base = blk;
-                let qh_base = c.iadd(blk, c128);
-                let sc_base = c.iadd(blk, c192);
+                let ql_h = c.iadd(blk, c.imul(half, c64));
+                let qh_h = c.iadd(c.iadd(blk, c128), c.imul(half, c32));
+                let sc_h = c.iadd(c.iadd(blk, c192), c.imul(half, c.c8_u));
                 let d = c.unpack_f16(c.load_w_u16(c.iadd(blk, c208)));
-                let x_blk = c.imul(bi, c256);
-                c.loop_for(c.c0_u, c.c2_u, c.c1_u, |c, half| {
-                    let ql_h = c.iadd(ql_base, c.imul(half, c64));
-                    let qh_h = c.iadd(qh_base, c.imul(half, c32));
-                    let sc_h = c.iadd(sc_base, c.imul(half, c.c8_u));
-                    let x_h = c.iadd(x_blk, c.imul(half, c128));
-                    c.loop_for(c.c0_u, c32, c.c1_u, |c, l| {
-                        let is = c.shr(l, c.c4_u);
-                        let ql0 = c.load_w_byte(c.iadd(ql_h, l));
-                        let ql1 = c.load_w_byte(c.iadd(ql_h, c.iadd(l, c32)));
-                        let qh0 = c.load_w_byte(c.iadd(qh_h, l));
-                        let q1 = c.fsub(c.u2f(c.bor(c.band(ql0, c15), c.shl(c.band(qh0, c3), c.c4_u))), c32_f);
-                        let q2 = c.fsub(c.u2f(c.bor(c.band(ql1, c15), c.shl(c.band(c.shr(qh0, c.c2_u), c3), c.c4_u))), c32_f);
-                        let q3 = c.fsub(c.u2f(c.bor(c.shr(ql0, c.c4_u), c.shl(c.band(c.shr(qh0, c.c4_u), c3), c.c4_u))), c32_f);
-                        let q4 = c.fsub(c.u2f(c.bor(c.shr(ql1, c.c4_u), c.shl(c.band(c.shr(qh0, c6), c3), c.c4_u))), c32_f);
-                        let s0 = c.i8_to_f(c.load_w_byte(c.iadd(sc_h, is)));
-                        let s1 = c.i8_to_f(c.load_w_byte(c.iadd(sc_h, c.iadd(is, c.c2_u))));
-                        let s2 = c.i8_to_f(c.load_w_byte(c.iadd(sc_h, c.iadd(is, c.c4_u))));
-                        let s3 = c.i8_to_f(c.load_w_byte(c.iadd(sc_h, c.iadd(is, c6))));
-                        let p0 = c.fmul(c.fmul(s0, q1), c.load_x(c.iadd(x_h, l)));
-                        let p1 = c.fmul(c.fmul(s1, q2), c.load_x(c.iadd(x_h, c.iadd(l, c32))));
-                        let p2 = c.fmul(c.fmul(s2, q3), c.load_x(c.iadd(x_h, c.iadd(l, c64))));
-                        let p3 = c.fmul(c.fmul(s3, q4), c.load_x(c.iadd(x_h, c.iadd(l, c96))));
-                        let sum4 = c.fadd(c.fadd(p0, p1), c.fadd(p2, p3));
-                        let nv = c.fadd(c.load_f(acc), c.fmul(d, sum4));
-                        c.eb(OP_STORE, &[acc, nv]);
-                    });
+                let x_h = c.iadd(c.imul(bi, c256), c.imul(half, c128));
+                let s0 = c.fmul(d, c.i8_to_f(c.load_w_byte(c.iadd(sc_h, is))));
+                let s1 = c.fmul(d, c.i8_to_f(c.load_w_byte(c.iadd(sc_h, c.iadd(is, c.c2_u)))));
+                let s2 = c.fmul(d, c.i8_to_f(c.load_w_byte(c.iadd(sc_h, c.iadd(is, c.c4_u)))));
+                let s3 = c.fmul(d, c.i8_to_f(c.load_w_byte(c.iadd(sc_h, c.iadd(is, c6)))));
+                c.loop_for(l0, l_end, c.c1_u, |c, l| {
+                    let ql0 = c.load_w_byte(c.iadd(ql_h, l));
+                    let ql1 = c.load_w_byte(c.iadd(ql_h, c.iadd(l, c32)));
+                    let qh0 = c.load_w_byte(c.iadd(qh_h, l));
+                    let q1 = c.fsub(c.u2f(c.bor(c.band(ql0, c15), c.shl(c.band(qh0, c3), c.c4_u))), c32_f);
+                    let q2 = c.fsub(c.u2f(c.bor(c.band(ql1, c15), c.shl(c.band(c.shr(qh0, c.c2_u), c3), c.c4_u))), c32_f);
+                    let q3 = c.fsub(c.u2f(c.bor(c.shr(ql0, c.c4_u), c.shl(c.band(c.shr(qh0, c.c4_u), c3), c.c4_u))), c32_f);
+                    let q4 = c.fsub(c.u2f(c.bor(c.shr(ql1, c.c4_u), c.shl(c.band(c.shr(qh0, c6), c3), c.c4_u))), c32_f);
+                    let p0 = c.fmul(c.fmul(s0, q1), c.load_x(c.iadd(x_h, l)));
+                    let p1 = c.fmul(c.fmul(s1, q2), c.load_x(c.iadd(x_h, c.iadd(l, c32))));
+                    let p2 = c.fmul(c.fmul(s2, q3), c.load_x(c.iadd(x_h, c.iadd(l, c64))));
+                    let p3 = c.fmul(c.fmul(s3, q4), c.load_x(c.iadd(x_h, c.iadd(l, c96))));
+                    let nv = c.fadd(c.load_f(acc), c.fadd(c.fadd(p0, p1), c.fadd(p2, p3)));
+                    c.eb(OP_STORE, &[acc, nv]);
                 });
             });
         }

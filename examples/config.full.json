@@ -26,7 +26,7 @@
   "allow_all_commands": true,
   "extra_allowed_commands": [],
   "extra_git_subcommands": [],
-  "commit_trailer": "Agent: qwen-llama-harness/3.12.0\nVerified-By: harness tool run",
+  "commit_trailer": "Agent: qwen-llama-harness/3.13.0\nVerified-By: harness tool run",
   "system_prompt_append": "",
   "state_dir": ".qwen-harness",
   "status_file": "",

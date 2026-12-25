@@ -355,6 +355,15 @@ pub fn gated_delta_net_step(
         let m = &mut state[hv * head_dim * head_dim..(hv + 1) * head_dim * head_dim];
         let decay = g[hv].exp();
         let bv = beta[hv];
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            unsafe {
+                gated_delta_net_head_avx2(m, kh, qh, vh, decay, bv, scale, head_dim, &mut delta, &mut out[hv * head_dim..(hv + 1) * head_dim]);
+            }
+            continue;
+        }
         for x in m.iter_mut() {
             *x *= decay;
         }
@@ -382,6 +391,92 @@ pub fn gated_delta_net_step(
             }
             oh[j] = dot * scale;
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gated_delta_net_head_avx2(
+    m: &mut [f32],
+    kh: &[f32],
+    qh: &[f32],
+    vh: &[f32],
+    decay: f32,
+    bv: f32,
+    scale: f32,
+    head_dim: usize,
+    delta: &mut [f32],
+    oh: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let hsum = |v: __m256| -> f32 {
+        let hi = _mm256_extractf128_ps(v, 1);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s, _mm_movehdup_ps(s));
+        _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2)))
+    };
+    let vdec = _mm256_set1_ps(decay);
+    let mut idx = 0usize;
+    let total = head_dim * head_dim;
+    while idx + 8 <= total {
+        let p = m.as_mut_ptr().add(idx);
+        _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), vdec));
+        idx += 8;
+    }
+    while idx < total {
+        m[idx] *= decay;
+        idx += 1;
+    }
+    for j in 0..head_dim {
+        let row = m.as_ptr().add(j * head_dim);
+        let kp = kh.as_ptr();
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= head_dim {
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(i)), _mm256_loadu_ps(kp.add(i)), acc);
+            i += 8;
+        }
+        let mut dot = hsum(acc);
+        while i < head_dim {
+            dot += *row.add(i) * *kp.add(i);
+            i += 1;
+        }
+        delta[j] = (vh[j] - dot) * bv;
+    }
+    for j in 0..head_dim {
+        let row = m.as_mut_ptr().add(j * head_dim);
+        let kp = kh.as_ptr();
+        let dj = delta[j];
+        let vdj = _mm256_set1_ps(dj);
+        let mut i = 0usize;
+        while i + 8 <= head_dim {
+            let rv = _mm256_loadu_ps(row.add(i));
+            let kv = _mm256_loadu_ps(kp.add(i));
+            _mm256_storeu_ps(row.add(i), _mm256_fmadd_ps(vdj, kv, rv));
+            i += 8;
+        }
+        while i < head_dim {
+            *row.add(i) += dj * *kp.add(i);
+            i += 1;
+        }
+    }
+    for j in 0..head_dim {
+        let row = m.as_ptr().add(j * head_dim);
+        let qp = qh.as_ptr();
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= head_dim {
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(row.add(i)), _mm256_loadu_ps(qp.add(i)), acc);
+            i += 8;
+        }
+        let mut dot = hsum(acc);
+        while i < head_dim {
+            dot += *row.add(i) * *qp.add(i);
+            i += 1;
+        }
+        oh[j] = dot * scale;
     }
 }
 

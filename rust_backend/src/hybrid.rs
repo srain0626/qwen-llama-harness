@@ -62,6 +62,13 @@ impl GpuBackend {
         }
     }
 
+    pub fn free_vram(&self) -> u64 {
+        match self {
+            Self::Rocm(r) => r.free_vram(),
+            Self::Vulkan(v) => v.info.total_vram,
+        }
+    }
+
     pub fn upload(&self, bytes: &[u8]) -> Result<GpuBuffer, String> {
         match self {
             Self::Rocm(r) => r.upload_buffer(bytes).map(GpuBuffer::Rocm),
@@ -145,13 +152,25 @@ impl HybridEngine {
                 .map_err(|e| eprintln!("ferrum: Vulkan init skipped: {}", e))
                 .ok(),
             BackendChoice::Auto => {
-                // Prefer ROCm if present & usable, then Vulkan, then CPU.
-                if let Ok(r) = RocmBackend::new(device_idx.unwrap_or(0) as i32) {
-                    Some(GpuBackend::Rocm(r))
-                } else if let Ok(v) = VulkanBackend::new(device_idx) {
-                    Some(GpuBackend::Vulkan(v))
-                } else {
-                    None
+                // Probe both ROCm & Vulkan when present and keep whichever measures faster on IQ4_XS!
+                let r_opt = RocmBackend::new(device_idx.unwrap_or(0) as i32).ok();
+                let v_opt = VulkanBackend::new(device_idx).ok();
+                match (r_opt, v_opt) {
+                    (Some(r), Some(v)) => {
+                        let r_gb = r.benchmark_gbps(GgmlType::IQ4XS, 1024, 4096, 5).unwrap_or(0.0);
+                        let v_gb = v.benchmark_gbps(GgmlType::IQ4XS, 1024, 4096, 5).unwrap_or(0.0);
+                        eprintln!("ferrum: auto-backend shootout IQ4_XS 1024x4096 -> ROCm={:.2} GB/s, Vulkan={:.2} GB/s", r_gb, v_gb);
+                        if v_gb > r_gb {
+                            drop(r);
+                            Some(GpuBackend::Vulkan(v))
+                        } else {
+                            drop(v);
+                            Some(GpuBackend::Rocm(r))
+                        }
+                    }
+                    (Some(r), None) => Some(GpuBackend::Rocm(r)),
+                    (None, Some(v)) => Some(GpuBackend::Vulkan(v)),
+                    (None, None) => None,
                 }
             }
         };

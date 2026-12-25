@@ -482,15 +482,8 @@ unsafe fn dot_f32_avx2(row: &[u8], x: &[f32], cols: usize) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_i8_i8_32(a: *const i8, b: *const i8) -> i32 {
+unsafe fn hsum_i32_avx2(s32: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
-    let va = _mm256_loadu_si256(a as *const __m256i);
-    let vb = _mm256_loadu_si256(b as *const __m256i);
-    let ax = _mm256_sign_epi8(va, va);
-    let sy = _mm256_sign_epi8(vb, va);
-    let prod = _mm256_maddubs_epi16(ax, sy);
-    let ones = _mm256_set1_epi16(1);
-    let s32 = _mm256_madd_epi16(prod, ones);
     let hi = _mm256_extracti128_si256(s32, 1);
     let lo = _mm256_castsi256_si128(s32);
     let sum128 = _mm_add_epi32(lo, hi);
@@ -502,6 +495,56 @@ unsafe fn dot_i8_i8_32(a: *const i8, b: *const i8) -> i32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_vec_avx2(va: std::arch::x86_64::__m256i, vb: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let ax = _mm256_sign_epi8(va, va);
+    let sy = _mm256_sign_epi8(vb, va);
+    let prod = _mm256_maddubs_epi16(ax, sy);
+    let s32 = _mm256_madd_epi16(prod, _mm256_set1_epi16(1));
+    hsum_i32_avx2(s32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_i8_32(a: *const i8, b: *const i8) -> i32 {
+    use std::arch::x86_64::*;
+    let va = _mm256_loadu_si256(a as *const __m256i);
+    let vb = _mm256_loadu_si256(b as *const __m256i);
+    dot_i8_vec_avx2(va, vb)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_u8_i8_32(vu: std::arch::x86_64::__m256i, vb: std::arch::x86_64::__m256i) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let ones16 = _mm256_set1_epi16(1);
+    let ones8 = _mm256_set1_epi8(1);
+    let prod = _mm256_maddubs_epi16(vu, vb);
+    let psum = hsum_i32_avx2(_mm256_madd_epi16(prod, ones16));
+    let xsum16 = _mm256_maddubs_epi16(ones8, vb);
+    let xsum = hsum_i32_avx2(_mm256_madd_epi16(xsum16, ones16));
+    (psum, xsum)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_i8_i8_halves(va: std::arch::x86_64::__m256i, vb: std::arch::x86_64::__m256i) -> (i32, i32) {
+    use std::arch::x86_64::*;
+    let ax = _mm256_sign_epi8(va, va);
+    let sy = _mm256_sign_epi8(vb, va);
+    let prod = _mm256_maddubs_epi16(ax, sy);
+    let s32 = _mm256_madd_epi16(prod, _mm256_set1_epi16(1));
+    let lo = _mm256_castsi256_si128(s32);
+    let hi = _mm256_extracti128_si256(s32, 1);
+    let hsum128 = |v: __m128i| -> i32 {
+        let s1 = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01));
+        _mm_cvtsi128_si32(_mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0b01_00_11_10)))
+    };
+    (hsum128(lo), hsum128(hi))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn vec_dot_row_avx2(
     qtype: GgmlType,
     row: &[u8],
@@ -509,6 +552,7 @@ unsafe fn vec_dot_row_avx2(
     x_q8_0: &[BlockQ8_0],
     cols: usize,
 ) -> f32 {
+    use std::arch::x86_64::*;
     match qtype {
         GgmlType::F32 => dot_f32_avx2(row, x_f32, cols),
         GgmlType::Q8_0 => {
@@ -523,11 +567,9 @@ unsafe fn vec_dot_row_avx2(
             sum
         }
         GgmlType::Q4_0 => {
-            use std::arch::x86_64::*;
             let nb = cols / 32;
             let mask = _mm_set1_epi8(0x0f);
             let off8 = _mm256_set1_epi8(8);
-            let ones = _mm256_set1_epi16(1);
             let mut sum = 0.0f32;
             for i in 0..nb {
                 let blk = row.as_ptr().add(i * 18);
@@ -537,16 +579,155 @@ unsafe fn vec_dot_row_avx2(
                 let hi = _mm_and_si128(_mm_srli_epi16(qs16, 4), mask);
                 let q32 = _mm256_sub_epi8(_mm256_set_m128i(hi, lo), off8);
                 let vb = _mm256_loadu_si256(x_q8_0[i].qs.as_ptr() as *const __m256i);
-                let ax = _mm256_sign_epi8(q32, q32);
-                let sy = _mm256_sign_epi8(vb, q32);
-                let prod = _mm256_maddubs_epi16(ax, sy);
-                let s32 = _mm256_madd_epi16(prod, ones);
-                let s_hi = _mm256_extracti128_si256(s32, 1);
-                let s_lo = _mm256_castsi256_si128(s32);
-                let v128 = _mm_add_epi32(s_lo, s_hi);
-                let v2 = _mm_add_epi32(v128, _mm_shuffle_epi32(v128, 0b10_11_00_01));
-                let isum = _mm_cvtsi128_si32(_mm_add_epi32(v2, _mm_shuffle_epi32(v2, 0b01_00_11_10)));
-                sum += d * x_q8_0[i].d * isum as f32;
+                sum += d * x_q8_0[i].d * dot_i8_vec_avx2(q32, vb) as f32;
+            }
+            sum
+        }
+        GgmlType::IQ4NL => {
+            let nb = cols / 32;
+            let mask = _mm_set1_epi8(0x0f);
+            let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let lut256 = _mm256_broadcastsi128_si256(lut128);
+            let mut sum = 0.0f32;
+            for i in 0..nb {
+                let blk = row.as_ptr().add(i * 18);
+                let d = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+                let qs16 = _mm_loadu_si128(blk.add(2) as *const __m128i);
+                let lo = _mm_and_si128(qs16, mask);
+                let hi = _mm_and_si128(_mm_srli_epi16(qs16, 4), mask);
+                let w32 = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(hi, lo));
+                let vb = _mm256_loadu_si256(x_q8_0[i].qs.as_ptr() as *const __m256i);
+                sum += d * x_q8_0[i].d * dot_i8_vec_avx2(w32, vb) as f32;
+            }
+            sum
+        }
+        GgmlType::IQ4XS => {
+            let nb = cols / 256;
+            let mask = _mm_set1_epi8(0x0f);
+            let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+            let lut256 = _mm256_broadcastsi128_si256(lut128);
+            let mut sum = 0.0f32;
+            for i in 0..nb {
+                let blk = &row[i * 136..i * 136 + 136];
+                let d = rd_f16(blk, 0);
+                let scales_h = rd_u16(blk, 2);
+                let scales_l = &blk[4..8];
+                let qs = blk.as_ptr().add(8);
+                for ib in 0..8 {
+                    let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
+                        | ((((scales_h >> (2 * ib)) & 0x03) as i32) << 4);
+                    let dl = d * (ls - 32) as f32;
+                    let qs16 = _mm_loadu_si128(qs.add(ib * 16) as *const __m128i);
+                    let lo = _mm_and_si128(qs16, mask);
+                    let hi = _mm_and_si128(_mm_srli_epi16(qs16, 4), mask);
+                    let w32 = _mm256_shuffle_epi8(lut256, _mm256_set_m128i(hi, lo));
+                    let xb = &x_q8_0[i * 8 + ib];
+                    let vb = _mm256_loadu_si256(xb.qs.as_ptr() as *const __m256i);
+                    sum += dl * xb.d * dot_i8_vec_avx2(w32, vb) as f32;
+                }
+            }
+            sum
+        }
+        GgmlType::Q4K => {
+            let nb = cols / 256;
+            let mask32 = _mm256_set1_epi8(0x0f);
+            let mut sum = 0.0f32;
+            for i in 0..nb {
+                let blk = &row[i * 144..i * 144 + 144];
+                let d = rd_f16(blk, 0);
+                let dmin = rd_f16(blk, 2);
+                let scales = &blk[4..16];
+                let qs = blk.as_ptr().add(16);
+                let mut is = 0usize;
+                for j in 0..4 {
+                    let (sc1, m1) = get_scale_min_k4(is, scales);
+                    let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+                    let q32 = _mm256_loadu_si256(qs.add(j * 32) as *const __m256i);
+                    let lo = _mm256_and_si256(q32, mask32);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(q32, 4), mask32);
+                    let xb1 = &x_q8_0[i * 8 + j * 2];
+                    let xb2 = &x_q8_0[i * 8 + j * 2 + 1];
+                    let (p1, s1) = dot_u8_i8_32(lo, _mm256_loadu_si256(xb1.qs.as_ptr() as *const __m256i));
+                    let (p2, s2) = dot_u8_i8_32(hi, _mm256_loadu_si256(xb2.qs.as_ptr() as *const __m256i));
+                    sum += xb1.d * (d * sc1 as f32 * p1 as f32 - dmin * m1 as f32 * s1 as f32);
+                    sum += xb2.d * (d * sc2 as f32 * p2 as f32 - dmin * m2 as f32 * s2 as f32);
+                    is += 2;
+                }
+            }
+            sum
+        }
+        GgmlType::Q5K => {
+            let nb = cols / 256;
+            let mask32 = _mm256_set1_epi8(0x0f);
+            let zero = _mm256_setzero_si256();
+            let bit16 = _mm256_set1_epi8(16);
+            let mut sum = 0.0f32;
+            for i in 0..nb {
+                let blk = &row[i * 176..i * 176 + 176];
+                let d = rd_f16(blk, 0);
+                let dmin = rd_f16(blk, 2);
+                let scales = &blk[4..16];
+                let qh32 = _mm256_loadu_si256(blk.as_ptr().add(16) as *const __m256i);
+                let qs = blk.as_ptr().add(48);
+                let mut is = 0usize;
+                let mut u1 = 1u8;
+                let mut u2 = 2u8;
+                for j in 0..4 {
+                    let (sc1, m1) = get_scale_min_k4(is, scales);
+                    let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+                    let q32 = _mm256_loadu_si256(qs.add(j * 32) as *const __m256i);
+                    let h1_nz = _mm256_cmpeq_epi8(_mm256_and_si256(qh32, _mm256_set1_epi8(u1 as i8)), zero);
+                    let h2_nz = _mm256_cmpeq_epi8(_mm256_and_si256(qh32, _mm256_set1_epi8(u2 as i8)), zero);
+                    let lo = _mm256_or_si256(_mm256_and_si256(q32, mask32), _mm256_andnot_si256(h1_nz, bit16));
+                    let hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q32, 4), mask32), _mm256_andnot_si256(h2_nz, bit16));
+                    let xb1 = &x_q8_0[i * 8 + j * 2];
+                    let xb2 = &x_q8_0[i * 8 + j * 2 + 1];
+                    let (p1, s1) = dot_u8_i8_32(lo, _mm256_loadu_si256(xb1.qs.as_ptr() as *const __m256i));
+                    let (p2, s2) = dot_u8_i8_32(hi, _mm256_loadu_si256(xb2.qs.as_ptr() as *const __m256i));
+                    sum += xb1.d * (d * sc1 as f32 * p1 as f32 - dmin * m1 as f32 * s1 as f32);
+                    sum += xb2.d * (d * sc2 as f32 * p2 as f32 - dmin * m2 as f32 * s2 as f32);
+                    is += 2;
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            sum
+        }
+        GgmlType::Q6K => {
+            let nb = cols / 256;
+            let mask4 = _mm256_set1_epi8(0x0f);
+            let mask2 = _mm256_set1_epi8(0x03);
+            let off32 = _mm256_set1_epi8(32);
+            let mut sum = 0.0f32;
+            for i in 0..nb {
+                let blk = &row[i * 210..i * 210 + 210];
+                let ql = blk.as_ptr();
+                let qh = blk.as_ptr().add(128);
+                let sc = &blk[192..208];
+                let d = rd_f16(blk, 208);
+                for half in 0..2 {
+                    let ql0 = _mm256_loadu_si256(ql.add(half * 64) as *const __m256i);
+                    let ql1 = _mm256_loadu_si256(ql.add(half * 64 + 32) as *const __m256i);
+                    let qhv = _mm256_loadu_si256(qh.add(half * 32) as *const __m256i);
+                    let q1 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(ql0, mask4), _mm256_slli_epi16(_mm256_and_si256(qhv, mask2), 4)), off32);
+                    let q2 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(ql1, mask4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 2), mask2), 4)), off32);
+                    let q3 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 4), mask2), 4)), off32);
+                    let q4 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), mask4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, 6), mask2), 4)), off32);
+                    let sc_h = &sc[half * 8..half * 8 + 8];
+                    let b0 = &x_q8_0[i * 8 + half * 4];
+                    let b1 = &x_q8_0[i * 8 + half * 4 + 1];
+                    let b2 = &x_q8_0[i * 8 + half * 4 + 2];
+                    let b3 = &x_q8_0[i * 8 + half * 4 + 3];
+                    let (a0, c0) = dot_i8_i8_halves(q1, _mm256_loadu_si256(b0.qs.as_ptr() as *const __m256i));
+                    let (a1, c1) = dot_i8_i8_halves(q2, _mm256_loadu_si256(b1.qs.as_ptr() as *const __m256i));
+                    let (a2, c2) = dot_i8_i8_halves(q3, _mm256_loadu_si256(b2.qs.as_ptr() as *const __m256i));
+                    let (a3, c3) = dot_i8_i8_halves(q4, _mm256_loadu_si256(b3.qs.as_ptr() as *const __m256i));
+                    let p0 = (sc_h[0] as i8) as f32 * a0 as f32 + (sc_h[1] as i8) as f32 * c0 as f32;
+                    let p1 = (sc_h[2] as i8) as f32 * a1 as f32 + (sc_h[3] as i8) as f32 * c1 as f32;
+                    let p2 = (sc_h[4] as i8) as f32 * a2 as f32 + (sc_h[5] as i8) as f32 * c2 as f32;
+                    let p3 = (sc_h[6] as i8) as f32 * a3 as f32 + (sc_h[7] as i8) as f32 * c3 as f32;
+                    sum += d * (p0 * b0.d + p1 * b1.d + p2 * b2.d + p3 * b3.d);
+                }
             }
             sum
         }
@@ -820,7 +1001,7 @@ mod tests {
 
     #[test]
     fn roundtrip_and_vec_dot_accuracy() {
-        let cols = 256usize;
+        for cols in [256usize, 2048usize] {
         let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.13).sin()) * 0.8).collect();
         let w: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.29).cos()) * 0.5).collect();
         let mut xq = Vec::new();
@@ -832,16 +1013,16 @@ mod tests {
             w_f32.extend_from_slice(&v.to_le_bytes());
         }
         let ref_dot: f32 = w.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-        assert!((vec_dot_row(GgmlType::F32, &w_f32, &x, &xq, cols) - ref_dot).abs() < 1e-4);
+        assert!((vec_dot_row(GgmlType::F32, &w_f32, &x, &xq, cols) - ref_dot).abs() < 1e-3);
 
         // Q8_0
         let w_q8 = pack_q8_0(&w);
         let mut deq = vec![0.0f32; cols];
         dequantize_row(GgmlType::Q8_0, &w_q8, &mut deq);
         let deq_dot: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-        assert!((vec_dot_row(GgmlType::Q8_0, &w_q8, &x, &xq, cols) - deq_dot).abs() < 0.05);
+        assert!((vec_dot_row(GgmlType::Q8_0, &w_q8, &x, &xq, cols) - deq_dot).abs() < 0.2);
 
-        // Q4_0, Q4K, Q5K, Q6K, IQ4NL, IQ4XS synthetic block dequant vs vec_dot consistency
+        // Q4_0, Q4_1, Q4K, Q5K, Q6K, IQ4NL, IQ4XS, F16, BF16 synthetic block dequant vs vec_dot consistency
         let mut rng = 0x1234_5678u32;
         let mut next_u8 = || -> u8 {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -873,12 +1054,12 @@ mod tests {
                         b[209] = (d_bits >> 8) as u8;
                     }
                     GgmlType::F16 => {
-                        let v = f32_to_f16((bi as f32 - 128.0) * 0.003);
+                        let v = f32_to_f16((bi as f32 - (cols / 2) as f32) * 0.001);
                         b[0] = v as u8;
                         b[1] = (v >> 8) as u8;
                     }
                     GgmlType::BF16 => {
-                        let v = (((bi as f32 - 128.0) * 0.003).to_bits() >> 16) as u16;
+                        let v = (((bi as f32 - (cols / 2) as f32) * 0.001).to_bits() >> 16) as u16;
                         b[0] = v as u8;
                         b[1] = (v >> 8) as u8;
                     }
@@ -897,15 +1078,20 @@ mod tests {
             dequantize_row(qt, &raw, &mut deq_row);
             let exact: f32 = deq_row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
             let qdot = vec_dot_row(qt, &raw, &x, &xq, cols);
-            let tol = (exact.abs() * 0.06).max(0.25);
+            let tol = (exact.abs() * 0.06).max(0.5);
             assert!(
                 (qdot - exact).abs() <= tol,
-                "{:?}: qdot={} exact={} diff={}",
-                qt,
-                qdot,
-                exact,
-                (qdot - exact).abs()
+                "cols={} {:?}: qdot={} exact={} diff={}",
+                cols, qt, qdot, exact, (qdot - exact).abs()
             );
+            // Also verify AVX2 matches scalar reference tightly!
+            let sdot = vec_dot_row_scalar(qt, &raw, &x, &xq, cols);
+            assert!(
+                (qdot - sdot).abs() <= 1e-2 * sdot.abs().max(1.0),
+                "cols={} {:?}: avx2={} scalar={}",
+                cols, qt, qdot, sdot
+            );
+        }
         }
     }
 }

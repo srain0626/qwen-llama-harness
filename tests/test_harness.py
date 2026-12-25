@@ -2510,6 +2510,9 @@ class PublicHarnessTests(unittest.TestCase):
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=3)
+            if proc.stderr:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":

@@ -177,8 +177,16 @@ pub struct ModelConfig {
     pub idx_top_k: usize,
     pub ple_ngram_size: usize,
     pub ple_n_heads: usize,
+    pub ple_heads_per_ngram: usize,
+    pub ple_head_dim: usize,
     pub ple_conv_kernel: usize,
     pub ple_eos_token: u32,
+    pub ple_layers: Vec<usize>,
+    pub ple_head_offsets: Vec<u64>,
+    pub ple_head_vocab_sizes: Vec<u64>,
+    pub ple_layer_multipliers: Vec<u64>,
+    pub recurrent_layers: Vec<bool>,
+    pub compress_ratios: Vec<i32>,
     pub context_length: usize,
 }
 
@@ -228,12 +236,53 @@ impl ModelConfig {
         let idx_key_length = get_u("attention.indexer.key_length").unwrap_or(128);
         let idx_top_k = get_u("attention.indexer.top_k").unwrap_or(2048);
         let ple_ngram_size = get_u("ple.ngram_size").unwrap_or(3);
-        let ple_heads_per = get_u("ple.heads_per_ngram").unwrap_or(8);
-        let ple_n_heads = get_u("ple.head_count").unwrap_or(ple_heads_per * (ple_ngram_size.saturating_sub(1)).max(1));
+        let ple_heads_per_ngram = get_u("ple.heads_per_ngram").unwrap_or(8);
+        let ple_head_offsets = gguf
+            .metadata
+            .get(&format!("{}.ple.head_offsets", p))
+            .and_then(|v| v.as_u64_array())
+            .unwrap_or_default();
+        let ple_head_vocab_sizes = gguf
+            .metadata
+            .get(&format!("{}.ple.head_vocab_sizes", p))
+            .and_then(|v| v.as_u64_array())
+            .unwrap_or_default();
+        let ple_layer_multipliers = gguf
+            .metadata
+            .get(&format!("{}.ple.layer_multipliers", p))
+            .and_then(|v| v.as_u64_array())
+            .unwrap_or_else(|| vec![23703573157769, 20109073645365, 8052911324071]);
+        let ple_n_heads = get_u("ple.head_count")
+            .unwrap_or(if !ple_head_vocab_sizes.is_empty() {
+                ple_head_vocab_sizes.len()
+            } else {
+                ple_heads_per_ngram * (ple_ngram_size.saturating_sub(1)).max(1)
+            });
+        let ple_head_dim = get_u("embedding_length_per_layer_input").unwrap_or(128);
         let ple_conv_kernel = get_u("ple.conv_kernel").unwrap_or(4);
         let ple_eos_token = gguf.get_u32(&format!("{}.ple.eos_token_id", p))
             .or_else(|| gguf.get_u32("tokenizer.ggml.eos_token_id"))
             .unwrap_or(0);
+        let ple_layers = gguf
+            .metadata
+            .get(&format!("{}.ple.layers", p))
+            .and_then(|v| v.as_u32_array())
+            .map(|a| a.into_iter().map(|x| x as usize).collect())
+            .unwrap_or_default();
+        let recurrent_layers = gguf
+            .metadata
+            .get(&format!("{}.attention.recurrent_layers", p))
+            .and_then(|v| v.as_bool_array())
+            .unwrap_or_else(|| {
+                (0..(n_layers + n_nextn_layers))
+                    .map(|l| arch.is_qwen4() && l < n_layers && ((l + 1) % full_attn_interval) != 0)
+                    .collect()
+            });
+        let compress_ratios = gguf
+            .metadata
+            .get(&format!("{}.attention.compress_ratios", p))
+            .and_then(|v| v.as_i32_array())
+            .unwrap_or_default();
         let context_length = get_u("context_length").unwrap_or(4096);
 
         Self {
@@ -267,8 +316,16 @@ impl ModelConfig {
             idx_top_k,
             ple_ngram_size,
             ple_n_heads,
+            ple_heads_per_ngram,
+            ple_head_dim,
             ple_conv_kernel,
             ple_eos_token,
+            ple_layers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+            ple_layer_multipliers,
+            recurrent_layers,
+            compress_ratios,
             context_length,
         }
     }
@@ -296,10 +353,26 @@ impl ModelConfig {
 
     pub fn ple_conv_len(&self) -> usize {
         if self.arch.is_qwen4() {
-            self.n_embd * self.ple_conv_kernel.saturating_sub(1)
+            let hc_dim = self.n_embd * self.hc_count;
+            let hist_len = self.ple_conv_kernel.saturating_sub(1) * self.ple_ngram_size.max(1);
+            hc_dim * hist_len
         } else {
             0
         }
+    }
+
+    pub fn is_recurrent_layer(&self, l: usize) -> bool {
+        if !self.arch.is_qwen4() {
+            return false;
+        }
+        self.recurrent_layers
+            .get(l)
+            .copied()
+            .unwrap_or(l < self.n_layers && ((l + 1) % self.full_attn_interval) != 0)
+    }
+
+    pub fn is_ple_layer(&self, l: usize) -> bool {
+        self.ple_layers.contains(&l)
     }
 }
 
@@ -349,7 +422,7 @@ impl Model {
         let vram_budget = engine
             .gpu
             .as_ref()
-            .map(|g| g.total_vram().saturating_sub(reserve))
+            .map(|g| g.free_vram().saturating_sub(reserve))
             .unwrap_or(0);
 
         let mut names: Vec<String> = gguf.tensors.keys().cloned().collect();
@@ -357,8 +430,10 @@ impl Model {
 
         for name in names {
             let ti = &gguf.tensors[&name];
-            // Cache small 1D norms/biases/scalars directly as f32 for zero-overhead ops.
-            if ti.dims.len() == 1 && ti.n_elements() <= 65536 {
+            // Cache small 1D norms/biases/scalars AND 2D conv1d weights directly as f32.
+            let is_cached_f32 = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
+                || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
+            if is_cached_f32 {
                 let mut v = vec![0.0f32; ti.n_elements()];
                 dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
                 f32_cache.insert(name.clone(), v);
@@ -404,17 +479,36 @@ impl Model {
 
     pub fn new_kv_pool(&self) -> KvPool {
         let ctx = self.opts.n_ctx.min(self.cfg.context_length.max(self.opts.n_ctx));
-        KvPool::new(
+        let total_layers = self.cfg.n_layers + self.cfg.n_nextn_layers;
+        let mut specs = Vec::with_capacity(total_layers);
+        for l in 0..total_layers {
+            if self.cfg.arch.is_qwen4() {
+                let is_recr = l < self.cfg.n_layers && self.cfg.is_recurrent_layer(l);
+                let has_ple = l < self.cfg.n_layers
+                    && (self.cfg.is_ple_layer(l) || self.tinfo(&format!("blk.{}.ple_key.weight", l)).is_some());
+                specs.push(crate::kv_cache::LayerSpec {
+                    has_kv: !is_recr,
+                    ssm_state_len: if is_recr { self.cfg.ssm_state_len() } else { 0 },
+                    conv_state_len: if is_recr { self.cfg.conv_state_len() } else { 0 },
+                    ple_conv_len: if has_ple { self.cfg.ple_conv_len() } else { 0 },
+                });
+            } else {
+                specs.push(crate::kv_cache::LayerSpec {
+                    has_kv: true,
+                    ssm_state_len: 0,
+                    conv_state_len: 0,
+                    ple_conv_len: 0,
+                });
+            }
+        }
+        KvPool::new_with_specs(
             self.opts.n_slots,
             ctx,
             self.opts.unified_kv,
-            self.cfg.n_layers,
             self.cfg.kv_dim(),
             self.opts.ctk,
             self.opts.ctv,
-            self.cfg.ssm_state_len(),
-            self.cfg.conv_state_len(),
-            self.cfg.ple_conv_len(),
+            &specs,
             self.cfg.arch.has_recurrent(),
         )
     }
@@ -584,20 +678,22 @@ impl Model {
 
         for l in 0..c.n_layers {
             let pre = format!("blk.{}", l);
+            // 1. Engram PLE runs FIRST on wide residual `res_hc` (exact qwen4exp.cpp line 560)
+            self.apply_ple_if_present(&pre, &mut slot.layers[l], &slot.ple_token_hist, &mut res_hc);
+
+            // 2. Pre-attn HC mixer
             self.hc_mix(&pre, "attn", &res_hc, &mut block_in, &mut inject);
 
-            // Optional Engram PLE residual enrichment
-            self.apply_ple_if_present(&pre, &mut slot.layers[l], &slot.ple_token_hist, &res_hc, &mut block_in);
-
             block_out.fill(0.0);
-            let is_full_attn = ((l + 1) % c.full_attn_interval) == 0;
-            if is_full_attn || self.tinfo(&format!("{}.attn_k.weight", pre)).is_some() {
+            let is_recr = c.is_recurrent_layer(l);
+            if !is_recr || self.tinfo(&format!("{}.attn_k.weight", pre)).is_some() {
                 self.run_qwen4_full_attn(&pre, &mut slot.layers[l], &block_in, pos, &mut block_out);
             } else {
                 self.run_qwen4_gated_deltanet(&pre, &mut slot.layers[l], &block_in, &mut block_out);
             }
             self.hc_combine(&mut res_hc, &block_out, &inject);
 
+            // 3. Pre-FFN HC mixer + MoE
             self.hc_mix(&pre, "ffn", &res_hc, &mut block_in, &mut inject);
             block_out.fill(0.0);
             if c.n_experts > 0 && self.tinfo(&format!("{}.ffn_gate_inp.weight", pre)).is_some() {
@@ -608,19 +704,106 @@ impl Model {
             self.hc_combine(&mut res_hc, &block_out, &inject);
         }
 
-        // Collapse HC streams back to n_embd (final HC norm carries output normalization when present).
+        // Save wide residual for MTP (`nextn`, blk.40) draft head.
+        if c.n_nextn_layers > 0 {
+            slot.last_h_nextn = res_hc.clone();
+        }
+
+        // Collapse HC streams back to n_embd using final `output_hc_*` mixer (no separate output_norm!).
         let mut final_x = vec![0.0f32; c.n_embd];
         let mut dummy_inj = vec![0.0f32; hc];
-        if self.tinfo("hc_out_norm.weight").is_some() || self.f32_vec("hc_out_norm.weight").is_some() {
+        if self.f32_vec("output_hc_norm.weight").is_some() && self.tinfo("output_hc_down.weight").is_some() {
+            self.hc_mix_named("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", &res_hc, &mut final_x, &mut dummy_inj);
+            self.project_logits_raw(&final_x)
+        } else if self.f32_vec("hc_out_norm.weight").is_some() || self.tinfo("hc_out_norm.weight").is_some() {
             self.hc_mix_named("hc_out_norm.weight", "hc_out_down.weight", "hc_out_up.weight", &res_hc, &mut final_x, &mut dummy_inj);
+            self.project_logits(&final_x)
         } else {
             for s in 0..hc {
                 for d in 0..c.n_embd {
                     final_x[d] += res_hc[s * c.n_embd + d] / hc as f32;
                 }
             }
+            self.project_logits(&final_x)
         }
-        self.project_logits(&final_x)
+    }
+
+    /// Draft 1 speculative token using Qwen4 `nextn` (MTP) block 40 (`eh_proj` per stream).
+    pub fn draft_mtp_token(&self, slot: &mut Slot, last_tok: u32, pos: usize) -> Option<u32> {
+        let c = &self.cfg;
+        if c.n_nextn_layers == 0 || slot.last_h_nextn.len() != c.n_embd * c.hc_count {
+            return None;
+        }
+        let mtp_l = c.n_layers;
+        if mtp_l >= slot.layers.len() {
+            return None;
+        }
+        let pre = format!("blk.{}", mtp_l);
+        let eh_n = format!("{}.nextn.eh_proj.weight", pre);
+        let en_n = format!("{}.nextn.enorm.weight", pre);
+        let hn_n = format!("{}.nextn.hnorm.weight", pre);
+        if self.tinfo(&eh_n).is_none() {
+            return None;
+        }
+        let hc = c.hc_count;
+        let d = c.n_embd;
+        let mut e = vec![0.0f32; d];
+        self.embed_row(last_tok, &mut e);
+        let mut e_norm = vec![0.0f32; d];
+        if let Some(ew) = self.f32_vec(&en_n) {
+            rms_norm(&e, ew, c.rms_eps, &mut e_norm);
+        } else {
+            e_norm.copy_from_slice(&e);
+        }
+        let mut h_norm = vec![0.0f32; d * hc];
+        if let Some(hw) = self.f32_vec(&hn_n) {
+            if hw.len() == d * hc {
+                grouped_rms_norm(&slot.last_h_nextn, hw, d, hc, c.rms_eps, &mut h_norm);
+            } else {
+                h_norm.copy_from_slice(&slot.last_h_nextn);
+            }
+        } else {
+            h_norm.copy_from_slice(&slot.last_h_nextn);
+        }
+        // Per-stream concat [e_norm; h_norm[s]] -> eh_proj ([2*d -> d])
+        let mut eh_in = vec![0.0f32; d * 2];
+        eh_in[..d].copy_from_slice(&e_norm);
+        let mut res_hc = vec![0.0f32; d * hc];
+        for s in 0..hc {
+            eh_in[d..].copy_from_slice(&h_norm[s * d..(s + 1) * d]);
+            self.linear(&eh_n, &eh_in, &mut res_hc[s * d..(s + 1) * d]);
+        }
+        let mut block_in = vec![0.0f32; d];
+        let mut block_out = vec![0.0f32; d];
+        let mut inject = vec![0.0f32; hc];
+        self.hc_mix(&pre, "attn", &res_hc, &mut block_in, &mut inject);
+        self.run_qwen4_full_attn(&pre, &mut slot.layers[mtp_l], &block_in, pos, &mut block_out);
+        self.hc_combine(&mut res_hc, &block_out, &inject);
+        self.hc_mix(&pre, "ffn", &res_hc, &mut block_in, &mut inject);
+        block_out.fill(0.0);
+        if c.n_experts > 0 && self.tinfo(&format!("{}.ffn_gate_inp.weight", pre)).is_some() {
+            self.run_moe_ffn(&pre, &block_in, &mut block_out);
+        } else {
+            self.run_dense_ffn(&pre, &block_in, &mut block_out);
+        }
+        self.hc_combine(&mut res_hc, &block_out, &inject);
+        slot.last_h_nextn = res_hc.clone();
+        let mut final_x = vec![0.0f32; d];
+        let mut dummy = vec![0.0f32; hc];
+        self.hc_mix_named(
+            &format!("{}.nextn.hc_head_norm.weight", pre),
+            &format!("{}.nextn.hc_head_down.weight", pre),
+            &format!("{}.nextn.hc_head_up.weight", pre),
+            &res_hc,
+            &mut final_x,
+            &mut dummy,
+        );
+        let logits = self.project_logits_raw(&final_x);
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
     }
 
     fn hc_mix(&self, pre: &str, kind: &str, res_hc: &[f32], out: &mut [f32], inject: &mut [f32]) {
@@ -658,13 +841,19 @@ impl Model {
             for v in &mut lo_inj {
                 *v /= hc as f32;
             }
-            let lr = c.hc_low_rank.min(total_rows.saturating_sub(hc));
+            // Handle both `down_inject` (rows = lr + hc, e.g. 260) and `down`-only (rows = lr, e.g. 256 on output_hc/nextn).
+            let has_inject = total_rows >= c.hc_low_rank + hc;
+            let lr = if has_inject { total_rows - hc } else { total_rows };
             let mut lo_act = vec![0.0f32; lr];
             for i in 0..lr {
                 lo_act[i] = silu(lo_inj[i]);
             }
-            for i in 0..hc {
-                inject[i] = lo_inj.get(lr + i).copied().unwrap_or(0.0);
+            if has_inject {
+                for i in 0..hc {
+                    inject[i] = lo_inj.get(lr + i).copied().unwrap_or(0.0);
+                }
+            } else {
+                inject.fill(0.0);
             }
             let mut gate = vec![0.0f32; d * hc];
             self.linear(up_n, &lo_act, &mut gate);
@@ -702,94 +891,141 @@ impl Model {
         pre: &str,
         layer_kv: &mut crate::kv_cache::LayerKvCache,
         hist: &[u32],
-        res_hc: &[f32],
-        block_in: &mut [f32],
+        res_hc: &mut [f32],
     ) {
         let key_n = format!("{}.ple_key.weight", pre);
         let val_n = format!("{}.ple_value.weight", pre);
         let Some(emb_ti) = self.tinfo("per_layer_token_embd.weight") else { return };
-        if self.tinfo(&key_n).is_none() || self.tinfo(&val_n).is_none() {
+        if self.tinfo(&key_n).is_none() || self.tinfo(&val_n).is_none() || hist.is_empty() {
             return;
         }
         let c = &self.cfg;
         let ngram = c.ple_ngram_size.max(2);
-        let mut window = vec![c.ple_eos_token; ngram];
-        let take = hist.len().min(ngram);
-        for i in 0..take {
-            let tok = hist[hist.len() - 1 - i];
-            if i > 0 && tok == c.ple_eos_token {
-                break;
-            }
-            window[i] = tok;
-        }
-        // Host-side XOR n-gram hash into per_layer_token_embd rows (kept in mmap, 0 VRAM!).
-        let ple_dim = emb_ti.cols();
+        let n_h = c.ple_n_heads.max(1);
+        let per_gram = c.ple_heads_per_ngram.max(1);
+        let h_dim = emb_ti.cols();
         let ple_rows = emb_ti.rows().max(1);
         let raw_emb = self.gguf.tensor_bytes(emb_ti);
-        let rb = emb_ti.qtype.row_bytes(ple_dim);
-        let mut gathered = vec![0.0f32; ple_dim];
-        let mut tmp_row = vec![0.0f32; ple_dim];
-        let n_h = c.ple_n_heads.max(1);
-        let bucket = (ple_rows / n_h).max(1);
-        let mults: [u64; 3] = [1_000_003, 1_000_033, 1_000_037];
-        for h in 0..n_h {
-            let mut mixed = 0u64;
-            for j in 0..ngram.min(3) {
-                mixed ^= (window[j] as u64).wrapping_mul(mults[j]).wrapping_add((h as u64).wrapping_mul(97));
-            }
-            let row_idx = ((mixed as usize) % bucket) + h * bucket;
-            let clamped = row_idx.min(ple_rows - 1);
-            dequantize_row(emb_ti.qtype, &raw_emb[clamped * rb..(clamped + 1) * rb], &mut tmp_row);
-            for (g, &r) in gathered.iter_mut().zip(tmp_row.iter()) {
-                *g += r / n_h as f32;
+        let rb = emb_ti.qtype.row_bytes(h_dim);
+
+        // Exact upstream qwen4exp.cpp lines 1691-1713 n-gram window & EOS reset
+        let mut ctx = vec![c.ple_eos_token as u64; ngram];
+        ctx[0] = hist[hist.len() - 1] as u64;
+        let mut cut = false;
+        for s in 1..ngram {
+            if !cut && hist.len() > s {
+                let t = hist[hist.len() - 1 - s];
+                if t == c.ple_eos_token {
+                    cut = true;
+                } else {
+                    ctx[s] = t as u64;
+                }
+            } else {
+                cut = true;
             }
         }
-        let hc_dim = c.n_embd * c.hc_count;
-        let mut k = vec![0.0f32; hc_dim];
-        let mut v = vec![0.0f32; c.n_embd];
-        self.linear(&key_n, &gathered, &mut k);
-        self.linear(&val_n, &gathered, &mut v);
+        let mut ple_emb = vec![0.0f32; h_dim * n_h];
+        let bucket_fallback = (ple_rows / n_h).max(1);
+        for n in 2..=ngram {
+            let mut mixed = ctx[0].wrapping_mul(c.ple_layer_multipliers.first().copied().unwrap_or(23703573157769));
+            for j in 1..n {
+                let mj = c.ple_layer_multipliers.get(j).copied().unwrap_or(8052911324071);
+                mixed ^= ctx[j].wrapping_mul(mj);
+            }
+            let base_h = (n - 2) * per_gram;
+            for g in 0..per_gram {
+                let hi = base_h + g;
+                if hi >= n_h {
+                    break;
+                }
+                let vsz = c.ple_head_vocab_sizes.get(hi).copied().unwrap_or(bucket_fallback as u64).max(1);
+                let off = c.ple_head_offsets.get(hi).copied().unwrap_or((hi * bucket_fallback) as u64);
+                let row_idx = ((mixed % vsz).wrapping_add(off) as usize).min(ple_rows - 1);
+                dequantize_row(
+                    emb_ti.qtype,
+                    &raw_emb[row_idx * rb..(row_idx + 1) * rb],
+                    &mut ple_emb[hi * h_dim..(hi + 1) * h_dim],
+                );
+            }
+        }
 
-        // Per-stream dot scaled 1/sqrt(n_embd) -> signed-sqrt sigmoid gate
-        let scale = 1.0 / (c.n_embd as f32).sqrt();
-        let mut gated = vec![0.0f32; c.n_embd];
-        for s in 0..c.hc_count {
-            let ks = &k[s * c.n_embd..(s + 1) * c.n_embd];
-            let qs = &res_hc[s * c.n_embd..(s + 1) * c.n_embd];
+        let hc = c.hc_count;
+        let d = c.n_embd;
+        let hc_dim = d * hc;
+        let mut key = vec![0.0f32; hc_dim];
+        let mut val = vec![0.0f32; d];
+        self.linear(&key_n, &ple_emb, &mut key);
+        self.linear(&val_n, &ple_emb, &mut val);
+
+        let mut key_n_buf = vec![0.0f32; hc_dim];
+        if let Some(knw) = self.f32_vec(&format!("{}.ple_norm_key.weight", pre)) {
+            if knw.len() == hc_dim {
+                grouped_rms_norm(&key, knw, d, hc, c.rms_eps, &mut key_n_buf);
+            } else {
+                key_n_buf.copy_from_slice(&key);
+            }
+        } else {
+            key_n_buf.copy_from_slice(&key);
+        }
+        let mut query_n_buf = vec![0.0f32; hc_dim];
+        if let Some(qnw) = self.f32_vec(&format!("{}.ple_norm_query.weight", pre)) {
+            if qnw.len() == hc_dim {
+                grouped_rms_norm(res_hc, qnw, d, hc, c.rms_eps, &mut query_n_buf);
+            } else {
+                query_n_buf.copy_from_slice(res_hc);
+            }
+        } else {
+            query_n_buf.copy_from_slice(res_hc);
+        }
+
+        // Per-stream dot scaled 1/sqrt(n_embd) -> signed-sqrt sigmoid gate -> broadcast value
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut gated = vec![0.0f32; hc_dim];
+        for s in 0..hc {
+            let ks = &key_n_buf[s * d..(s + 1) * d];
+            let qs = &query_n_buf[s * d..(s + 1) * d];
             let dot: f32 = ks.iter().zip(qs.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
             let sg = if dot >= 0.0 { dot.max(1e-6).sqrt() } else { -(-dot).max(1e-6).sqrt() };
-            let gate = sigmoid(sg) / c.hc_count as f32;
-            for (g, &vi) in gated.iter_mut().zip(v.iter()) {
-                *g += vi * gate;
+            let gate = sigmoid(sg);
+            let dst = &mut gated[s * d..(s + 1) * d];
+            for (o, &vi) in dst.iter_mut().zip(val.iter()) {
+                *o = vi * gate;
             }
         }
-        // Dilated depthwise causal conv (`dil = ngram_size`)
+
+        let mut normed = vec![0.0f32; hc_dim];
+        if let Some(cnw) = self.f32_vec(&format!("{}.ple_norm_conv.weight", pre)) {
+            if cnw.len() == hc_dim {
+                grouped_rms_norm(&gated, cnw, d, hc, c.rms_eps, &mut normed);
+            } else {
+                normed.copy_from_slice(&gated);
+            }
+        } else {
+            normed.copy_from_slice(&gated);
+        }
+
+        // Exact dilated depthwise causal conv (`dil = ngram_size`, `hist_len = (K-1)*dil`)
+        let ks = c.ple_conv_kernel;
+        let dil = ngram;
+        let hist_len = ks.saturating_sub(1) * dil;
         if let Some(cw) = self.f32_vec(&format!("{}.ple_conv1d.weight", pre)) {
-            let ks = c.ple_conv_kernel;
-            if ks > 1 && layer_kv.ple_conv_state.len() == c.n_embd * (ks - 1) {
-                let mut conv_out = vec![0.0f32; c.n_embd];
-                for d in 0..c.n_embd {
-                    let mut sum = gated[d] * cw.get(d * ks + ks - 1).copied().unwrap_or(1.0);
-                    for j in 0..(ks - 1) {
-                        sum += layer_kv.ple_conv_state[d * (ks - 1) + j] * cw.get(d * ks + j).copied().unwrap_or(0.0);
+            if ks > 1 && hist_len > 0 && layer_kv.ple_conv_state.len() == hc_dim * hist_len {
+                for ch in 0..hc_dim {
+                    let st = &mut layer_kv.ple_conv_state[ch * hist_len..(ch + 1) * hist_len];
+                    let w_base = ch * ks;
+                    let mut sum = normed[ch] * cw.get(w_base + ks - 1).copied().unwrap_or(1.0);
+                    for k in 0..(ks - 1) {
+                        sum += st[k * dil] * cw.get(w_base + k).copied().unwrap_or(0.0);
                     }
-                    // shift state
-                    for j in 0..(ks - 2) {
-                        layer_kv.ple_conv_state[d * (ks - 1) + j] = layer_kv.ple_conv_state[d * (ks - 1) + j + 1];
-                    }
-                    if ks >= 2 {
-                        layer_kv.ple_conv_state[d * (ks - 1) + ks - 2] = gated[d];
-                    }
-                    conv_out[d] = silu(sum);
-                }
-                for (bi, (&g, &co)) in block_in.iter_mut().zip(gated.iter().zip(conv_out.iter())) {
-                    *bi += g + co;
+                    st.copy_within(1..hist_len, 0);
+                    st[hist_len - 1] = normed[ch];
+                    res_hc[ch] += gated[ch] + silu(sum);
                 }
                 return;
             }
         }
-        for (bi, &g) in block_in.iter_mut().zip(gated.iter()) {
-            *bi += g;
+        for ch in 0..hc_dim {
+            res_hc[ch] += gated[ch];
         }
     }
 
@@ -810,9 +1046,15 @@ impl Model {
 
         let qkv_n = format!("{}.attn_qkv.weight", pre);
         let qkvz_n = format!("{}.attn_qkv_z.weight", pre);
+        let qkvg_n = format!("{}.attn_qkv_gate.weight", pre);
         let mut qkv = vec![0.0f32; conv_dim];
         let mut z = vec![0.0f32; v_dim];
-        if self.tinfo(&qkvz_n).is_some() {
+        if self.tinfo(&qkvg_n).is_some() {
+            let mut mixed = vec![0.0f32; conv_dim + v_dim];
+            self.linear(&qkvg_n, x, &mut mixed);
+            qkv.copy_from_slice(&mixed[..conv_dim]);
+            z.copy_from_slice(&mixed[conv_dim..]);
+        } else if self.tinfo(&qkvz_n).is_some() {
             let mut mixed = vec![0.0f32; conv_dim + v_dim];
             self.linear(&qkvz_n, x, &mut mixed);
             qkv.copy_from_slice(&mixed[..conv_dim]);
@@ -869,9 +1111,12 @@ impl Model {
         // beta & alpha gate (exact qwen4exp: gate = softplus(alpha + ssm_dt) * ssm_a)
         let mut beta = vec![0.5f32; nv];
         let mut g = vec![-0.1f32; nv];
-        if self.tinfo(&format!("{}.ssm_ba.weight", pre)).is_some() {
+        let ba_real = format!("{}.ssm_beta_alpha.weight", pre);
+        let ba_alt = format!("{}.ssm_ba.weight", pre);
+        let ba_used = if self.tinfo(&ba_real).is_some() { Some(ba_real) } else if self.tinfo(&ba_alt).is_some() { Some(ba_alt) } else { None };
+        if let Some(ba_name) = ba_used {
             let mut ba = vec![0.0f32; nv * 2];
-            self.linear(&format!("{}.ssm_ba.weight", pre), x, &mut ba);
+            self.linear(&ba_name, x, &mut ba);
             let ssm_a = self.f32_vec(&format!("{}.ssm_a", pre));
             let ssm_dt = self.f32_vec(&format!("{}.ssm_dt.bias", pre));
             for hv in 0..nv {
@@ -1092,12 +1337,25 @@ impl Model {
                 uti.cols(), ff, &exp_ids, g_slots, x, &mut u_outs,
             );
             let mut d_tmp = vec![0.0f32; c.n_embd];
+            let down_gbuf = self.gpu_bufs.get(&down_n);
             for s in 0..top_k {
                 let mut h = vec![0.0f32; ff];
                 for i in 0..ff {
                     h[i] = silu(g_outs[s][i]) * u_outs[s][i];
                 }
                 let eid = exp_ids[s];
+                if let (Some(gpu), Some(gb)) = (&self.engine.gpu, down_gbuf) {
+                    if s < g_slots
+                        && gpu.submit_gemv_async(dti.qtype, gb, dti.cols(), eid * c.n_embd, c.n_embd, &h).is_ok()
+                        && gpu.wait_gemv_async(&mut d_tmp).is_ok()
+                    {
+                        let rw = ranked[s].1;
+                        for (o, &d) in out.iter_mut().zip(d_tmp.iter()) {
+                            *o += d * rw;
+                        }
+                        continue;
+                    }
+                }
                 self.engine.cpu.matvec(
                     dti.qtype, self.gguf.tensor_bytes(dti), dti.cols(),
                     eid * c.n_embd, &h, &mut d_tmp,
@@ -1124,7 +1382,11 @@ impl Model {
                 *gi = silu(*gi) * ui;
             }
             self.linear(&sd_n, &sg, &mut sd);
-            let scale = if let Some(ginp) = self.tinfo(&format!("{}.ffn_gate_inp_shexp.weight", pre)) {
+            let ginp_n = format!("{}.ffn_gate_inp_shexp.weight", pre);
+            let scale = if let Some(gw) = self.f32_vec(&ginp_n) {
+                let dot: f32 = gw.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                sigmoid(dot)
+            } else if let Some(ginp) = self.tinfo(&ginp_n) {
                 let mut sc = [0.0f32; 1];
                 self.engine.linear_forward(ginp.qtype, self.gguf.tensor_bytes(ginp), None, ginp.cols(), 1, x, &mut sc, Some(0.0));
                 sigmoid(sc[0])
@@ -1137,6 +1399,14 @@ impl Model {
         }
     }
 
+    fn project_logits_raw(&self, xn: &[f32]) -> Vec<f32> {
+        let mut logits = vec![0.0f32; self.cfg.vocab_size];
+        if !self.linear("output.weight", xn, &mut logits) {
+            self.linear("token_embd.weight", xn, &mut logits);
+        }
+        logits
+    }
+
     fn project_logits(&self, x: &[f32]) -> Vec<f32> {
         let c = &self.cfg;
         let mut xn = vec![0.0f32; c.n_embd];
@@ -1145,11 +1415,7 @@ impl Model {
         } else {
             xn.copy_from_slice(x);
         }
-        let mut logits = vec![0.0f32; c.vocab_size];
-        if !self.linear("output.weight", &xn, &mut logits) {
-            self.linear("token_embd.weight", &xn, &mut logits);
-        }
-        logits
+        self.project_logits_raw(&xn)
     }
 
     /// Prompt-lookup N-gram speculative drafter (100% lossless when verified against logits).
@@ -1283,23 +1549,30 @@ pub mod tests {
         let ones_hc = vec![1.0f32; embd * hc];
         let ones_hd = vec![1.0f32; 16];
         let neg_a = vec![-0.5f32; 4];
+        let conv_w: Vec<f32> = (0..4 * 128).map(|_| rf()).collect();
         let tok_emb: Vec<f32> = (0..vocab * embd).map(|_| rf()).collect();
         let di_w: Vec<f32> = (0..embd * hc * (lr + hc)).map(|_| rf()).collect();
+        let out_hc_d: Vec<f32> = (0..embd * hc * lr).map(|_| rf()).collect();
         let up_w: Vec<f32> = (0..lr * embd * hc).map(|_| rf()).collect();
-        let qkv_w: Vec<f32> = (0..embd * (32 * 2 + 64)).map(|_| rf()).collect();
-        let z_w: Vec<f32> = (0..embd * 64).map(|_| rf()).collect();
+        let qkv_gate_w: Vec<f32> = (0..embd * 192).map(|_| rf()).collect();
         let ba_w: Vec<f32> = (0..embd * 8).map(|_| rf()).collect();
         let out_w: Vec<f32> = (0..embd * embd).map(|_| rf()).collect();
         let router_w: Vec<f32> = (0..embd * n_exp).map(|_| rf()).collect();
         let exps_w: Vec<f32> = (0..embd * ff * n_exp).map(|_| rf()).collect();
+        let sh_w: Vec<f32> = (0..embd * ff).map(|_| rf()).collect();
+        let ple_emb: Vec<f32> = (0..16 * 32).map(|_| rf()).collect(); // [ple_dim=16, rows=32]
+        let ple_k: Vec<f32> = (0..64 * embd * hc).map(|_| rf()).collect(); // 4 heads * 16 = 64 -> 128
+        let ple_v: Vec<f32> = (0..64 * embd).map(|_| rf()).collect();
         let tokens: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("t{}", i))).collect();
 
         GgufBuilder::new()
             .kv_str("general.architecture", "qwen4exp")
-            .kv_str("general.name", "mini-qwen4exp-test")
+            .kv_str("general.name", "mini-qwen4exp-real-names")
             .kv_u32("qwen4exp.embedding_length", embd as u32)
+            .kv_u32("qwen4exp.embedding_length_per_layer_input", 16)
             .kv_u32("qwen4exp.block_count", 1)
             .kv_u32("qwen4exp.full_attention_interval", 4)
+            .kv_arr("qwen4exp.attention.recurrent_layers", vec![GgufValue::Bool(true)])
             .kv_u32("qwen4exp.hyper_connection.count", hc as u32)
             .kv_u32("qwen4exp.hyper_connection.low_rank", lr as u32)
             .kv_u32("qwen4exp.ssm.conv_kernel", 4)
@@ -1310,6 +1583,13 @@ pub mod tests {
             .kv_u32("qwen4exp.expert_count", n_exp as u32)
             .kv_u32("qwen4exp.expert_used_count", 2)
             .kv_u32("qwen4exp.expert_feed_forward_length", ff as u32)
+            .kv_u32("qwen4exp.ple.ngram_size", 3)
+            .kv_u32("qwen4exp.ple.heads_per_ngram", 2)
+            .kv_arr("qwen4exp.ple.layers", vec![GgufValue::U32(0)])
+            .kv_arr("qwen4exp.ple.head_offsets", vec![0, 8, 16, 24].into_iter().map(GgufValue::U64).collect())
+            .kv_arr("qwen4exp.ple.head_vocab_sizes", vec![8, 8, 8, 8].into_iter().map(GgufValue::U64).collect())
+            .kv_u32("qwen4exp.ple.conv_kernel", 4)
+            .kv_u32("qwen4exp.ple.eos_token_id", 4)
             .kv_u32("qwen4exp.attention.head_count", 4)
             .kv_u32("qwen4exp.attention.head_count_kv", 2)
             .kv_u32("qwen4exp.attention.key_length", 16)
@@ -1317,23 +1597,36 @@ pub mod tests {
             .kv_arr("tokenizer.ggml.tokens", tokens)
             .kv_u32("tokenizer.ggml.eos_token_id", 4)
             .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+            .tensor_f32("per_layer_token_embd.weight", vec![16, 32], &ple_emb)
+            .tensor_f32("blk.0.ple_key.weight", vec![64, embd * hc], &ple_k)
+            .tensor_f32("blk.0.ple_value.weight", vec![64, embd], &ple_v)
+            .tensor_f32("blk.0.ple_norm_key.weight", vec![embd * hc], &ones_hc)
+            .tensor_f32("blk.0.ple_norm_query.weight", vec![embd * hc], &ones_hc)
+            .tensor_f32("blk.0.ple_norm_conv.weight", vec![embd * hc], &ones_hc)
+            .tensor_f32("blk.0.ple_conv1d.weight", vec![4, embd * hc], &conv_w)
             .tensor_f32("blk.0.hc_attn_norm.weight", vec![embd * hc], &ones_hc)
             .tensor_f32("blk.0.hc_attn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
             .tensor_f32("blk.0.hc_attn_up.weight", vec![lr, embd * hc], &up_w)
-            .tensor_f32("blk.0.attn_qkv.weight", vec![embd, 128], &qkv_w)
-            .tensor_f32("blk.0.attn_gate.weight", vec![embd, 64], &z_w)
-            .tensor_f32("blk.0.ssm_ba.weight", vec![embd, 8], &ba_w)
+            .tensor_f32("blk.0.attn_qkv_gate.weight", vec![embd, 192], &qkv_gate_w)
+            .tensor_f32("blk.0.ssm_beta_alpha.weight", vec![embd, 8], &ba_w)
             .tensor_f32("blk.0.ssm_a", vec![4], &neg_a)
+            .tensor_f32("blk.0.ssm_conv1d.weight", vec![4, 128], &conv_w)
             .tensor_f32("blk.0.ssm_norm.weight", vec![16], &ones_hd)
             .tensor_f32("blk.0.ssm_out.weight", vec![64, embd], &out_w)
             .tensor_f32("blk.0.hc_ffn_norm.weight", vec![embd * hc], &ones_hc)
             .tensor_f32("blk.0.hc_ffn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
             .tensor_f32("blk.0.hc_ffn_up.weight", vec![lr, embd * hc], &up_w)
             .tensor_f32("blk.0.ffn_gate_inp.weight", vec![embd, n_exp], &router_w)
+            .tensor_f32("blk.0.ffn_gate_inp_shexp.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.ffn_gate_shexp.weight", vec![embd, ff], &sh_w)
+            .tensor_f32("blk.0.ffn_up_shexp.weight", vec![embd, ff], &sh_w)
+            .tensor_f32("blk.0.ffn_down_shexp.weight", vec![ff, embd], &sh_w)
             .tensor_f32("blk.0.ffn_gate_exps.weight", vec![embd, ff, n_exp], &exps_w)
             .tensor_f32("blk.0.ffn_up_exps.weight", vec![embd, ff, n_exp], &exps_w)
             .tensor_f32("blk.0.ffn_down_exps.weight", vec![ff, embd, n_exp], &exps_w)
-            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output_hc_norm.weight", vec![embd * hc], &ones_hc)
+            .tensor_f32("output_hc_down.weight", vec![embd * hc, lr], &out_hc_d)
+            .tensor_f32("output_hc_up.weight", vec![lr, embd * hc], &up_w)
             .build()
     }
 

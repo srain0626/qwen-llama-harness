@@ -31,6 +31,7 @@ type HipMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
 type HipMalloc = unsafe extern "C" fn(*mut *mut core::ffi::c_void, usize) -> i32;
 type HipFree = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipHostMalloc = unsafe extern "C" fn(*mut *mut core::ffi::c_void, usize, u32) -> i32;
+type HipHostGetDevicePointer = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, u32) -> i32;
 type HipHostFree = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipStreamCreateWithFlags = unsafe extern "C" fn(*mut *mut core::ffi::c_void, u32) -> i32;
 type HipStreamDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
@@ -67,6 +68,7 @@ type HiprtcDestroyProgram = unsafe extern "C" fn(*mut *mut core::ffi::c_void) ->
 const HIP_MEMCPY_H2D: i32 = 1;
 const HIP_MEMCPY_D2H: i32 = 2;
 const HIP_STREAM_NON_BLOCKING: u32 = 1;
+const HIP_HOST_MALLOC_MAPPED: u32 = 0x02;
 
 struct HipApi {
     _lib: DynLib,
@@ -78,6 +80,7 @@ struct HipApi {
     malloc: HipMalloc,
     free: HipFree,
     host_malloc: HipHostMalloc,
+    host_get_dev_ptr: Option<HipHostGetDevicePointer>,
     host_free: HipHostFree,
     stream_create: HipStreamCreateWithFlags,
     stream_destroy: HipStreamDestroy,
@@ -183,6 +186,7 @@ fn load_hip_api() -> Result<HipApi, String> {
                     malloc: std::mem::transmute(lib.raw_sym("hipMalloc")?),
                     free: std::mem::transmute(lib.raw_sym("hipFree")?),
                     host_malloc: std::mem::transmute(lib.raw_sym("hipHostMalloc")?),
+                    host_get_dev_ptr: lib.raw_sym("hipHostGetDevicePointer").ok().map(|p| std::mem::transmute(p)),
                     host_free: std::mem::transmute(lib.raw_sym("hipHostFree")?),
                     stream_create: std::mem::transmute(lib.raw_sym("hipStreamCreateWithFlags")?),
                     stream_destroy: std::mem::transmute(lib.raw_sym("hipStreamDestroy")?),
@@ -349,23 +353,11 @@ __device__ __forceinline__ uint16_t rd_u16(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-__device__ __forceinline__ float block_reduce_sum(float v) {
-    __shared__ float smem[32];
-    int lane = threadIdx.x & 31;
-    int wid  = threadIdx.x >> 5;
+__device__ __forceinline__ float warp_reduce_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_down(v, off, 32);
     }
-    if (lane == 0) smem[wid] = v;
-    __syncthreads();
-    int n_warps = blockDim.x >> 5;
-    float out = (threadIdx.x < n_warps) ? smem[threadIdx.x] : 0.0f;
-    if (wid == 0) {
-        for (int off = 16; off > 0; off >>= 1) {
-            out += __shfl_down(out, off, 32);
-        }
-    }
-    return out;
+    return v;
 }
 
 __device__ __forceinline__ void get_scale_min_k4_d(int j, const uint8_t* q, uint8_t* sc, uint8_t* mn) {
@@ -382,231 +374,268 @@ __device__ __constant__ int8_t KVAL_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
-extern "C" __global__ void gemv_f32(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_f32(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     const float* row = (const float*)(w + (size_t)r * cols * 4);
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) sum += row[i] * x[i];
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    for (int i = lane; i < cols; i += 32) sum += row[i] * x[i];
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_f16(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_f16(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     const uint8_t* row = w + (size_t)r * cols * 2;
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) sum += ferrum_f16(rd_u16(row + i * 2)) * x[i];
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    for (int i = lane; i < cols; i += 32) sum += ferrum_f16(rd_u16(row + i * 2)) * x[i];
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_bf16(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_bf16(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     const uint8_t* row = w + (size_t)r * cols * 2;
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) sum += ferrum_bf16(rd_u16(row + i * 2)) * x[i];
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    for (int i = lane; i < cols; i += 32) sum += ferrum_bf16(rd_u16(row + i * 2)) * x[i];
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_q8_0(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_q8_0(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     int nb = cols / 32;
     const uint8_t* row = w + (size_t)r * nb * 34;
+    int sub = lane & 3;
+    int j0 = sub * 8;
     float sum = 0.0f;
-    for (int bi = threadIdx.x; bi < nb; bi += blockDim.x) {
+    for (int bi = (lane >> 2); bi < nb; bi += 8) {
         const uint8_t* blk = row + bi * 34;
         float d = ferrum_f16(rd_u16(blk));
-        const float* xb = x + bi * 32;
+        const float* xb = x + bi * 32 + j0;
+        const int8_t* qb = (const int8_t*)(blk + 2 + j0);
         float acc = 0.0f;
-        for (int j = 0; j < 32; ++j) acc += (float)((int8_t)blk[2 + j]) * xb[j];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc += (float)qb[j] * xb[j];
         sum += d * acc;
     }
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_q4_0(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_q4_0(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     int nb = cols / 32;
     const uint8_t* row = w + (size_t)r * nb * 18;
+    int sub = lane & 3;
+    int j0 = sub * 4;
     float sum = 0.0f;
-    for (int bi = threadIdx.x; bi < nb; bi += blockDim.x) {
+    for (int bi = (lane >> 2); bi < nb; bi += 8) {
         const uint8_t* blk = row + bi * 18;
         float d = ferrum_f16(rd_u16(blk));
         const float* xb = x + bi * 32;
         float acc = 0.0f;
-        for (int j = 0; j < 16; ++j) {
+        #pragma unroll
+        for (int j = j0; j < j0 + 4; ++j) {
             uint8_t q = blk[2 + j];
             acc += (float)((int)(q & 0x0f) - 8) * xb[j];
             acc += (float)((int)(q >> 4)   - 8) * xb[j + 16];
         }
         sum += d * acc;
     }
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_q4_k(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_q4_k(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     int nb = cols / 256;
     const uint8_t* row = w + (size_t)r * nb * 144;
+    int sub = lane & 15;
+    int j = sub >> 2;
+    int l0 = (sub & 3) * 8;
+    int is = j * 2;
     float sum = 0.0f;
-    for (int bi = threadIdx.x; bi < nb; bi += blockDim.x) {
+    for (int bi = (lane >> 4); bi < nb; bi += 2) {
         const uint8_t* blk = row + bi * 144;
         float d = ferrum_f16(rd_u16(blk));
         float dmin = ferrum_f16(rd_u16(blk + 2));
         const uint8_t* sc = blk + 4;
-        const uint8_t* qs = blk + 16;
-        const float* xb = x + bi * 256;
-        int is = 0;
-        for (int j = 0; j < 4; ++j) {
-            uint8_t s1, m1, s2, m2;
-            get_scale_min_k4_d(is, sc, &s1, &m1);
-            get_scale_min_k4_d(is + 1, sc, &s2, &m2);
-            float d1 = d * (float)s1, mm1 = dmin * (float)m1;
-            float d2 = d * (float)s2, mm2 = dmin * (float)m2;
-            const uint8_t* q = qs + j * 32;
-            const float* xp = xb + j * 64;
-            for (int l = 0; l < 32; ++l) {
-                sum += (d1 * (float)(q[l] & 0x0f) - mm1) * xp[l];
-                sum += (d2 * (float)(q[l] >> 4)   - mm2) * xp[l + 32];
-            }
-            is += 2;
+        uint8_t s1, m1, s2, m2;
+        get_scale_min_k4_d(is, sc, &s1, &m1);
+        get_scale_min_k4_d(is + 1, sc, &s2, &m2);
+        float d1 = d * (float)s1, mm1 = dmin * (float)m1;
+        float d2 = d * (float)s2, mm2 = dmin * (float)m2;
+        const uint8_t* q = blk + 16 + j * 32 + l0;
+        const float* xp = x + bi * 256 + j * 64 + l0;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            uint8_t ql = q[l];
+            sum += (d1 * (float)(ql & 0x0f) - mm1) * xp[l];
+            sum += (d2 * (float)(ql >> 4)   - mm2) * xp[l + 32];
         }
     }
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_q5_k(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_q5_k(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     int nb = cols / 256;
     const uint8_t* row = w + (size_t)r * nb * 176;
+    int sub = lane & 15;
+    int j = sub >> 2;
+    int l0 = (sub & 3) * 8;
+    int is = j * 2;
+    uint8_t u1 = (uint8_t)(1u << is), u2 = (uint8_t)(1u << (is + 1));
     float sum = 0.0f;
-    for (int bi = threadIdx.x; bi < nb; bi += blockDim.x) {
+    for (int bi = (lane >> 4); bi < nb; bi += 2) {
         const uint8_t* blk = row + bi * 176;
         float d = ferrum_f16(rd_u16(blk));
         float dmin = ferrum_f16(rd_u16(blk + 2));
         const uint8_t* sc = blk + 4;
-        const uint8_t* qh = blk + 16;
-        const uint8_t* qs = blk + 48;
-        const float* xb = x + bi * 256;
-        int is = 0;
-        uint8_t u1 = 1, u2 = 2;
-        for (int j = 0; j < 4; ++j) {
-            uint8_t s1, m1, s2, m2;
-            get_scale_min_k4_d(is, sc, &s1, &m1);
-            get_scale_min_k4_d(is + 1, sc, &s2, &m2);
-            float d1 = d * (float)s1, mm1 = dmin * (float)m1;
-            float d2 = d * (float)s2, mm2 = dmin * (float)m2;
-            const uint8_t* q = qs + j * 32;
-            const float* xp = xb + j * 64;
-            for (int l = 0; l < 32; ++l) {
-                int q1 = (int)(q[l] & 0x0f) + ((qh[l] & u1) ? 16 : 0);
-                int q2 = (int)(q[l] >> 4)   + ((qh[l] & u2) ? 16 : 0);
-                sum += (d1 * (float)q1 - mm1) * xp[l];
-                sum += (d2 * (float)q2 - mm2) * xp[l + 32];
-            }
-            is += 2; u1 <<= 2; u2 <<= 2;
+        uint8_t s1, m1, s2, m2;
+        get_scale_min_k4_d(is, sc, &s1, &m1);
+        get_scale_min_k4_d(is + 1, sc, &s2, &m2);
+        float d1 = d * (float)s1, mm1 = dmin * (float)m1;
+        float d2 = d * (float)s2, mm2 = dmin * (float)m2;
+        const uint8_t* qh = blk + 16 + l0;
+        const uint8_t* q = blk + 48 + j * 32 + l0;
+        const float* xp = x + bi * 256 + j * 64 + l0;
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            uint8_t ql = q[l];
+            uint8_t h = qh[l];
+            int q1 = (int)(ql & 0x0f) + ((h & u1) ? 16 : 0);
+            int q2 = (int)(ql >> 4)   + ((h & u2) ? 16 : 0);
+            sum += (d1 * (float)q1 - mm1) * xp[l];
+            sum += (d2 * (float)q2 - mm2) * xp[l + 32];
         }
     }
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_q6_k(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_q6_k(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     int nb = cols / 256;
     const uint8_t* row = w + (size_t)r * nb * 210;
+    int sub = lane & 15;
+    int half = sub >> 3;
+    int l0 = (sub & 7) * 4;
+    int is = l0 >> 4;
     float sum = 0.0f;
-    for (int bi = threadIdx.x; bi < nb; bi += blockDim.x) {
+    for (int bi = (lane >> 4); bi < nb; bi += 2) {
         const uint8_t* blk = row + bi * 210;
-        const uint8_t* ql = blk;
-        const uint8_t* qh = blk + 128;
-        const int8_t* sc = (const int8_t*)(blk + 192);
+        const uint8_t* ql_h = blk + half * 64;
+        const uint8_t* qh_h = blk + 128 + half * 32;
+        const int8_t* sc_h = (const int8_t*)(blk + 192 + half * 8);
         float d = ferrum_f16(rd_u16(blk + 208));
-        const float* xb = x + bi * 256;
-        for (int half = 0; half < 2; ++half) {
-            const uint8_t* ql_h = ql + half * 64;
-            const uint8_t* qh_h = qh + half * 32;
-            const int8_t* sc_h = sc + half * 8;
-            const float* xp = xb + half * 128;
-            for (int l = 0; l < 32; ++l) {
-                int is = l >> 4;
-                int q1 = (int)((ql_h[l]      & 0x0f) | (((qh_h[l] >> 0) & 3) << 4)) - 32;
-                int q2 = (int)((ql_h[l + 32] & 0x0f) | (((qh_h[l] >> 2) & 3) << 4)) - 32;
-                int q3 = (int)((ql_h[l]      >> 4)   | (((qh_h[l] >> 4) & 3) << 4)) - 32;
-                int q4 = (int)((ql_h[l + 32] >> 4)   | (((qh_h[l] >> 6) & 3) << 4)) - 32;
-                sum += d * (float)sc_h[is + 0] * (float)q1 * xp[l +  0];
-                sum += d * (float)sc_h[is + 2] * (float)q2 * xp[l + 32];
-                sum += d * (float)sc_h[is + 4] * (float)q3 * xp[l + 64];
-                sum += d * (float)sc_h[is + 6] * (float)q4 * xp[l + 96];
-            }
+        const float* xp = x + bi * 256 + half * 128;
+        float s0 = d * (float)sc_h[is + 0];
+        float s2 = d * (float)sc_h[is + 2];
+        float s4 = d * (float)sc_h[is + 4];
+        float s6 = d * (float)sc_h[is + 6];
+        #pragma unroll
+        for (int l = l0; l < l0 + 4; ++l) {
+            uint8_t ql0 = ql_h[l];
+            uint8_t ql1 = ql_h[l + 32];
+            uint8_t qh0 = qh_h[l];
+            int q1 = (int)((ql0 & 0x0f) | (((qh0 >> 0) & 3) << 4)) - 32;
+            int q2 = (int)((ql1 & 0x0f) | (((qh0 >> 2) & 3) << 4)) - 32;
+            int q3 = (int)((ql0 >> 4)   | (((qh0 >> 4) & 3) << 4)) - 32;
+            int q4 = (int)((ql1 >> 4)   | (((qh0 >> 6) & 3) << 4)) - 32;
+            sum += s0 * (float)q1 * xp[l +  0];
+            sum += s2 * (float)q2 * xp[l + 32];
+            sum += s4 * (float)q3 * xp[l + 64];
+            sum += s6 * (float)q4 * xp[l + 96];
         }
     }
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_iq4_nl(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_iq4_nl(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     int nb = cols / 32;
     const uint8_t* row = w + (size_t)r * nb * 18;
+    int sub = lane & 3;
+    int j0 = sub * 4;
     float sum = 0.0f;
-    for (int bi = threadIdx.x; bi < nb; bi += blockDim.x) {
+    for (int bi = (lane >> 2); bi < nb; bi += 8) {
         const uint8_t* blk = row + bi * 18;
         float d = ferrum_f16(rd_u16(blk));
         const float* xb = x + bi * 32;
         float acc = 0.0f;
-        for (int j = 0; j < 16; ++j) {
+        #pragma unroll
+        for (int j = j0; j < j0 + 4; ++j) {
             uint8_t q = blk[2 + j];
             acc += (float)KVAL_IQ4NL[q & 0x0f] * xb[j];
             acc += (float)KVAL_IQ4NL[q >> 4]   * xb[j + 16];
         }
         sum += d * acc;
     }
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 
-extern "C" __global__ void gemv_iq4_xs(const uint8_t* w, const float* x, float* y, int cols, int row_off) {
-    int local_r = blockIdx.x;
+extern "C" __global__ void gemv_iq4_xs(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (local_r >= row_count) return;
+    int lane = threadIdx.x & 31;
     int r = row_off + local_r;
     int nb = cols / 256;
     const uint8_t* row = w + (size_t)r * nb * 136;
+    int sub = lane & 15;
+    int ib = sub >> 1;
+    int j0 = (sub & 1) * 8;
     float sum = 0.0f;
-    for (int bi = threadIdx.x; bi < nb; bi += blockDim.x) {
+    for (int bi = (lane >> 4); bi < nb; bi += 2) {
         const uint8_t* blk = row + bi * 136;
         float d = ferrum_f16(rd_u16(blk));
         uint16_t sh = rd_u16(blk + 2);
         const uint8_t* sl = blk + 4;
-        const uint8_t* qs = blk + 8;
-        const float* xb = x + bi * 256;
-        for (int ib = 0; ib < 8; ++ib) {
-            int ls = (int)((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (int)(((sh >> (2 * ib)) & 3) << 4);
-            float dl = d * (float)(ls - 32);
-            const uint8_t* q = qs + ib * 16;
-            const float* xp = xb + ib * 32;
-            float acc = 0.0f;
-            for (int j = 0; j < 16; ++j) {
-                acc += (float)KVAL_IQ4NL[q[j] & 0x0f] * xp[j];
-                acc += (float)KVAL_IQ4NL[q[j] >> 4]   * xp[j + 16];
-            }
-            sum += dl * acc;
+        int ls = (int)((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (int)(((sh >> (2 * ib)) & 3) << 4);
+        float dl = d * (float)(ls - 32);
+        const uint8_t* q = blk + 8 + ib * 16 + j0;
+        const float* xp = x + bi * 256 + ib * 32 + j0;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint8_t qv = q[j];
+            acc += (float)KVAL_IQ4NL[qv & 0x0f] * xp[j];
+            acc += (float)KVAL_IQ4NL[qv >> 4]   * xp[j + 16];
         }
+        sum += dl * acc;
     }
-    sum = block_reduce_sum(sum);
-    if (threadIdx.x == 0) y[local_r] = sum;
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) y[local_r] = sum;
 }
 "#;
 
@@ -630,6 +659,9 @@ pub struct RocmBackend {
     y_dev: *mut core::ffi::c_void,
     x_host: *mut core::ffi::c_void,
     y_host: *mut core::ffi::c_void,
+    x_mapped_dev: *mut core::ffi::c_void,
+    y_mapped_dev: *mut core::ffi::c_void,
+    use_mapped: bool,
     max_x: usize,
     max_y: usize,
 }
@@ -688,14 +720,40 @@ impl RocmBackend {
         }
 
         let max_x = 65536usize;
-        let max_y = 65536usize;
+        let max_y = 262144usize;
         let (mut x_dev, mut y_dev) = (std::ptr::null_mut(), std::ptr::null_mut());
         let (mut x_host, mut y_host) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let (mut x_mapped_dev, mut y_mapped_dev) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let mut use_mapped = false;
+        // On RDNA/CDNA with wave-per-row kernels, zero-copy mapped host staging avoids
+        // two WDDM/HIP H2D+D2H round-trips per launch (nearly 2x faster on RX 9070 XT).
+        // Set FERRUM_ROCM_MAPPED=0 to force explicit VRAM async DMA staging instead.
+        let want_mapped = std::env::var("FERRUM_ROCM_MAPPED").ok().as_deref() != Some("0");
         unsafe {
-            if (api.malloc)(&mut x_dev, max_x * 4) != 0
-                || (api.malloc)(&mut y_dev, max_y * 4) != 0
-                || (api.host_malloc)(&mut x_host, max_x * 4, 0) != 0
-                || (api.host_malloc)(&mut y_host, max_y * 4, 0) != 0
+            if want_mapped {
+                let xh_rc = (api.host_malloc)(&mut x_host, max_x * 4, HIP_HOST_MALLOC_MAPPED);
+                let yh_rc = (api.host_malloc)(&mut y_host, max_y * 4, HIP_HOST_MALLOC_MAPPED);
+                if xh_rc == 0 && yh_rc == 0 {
+                    if let Some(get_dp) = api.host_get_dev_ptr {
+                        if (get_dp)(&mut x_mapped_dev, x_host, 0) == 0
+                            && (get_dp)(&mut y_mapped_dev, y_host, 0) == 0
+                            && !x_mapped_dev.is_null()
+                            && !y_mapped_dev.is_null()
+                        {
+                            use_mapped = true;
+                        }
+                    }
+                }
+            }
+            if x_host.is_null() && (api.host_malloc)(&mut x_host, max_x * 4, 0) != 0 {
+                return Err("ROCm x host staging allocation failed".to_string());
+            }
+            if y_host.is_null() && (api.host_malloc)(&mut y_host, max_y * 4, 0) != 0 {
+                return Err("ROCm y host staging allocation failed".to_string());
+            }
+            if !use_mapped
+                && ((api.malloc)(&mut x_dev, max_x * 4) != 0
+                    || (api.malloc)(&mut y_dev, max_y * 4) != 0)
             {
                 return Err("ROCm scratch buffer allocation failed".to_string());
             }
@@ -712,9 +770,21 @@ impl RocmBackend {
             y_dev,
             x_host,
             y_host,
+            x_mapped_dev,
+            y_mapped_dev,
+            use_mapped,
             max_x,
             max_y,
         })
+    }
+
+    pub fn free_vram(&self) -> u64 {
+        let (mut free_b, mut total_b) = (0usize, 0usize);
+        if unsafe { (self.api.mem_get_info)(&mut free_b, &mut total_b) } == 0 && free_b > 0 {
+            free_b as u64
+        } else {
+            self.info.free_vram
+        }
     }
 
     pub fn upload_buffer(&self, bytes: &[u8]) -> Result<RocmBuffer, String> {
@@ -767,31 +837,36 @@ impl RocmBackend {
         unsafe {
             let x_bytes = x.len() * 4;
             std::ptr::copy_nonoverlapping(x.as_ptr(), self.x_host as *mut f32, x.len());
-            if (self.api.memcpy_async)(self.x_dev, self.x_host, x_bytes, HIP_MEMCPY_H2D, self.stream) != 0 {
-                return Err("ROCm x H2D copy failed".to_string());
-            }
+            let (x_ptr, y_ptr) = if self.use_mapped {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                (self.x_mapped_dev, self.y_mapped_dev)
+            } else {
+                if (self.api.memcpy_async)(self.x_dev, self.x_host, x_bytes, HIP_MEMCPY_H2D, self.stream) != 0 {
+                    return Err("ROCm x H2D copy failed".to_string());
+                }
+                (self.x_dev, self.y_dev)
+            };
             let mut w_arg = w_buf.ptr;
-            let mut x_arg = self.x_dev;
-            let mut y_arg = self.y_dev;
+            let mut x_arg = x_ptr;
+            let mut y_arg = y_ptr;
             let mut c_arg = cols as i32;
             let mut r_arg = row_off as i32;
-            let mut params: [*mut core::ffi::c_void; 5] = [
+            let mut rc_arg = row_count as i32;
+            let mut params: [*mut core::ffi::c_void; 6] = [
                 &mut w_arg as *mut _ as *mut core::ffi::c_void,
                 &mut x_arg as *mut _ as *mut core::ffi::c_void,
                 &mut y_arg as *mut _ as *mut core::ffi::c_void,
                 &mut c_arg as *mut _ as *mut core::ffi::c_void,
                 &mut r_arg as *mut _ as *mut core::ffi::c_void,
+                &mut rc_arg as *mut _ as *mut core::ffi::c_void,
             ];
-            let block_x = match qtype {
-                GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => 128u32,
-                _ => 64u32,
-            };
+            let grid_x = ((row_count + 3) / 4) as u32;
             let rc = (self.api.launch)(
                 func,
-                row_count as u32,
+                grid_x,
                 1,
                 1,
-                block_x,
+                128u32,
                 1,
                 1,
                 0,
@@ -802,7 +877,9 @@ impl RocmBackend {
             if rc != 0 {
                 return Err(format!("hipModuleLaunchKernel failed: {}", rc));
             }
-            if (self.api.memcpy_async)(self.y_host, self.y_dev, row_count * 4, HIP_MEMCPY_D2H, self.stream) != 0 {
+            if !self.use_mapped
+                && (self.api.memcpy_async)(self.y_host, self.y_dev, row_count * 4, HIP_MEMCPY_D2H, self.stream) != 0
+            {
                 return Err("ROCm y D2H copy failed".to_string());
             }
         }
@@ -830,39 +907,44 @@ impl RocmBackend {
             .kernels
             .get(&qtype)
             .ok_or_else(|| format!("ROCm kernel missing for {:?}", qtype))?;
-        let block_x = match qtype {
-            GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => 128u32,
-            _ => 64u32,
-        };
         let _guard = self.io_lock.lock().unwrap();
         unsafe {
             std::ptr::copy_nonoverlapping(x.as_ptr(), self.x_host as *mut f32, x.len());
-            if (self.api.memcpy_async)(self.x_dev, self.x_host, x.len() * 4, HIP_MEMCPY_H2D, self.stream) != 0 {
-                return Err("ROCm batch x H2D copy failed".to_string());
-            }
+            let (x_ptr, y_base) = if self.use_mapped {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                (self.x_mapped_dev, self.y_mapped_dev)
+            } else {
+                if (self.api.memcpy_async)(self.x_dev, self.x_host, x.len() * 4, HIP_MEMCPY_H2D, self.stream) != 0 {
+                    return Err("ROCm batch x H2D copy failed".to_string());
+                }
+                (self.x_dev, self.y_dev)
+            };
             let mut y_off = 0usize;
             for &(row_off, row_count) in batches {
                 if row_count == 0 {
                     continue;
                 }
                 let mut w_arg = w_buf.ptr;
-                let mut x_arg = self.x_dev;
-                let mut y_arg = (self.y_dev as *mut f32).add(y_off) as *mut core::ffi::c_void;
+                let mut x_arg = x_ptr;
+                let mut y_arg = (y_base as *mut f32).add(y_off) as *mut core::ffi::c_void;
                 let mut c_arg = cols as i32;
                 let mut r_arg = row_off as i32;
-                let mut params: [*mut core::ffi::c_void; 5] = [
+                let mut rc_arg = row_count as i32;
+                let mut params: [*mut core::ffi::c_void; 6] = [
                     &mut w_arg as *mut _ as *mut core::ffi::c_void,
                     &mut x_arg as *mut _ as *mut core::ffi::c_void,
                     &mut y_arg as *mut _ as *mut core::ffi::c_void,
                     &mut c_arg as *mut _ as *mut core::ffi::c_void,
                     &mut r_arg as *mut _ as *mut core::ffi::c_void,
+                    &mut rc_arg as *mut _ as *mut core::ffi::c_void,
                 ];
+                let grid_x = ((row_count + 3) / 4) as u32;
                 let rc = (self.api.launch)(
                     func,
-                    row_count as u32,
+                    grid_x,
                     1,
                     1,
-                    block_x,
+                    128u32,
                     1,
                     1,
                     0,
@@ -875,7 +957,9 @@ impl RocmBackend {
                 }
                 y_off += row_count;
             }
-            if (self.api.memcpy_async)(self.y_host, self.y_dev, total_rows * 4, HIP_MEMCPY_D2H, self.stream) != 0 {
+            if !self.use_mapped
+                && (self.api.memcpy_async)(self.y_host, self.y_dev, total_rows * 4, HIP_MEMCPY_D2H, self.stream) != 0
+            {
                 return Err("ROCm batch y D2H copy failed".to_string());
             }
         }

@@ -97,6 +97,39 @@ impl GgufValue {
         }
     }
 
+    pub fn as_bool_array(&self) -> Option<Vec<bool>> {
+        match self {
+            Self::Arr(items) => items
+                .iter()
+                .map(|it| match it {
+                    Self::Bool(b) => Some(*b),
+                    Self::U32(v) => Some(*v != 0),
+                    Self::I32(v) => Some(*v != 0),
+                    Self::U8(v) => Some(*v != 0),
+                    Self::I8(v) => Some(*v != 0),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32_array(&self) -> Option<Vec<i32>> {
+        match self {
+            Self::Arr(items) => items
+                .iter()
+                .map(|it| match it {
+                    Self::I32(v) => Some(*v),
+                    Self::U32(v) => Some(*v as i32),
+                    Self::I64(v) => Some(*v as i32),
+                    Self::U64(v) => Some(*v as i32),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+
     pub fn as_u64_array(&self) -> Option<Vec<u64>> {
         match self {
             Self::Arr(items) => items

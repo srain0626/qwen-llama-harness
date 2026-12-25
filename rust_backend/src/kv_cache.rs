@@ -130,6 +130,14 @@ impl LayerKvCache {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LayerSpec {
+    pub has_kv: bool,
+    pub ssm_state_len: usize,
+    pub conv_state_len: usize,
+    pub ple_conv_len: usize,
+}
+
 pub struct Slot {
     pub id: usize,
     pub busy: bool,
@@ -140,6 +148,7 @@ pub struct Slot {
     pub has_recurrent: bool,
     pub layers: Vec<LayerKvCache>,
     pub ple_token_hist: Vec<u32>,
+    pub last_h_nextn: Vec<f32>,
 }
 
 impl Slot {
@@ -156,15 +165,37 @@ impl Slot {
         ple_conv_len: usize,
         has_recurrent: bool,
     ) -> Self {
-        let mut layers = Vec::with_capacity(n_layers);
-        for _ in 0..n_layers {
+        let specs = vec![
+            LayerSpec {
+                has_kv: true,
+                ssm_state_len,
+                conv_state_len,
+                ple_conv_len,
+            };
+            n_layers
+        ];
+        Self::new_with_specs(id, n_ctx, kv_dim, ctk, ctv, &specs, has_recurrent)
+    }
+
+    pub fn new_with_specs(
+        id: usize,
+        n_ctx: usize,
+        kv_dim: usize,
+        ctk: KvQuant,
+        ctv: KvQuant,
+        specs: &[LayerSpec],
+        has_recurrent: bool,
+    ) -> Self {
+        let mut layers = Vec::with_capacity(specs.len());
+        for sp in specs {
+            let (l_ctx, l_dim) = if sp.has_kv { (n_ctx, kv_dim) } else { (0, 0) };
             layers.push(LayerKvCache {
-                k: KvVec::new(ctk, n_ctx, kv_dim),
-                v: KvVec::new(ctv, n_ctx, kv_dim),
-                kv_dim,
-                ssm_state: vec![0.0; ssm_state_len],
-                conv_state: vec![0.0; conv_state_len],
-                ple_conv_state: vec![0.0; ple_conv_len],
+                k: KvVec::new(ctk, l_ctx, l_dim),
+                v: KvVec::new(ctv, l_ctx, l_dim),
+                kv_dim: l_dim,
+                ssm_state: vec![0.0; sp.ssm_state_len],
+                conv_state: vec![0.0; sp.conv_state_len],
+                ple_conv_state: vec![0.0; sp.ple_conv_len],
                 idx_k_pool: Vec::new(),
                 idx_raw_buf: Vec::new(),
                 idx_raw_count: 0,
@@ -180,6 +211,7 @@ impl Slot {
             has_recurrent,
             layers,
             ple_token_hist: Vec::new(),
+            last_h_nextn: Vec::new(),
         }
     }
 
@@ -188,6 +220,7 @@ impl Slot {
         self.n_past = 0;
         self.n_decoded = 0;
         self.ple_token_hist.clear();
+        self.last_h_nextn.clear();
         for l in &mut self.layers {
             l.clear_recurrent();
         }
@@ -202,7 +235,7 @@ pub struct KvPool {
 }
 
 impl KvPool {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn new(
         n_slots: usize,
         total_ctx: usize,
@@ -216,14 +249,34 @@ impl KvPool {
         ple_conv_len: usize,
         has_recurrent: bool,
     ) -> Self {
+        let specs = vec![
+            LayerSpec {
+                has_kv: true,
+                ssm_state_len,
+                conv_state_len,
+                ple_conv_len,
+            };
+            n_layers
+        ];
+        Self::new_with_specs(n_slots, total_ctx, unified, kv_dim, ctk, ctv, &specs, has_recurrent)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_specs(
+        n_slots: usize,
+        total_ctx: usize,
+        unified: bool,
+        kv_dim: usize,
+        ctk: KvQuant,
+        ctv: KvQuant,
+        specs: &[LayerSpec],
+        has_recurrent: bool,
+    ) -> Self {
         let ns = n_slots.max(1);
         let slot_ctx = if unified { total_ctx } else { (total_ctx / ns).max(64) };
         let mut slots = Vec::with_capacity(ns);
         for i in 0..ns {
-            slots.push(Slot::new(
-                i, slot_ctx, n_layers, kv_dim, ctk, ctv,
-                ssm_state_len, conv_state_len, ple_conv_len, has_recurrent,
-            ));
+            slots.push(Slot::new_with_specs(i, slot_ctx, kv_dim, ctk, ctv, specs, has_recurrent));
         }
         Self { slots, unified, total_ctx }
     }
