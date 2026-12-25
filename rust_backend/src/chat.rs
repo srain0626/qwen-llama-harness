@@ -458,11 +458,25 @@ pub fn format_chat_prompt(
         }
         prompt.push_str("<|im_end|>\n");
 
+        let is_synthetic_harness_user = |m: &json::Val| -> bool {
+            let c = msg_content_str(m);
+            let t = c.trim_start();
+            t.starts_with("[Quality Gate]")
+                || t.starts_with("[System]")
+                || t.starts_with("[Periodic Reflection]")
+                || t.starts_with("[Auto-Resume")
+                || t.starts_with("[Evaluator Critique]")
+                || t.starts_with("[Adversarial Probe")
+        };
+
         let last_user_idx = if !preserve_thinking {
             messages
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+                .filter(|(_, m)| {
+                    m.get("role").and_then(|v| v.as_str()) == Some("user")
+                        && !is_synthetic_harness_user(m)
+                })
                 .map(|(i, _)| i)
                 .last()
                 .map(|i| i as isize)

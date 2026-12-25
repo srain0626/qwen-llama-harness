@@ -351,9 +351,10 @@ impl Slot {
             last_h_nextn,
             layers,
         });
-        // Keep up to 4 checkpoints (prioritize latest prompt-end & turn boundaries).
-        while self.checkpoints.len() > 4 {
-            self.checkpoints.remove(0);
+        // Keep up to 8 checkpoints, always preserving checkpoints[0] (initial system+tools+task anchor)
+        // so prefix rewinds never fall back to pos=0 across multi-step tool/gate turns.
+        while self.checkpoints.len() > 8 {
+            self.checkpoints.remove(1);
         }
     }
 

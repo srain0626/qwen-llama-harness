@@ -566,11 +566,12 @@ fn generate_for_prompt(
         };
 
         let mut sampler = Sampler::new(params.seed);
-        let close_seq = if let Some(tid) = state.model.tok.think_end_id {
-            vec![tid]
-        } else {
-            state.model.tok.encode("\n</think>\n", false)
-        };
+        let mut close_seq = state.model.tok.encode("\n</think>\n", false);
+        if close_seq.is_empty() {
+            if let Some(tid) = state.model.tok.think_end_id {
+                close_seq.push(tid);
+            }
+        }
         let mut guard = ThinkingGuard::new(
             started_in_think,
             params.reasoning_budget,

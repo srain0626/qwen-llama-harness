@@ -3808,21 +3808,26 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
             h.event("say", &format!("step {}", step), &truncate_chars(&reply.content, 800));
         }
 
-        // Case A: No tool calls -> check empty truncation, quality gate, and critic review
+        // Case A: No tool calls -> check empty output/truncation, quality gate, and critic review
         if reply.tool_calls.is_empty() {
-            if reply.content.is_empty() && reply.finish_reason == "length" && empty_retries < 2 {
+            if reply.content.is_empty() && empty_retries < 2 {
                 empty_retries += 1;
                 boost_next = "empty-length".to_string();
-                h.event("sys", "empty-length", &format!("max_tokens exhausted (retry #{})", empty_retries));
+                h.event(
+                    "sys",
+                    "empty-output",
+                    &format!("empty response after reasoning (finish_reason={}, retry #{})", reply.finish_reason, empty_retries),
+                );
                 let mut um = BTreeMap::new();
                 um.insert("role".to_string(), jstr("user"));
                 um.insert(
                     "content".to_string(),
-                    jstr("[System] Your previous response spent all max_tokens inside reasoning. Keep reasoning concise and immediately emit a tool call or final answer."),
+                    jstr("[System] Your previous turn produced empty output after `</think>`. Keep reasoning brief and immediately emit your `<tool_call>` or final answer now."),
                 );
                 messages.push(json::Val::Obj(um));
                 continue;
             }
+            empty_retries = 0;
 
             let draft = if reply.content.is_empty() {
                 format!("Blocked: empty response (finish_reason={})", reply.finish_reason)
@@ -3853,6 +3858,8 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                         "\nBound execution/inspection tools ARE available right now: {}. Emit real `<tool_call><function=...>` calls (start with `todo` + `note` kind='plan' AND an actual inspection/execution tool) — do NOT fill the ledger without running real tools.",
                         exec_tools.join(", ")
                     )
+                } else if !h.plan.is_empty() && !h.verifications.is_empty() && !h.reflections.is_empty() && h.todos.iter().any(|t| !t.done) {
+                    "\nIf all work and verification are complete, call `todo` with `{\"action\":\"done_all\"}` now, then emit your final answer ending with `head: <sha|n/a>` and `verify: <command> => <observed result>`.".to_string()
                 } else {
                     String::new()
                 };

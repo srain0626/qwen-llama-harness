@@ -9801,15 +9801,6 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                 h.event("say", f"step {step}", content[:800])
 
             if not calls:
-                if not content and finish_reason == "length" and empty_retries < 2:
-                    empty_retries += 1
-                    boost_next = "empty-length"
-                    h.event("sys", "empty-length", f"max_tokens exhausted (retry #{empty_retries})")
-                    messages.append({"role": "user", "content":
-                                     "[System] Your previous response spent all max_tokens inside reasoning "
-                                     "(finish_reason=length). Keep reasoning concise and immediately emit a "
-                                     "tool call or final answer."})
-                    continue
                 parsed_all = parse_all_text_tool_calls(
                     content, extra_names=h._extra_tools.keys(), reasoning=reasoning
                 )
@@ -9822,7 +9813,17 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
                         }
                         for ci, (p_name, p_args) in enumerate(parsed_all)
                     ]
+                elif not content and empty_retries < 2:
+                    empty_retries += 1
+                    boost_next = "empty-length"
+                    h.event("sys", "empty-length", f"empty output after reasoning (finish_reason={finish_reason}, retry #{empty_retries})")
+                    messages.append({"role": "user", "content":
+                                     "[System] Your previous turn produced empty output after reasoning "
+                                     f"(finish_reason={finish_reason or 'stop'}). Keep reasoning concise and "
+                                     "immediately emit a `<tool_call>` or final answer now."})
+                    continue
                 else:
+                    empty_retries = 0
                     draft = content or f"Blocked: empty response (finish_reason={finish_reason or 'unknown'})"
                     gaps = quality_gaps(h, mode=q_mode, draft=draft,
                                         evidence_fields=evidence_fields,
