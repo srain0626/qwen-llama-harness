@@ -84,7 +84,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 
-VERSION = "3.14.1"
+VERSION = "3.15.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -926,6 +926,8 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0,
                     ct_caps[pk] = props[pk]
             if props.get("ferrum_backend"):
                 info["ferrum_backend"] = str(props.get("ferrum_backend"))
+                if provider not in ("openai-compat", "openai", "vllm", "sglang", "custom"):
+                    provider = "ferrum"
             if ct_caps:
                 info["chat_template_caps"] = ct_caps
                 info["backend_capabilities"] = normalize_backend_capabilities(
@@ -1069,10 +1071,16 @@ def default_config() -> dict:
             "max_obs_chars": 8000,
         },
         "backend": {
-            "provider": "llama.cpp",       # llama.cpp | openai-compat | custom
+            "provider": "llama.cpp",       # llama.cpp | ferrum | openai-compat | custom
             "api_base": "",                # optional override for top-level api_base
             "protocol": "openai-chat",     # reserved for future native/custom protocols
             "module_path": "",             # for provider=custom: path/to/backend.py[:factory]
+            "ferrum_path": "",             # optional explicit path to ferrum binary
+            "llama_server_path": "",       # optional explicit path to llama-server / llama binary
+            "model_path": "",              # optional GGUF path for UI/CLI managed server start
+            "start_cmd": "",               # optional custom start command (receives QWEN_BACKEND_PROVIDER env)
+            "stop_cmd": "",                # optional custom stop command
+            "extra_args": [],              # optional extra CLI args when spawning server directly
             "capabilities": {},            # optional explicit capability overrides
         },
         "remote": {},
@@ -3633,6 +3641,26 @@ class OpenAICompatBackend(InferenceBackend):
         )
         with urllib.request.urlopen(req, timeout=int(self.cfg.get("timeout_s", 600))) as r:
             return normalize_chat_response(json.loads(r.read()))
+
+
+def find_llama_server_binary(cfg: dict | None = None) -> str:
+    """Locate a `llama-server` / `llama` binary for managed local start."""
+    b_cfg = (cfg or {}).get("backend") if isinstance((cfg or {}).get("backend"), dict) else {}
+    custom = str(b_cfg.get("llama_server_path") or "").strip()
+    if custom:
+        expanded = os.path.expanduser(custom)
+        if os.path.isfile(expanded):
+            return os.path.abspath(expanded)
+    env_p = os.environ.get("LLAMA_SERVER_BIN", "").strip()
+    if env_p:
+        expanded = os.path.expanduser(env_p)
+        if os.path.isfile(expanded):
+            return os.path.abspath(expanded)
+    for name in ("llama-server", "llama"):
+        found = shutil.which(name)
+        if found:
+            return os.path.abspath(found)
+    return ""
 
 
 def find_ferrum_binary(cfg: dict | None = None) -> str:
@@ -10008,7 +10036,7 @@ def cmd_doctor(cfg: dict) -> int:
             mux.close_all()
     api_key = _resolve_api_key(cfg)
     print(f"API key:     {'configured' if api_key else 'not set (ok for local unauthenticated llama-server)'}")
-    info = probe_llama_server(cfg.get("api_base") or DEFAULT_API, api_key)
+    info = probe_llama_server(cfg.get("api_base") or DEFAULT_API, api_key, backend_cfg=cfg.get("backend"))
     print(f"API base:    {info['api_base']}")
     print(f"Reachable:   {'yes' if info['healthy'] else 'no'}")
     print(f"Models:      {', '.join(info['models']) or '(none detected)'}")

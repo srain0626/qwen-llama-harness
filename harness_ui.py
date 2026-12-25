@@ -106,6 +106,9 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("finetune.collect_dpo", "Collect DPO Pairs", "bool", None, "Dataset & Backend"),
     ("finetune.dir", "Fine-Tuning Dataset Dir", "str", None, "Dataset & Backend"),
     ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "ferrum", "openai-compat", "custom"), "Dataset & Backend"),
+    ("backend.model_path", "Server GGUF Model Path", "str", None, "Dataset & Backend"),
+    ("backend.start_cmd", "Server Custom Start Cmd", "str", None, "Dataset & Backend"),
+    ("backend.stop_cmd", "Server Custom Stop Cmd", "str", None, "Dataset & Backend"),
 ]
 
 _EVENT_HDR_RE = re.compile(r"^@@(think|cmd|result|say|peer|sys)(?:\s+(.*))?$")
@@ -719,6 +722,7 @@ class SysInfo:
         self.ram_load: float | None = None
         self.committed_pct: float | None = None
         self.llama_pid: int | None = None
+        self.proc_name: str = ""
         self.llama_ws: float | None = None
         self.llama_private: float | None = None
         self.llama_cpu: float | None = None
@@ -747,6 +751,7 @@ class SysInfo:
             "ram_load": round(self.ram_load, 1) if self.ram_load is not None else None,
             "committed_pct": round(self.committed_pct, 1) if self.committed_pct is not None else None,
             "llama_pid": self.llama_pid,
+            "proc_name": self.proc_name,
             "llama_ws": self.llama_ws,
             "llama_private": self.llama_private,
             "llama_cpu": round(self.llama_cpu, 1) if self.llama_cpu is not None else None,
@@ -953,6 +958,7 @@ class WindowsPdhSys:
             info.cpu_total = v.get("cpu_total")
             info.committed_pct = v.get("committed_pct")
             info.llama_pid = pid
+            info.proc_name = "ferrum" if (pid and prefix == "ferrum") else ("llama" if pid else "")
             info.llama_ws = v.get(f"{prefix}_ws")
             info.llama_private = v.get(f"{prefix}_private")
             ncpu = os.cpu_count() or 1
@@ -1008,6 +1014,7 @@ class PosixProcSys:
         self.prev_t: float | None = None
         self._proc_scan_t = 0.0
         self._llama_pid: int | None = None
+        self._proc_name: str = ""
         self._prev_pid_ticks: tuple[int, float] | None = None
         self._clk_tck = float(os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
 
@@ -1044,6 +1051,7 @@ class PosixProcSys:
                         comm = f.read().strip().lower()
                     if comm in ("ferrum", "llama-server", "llama", "llama-cli"):
                         self._llama_pid = int(name)
+                        self._proc_name = "ferrum" if comm == "ferrum" else "llama"
                         return self._llama_pid
                 except OSError:
                     continue
@@ -1054,6 +1062,7 @@ class PosixProcSys:
     def _poll_llama_proc(self, info: SysInfo, now: float) -> None:
         pid = self._find_llama_pid(now)
         info.llama_pid = pid
+        info.proc_name = self._proc_name if pid else ""
         if not pid:
             info.llama_ws = info.llama_private = info.llama_cpu = info.llama_elapsed = None
             self._prev_pid_ticks = None
@@ -1247,6 +1256,8 @@ class LlamaTelemetry:
         self.error: str | None = None
         self.api_base = harness.DEFAULT_API
         self.model: str | None = None
+        self.model_path: str | None = None
+        self.server_engine: str | None = None
         self.models: list[str] = []
         self.ftype: str | None = None
         self.n_ctx: int | None = None
@@ -1375,6 +1386,8 @@ class LlamaTelemetry:
             props = self.client.get_json("/props", timeout=0.9)
             if isinstance(props, dict):
                 self.model = props.get("model_alias") or self.model
+                self.model_path = str(props.get("model_path") or "") or self.model_path
+                self.server_engine = "ferrum" if props.get("ferrum_backend") else ("llama.cpp" if props else self.server_engine)
                 self.ftype = props.get("model_ftype") or self.ftype
                 ts = props.get("total_slots")
                 if isinstance(ts, int) and ts > 0:
@@ -1570,6 +1583,8 @@ class LlamaTelemetry:
             "error": self.error,
             "api_base": self.api_base,
             "model": self.model,
+            "model_path": self.model_path,
+            "server_engine": self.server_engine,
             "models": list(self.models),
             "ftype": self.ftype,
             "n_ctx": self.n_ctx,
@@ -1673,6 +1688,13 @@ class HarnessController:
         self.doctor_text = ""
         self.memory_result = ""
         self.evolve_result: dict | None = None
+        self._srv_lock = threading.Lock()
+        self._srv_action = ""
+        self._srv_action_ts = 0.0
+        self._srv_target_provider = ""
+        self._srv_last_msg = ""
+        self._last_known_model_path = ""
+        self._managed_proc: subprocess.Popen | None = None
         self._paths_from_cfg()
         self.telemetry = LlamaTelemetry(self.cfg, probe_network=auto_probe, live_path=self.live_path)
 
@@ -1739,6 +1761,8 @@ class HarnessController:
                 agent_ctx = int(disk_st.get("context_tokens") or 0)
         snap = self.telemetry.poll(force=force, agent_ctx_tokens=agent_ctx)
         if snap.get("online"):
+            if snap.get("model_path"):
+                self._last_known_model_path = str(snap["model_path"])
             self._probe_cache = {
                 "api_base": self.cfg.get("api_base") or harness.DEFAULT_API,
                 "healthy": True,
@@ -1746,8 +1770,387 @@ class HarnessController:
                 "models": snap.get("models") or ([snap["model"]] if snap.get("model") else []),
                 "n_ctx": snap.get("n_ctx") or 0,
                 "total_slots": snap.get("total_slots") or 1,
+                "server_engine": snap.get("server_engine"),
             }
         return snap
+
+    def _effective_provider(self) -> str:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        return str(b_cfg.get("provider") or "llama.cpp").strip().lower() or "llama.cpp"
+
+    def _parse_local_api_endpoint(self) -> tuple[str, int, bool]:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        raw = str(b_cfg.get("api_base") or self.cfg.get("api_base") or harness.DEFAULT_API).strip()
+        if "://" not in raw:
+            raw = "http://" + raw
+        pu = urllib.parse.urlparse(raw)
+        host = (pu.hostname or "127.0.0.1").strip()
+        port = pu.port or (443 if pu.scheme == "https" else 80)
+        is_local = host.lower() in ("127.0.0.1", "localhost", "0.0.0.0", "::1", "[::1]")
+        return host, int(port), is_local
+
+    @staticmethod
+    def _is_allowed_srv_exe(name: str) -> bool:
+        base = os.path.basename(str(name or "").replace("\\", "/")).strip().lower()
+        return base in {
+            "ferrum", "ferrum.exe",
+            "llama", "llama.exe",
+            "llama-server", "llama-server.exe",
+            "llama-cli", "llama-cli.exe",
+        }
+
+    @classmethod
+    def _win_pid_exe_name(cls, pid: int) -> str:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(1024)
+                    sz = ctypes.c_ulong(1024)
+                    if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                        return buf.value
+                finally:
+                    k32.CloseHandle(h)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=4, creationflags=0x08000000,
+            )
+            for line in (r.stdout or "").splitlines():
+                if line.startswith('"'):
+                    return line.split('"', 2)[1]
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    def _find_local_server_pids(self, port: int) -> list[int]:
+        pids: set[int] = set()
+        mp = self._managed_proc
+        if mp is not None and mp.poll() is None and mp.pid and mp.pid != os.getpid():
+            pids.add(int(mp.pid))
+        port_s = str(int(port))
+        if IS_WIN:
+            try:
+                r = subprocess.run(
+                    ["netstat", "-ano", "-p", "tcp"],
+                    capture_output=True, text=True, timeout=4, creationflags=0x08000000,
+                )
+                for line in (r.stdout or "").splitlines():
+                    parts = line.split()
+                    if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+                        continue
+                    local = parts[1]
+                    if ":" not in local or local.rsplit(":", 1)[1] != port_s:
+                        continue
+                    if not parts[4].isdigit():
+                        continue
+                    pid = int(parts[4])
+                    if pid <= 4 or pid == os.getpid():
+                        continue
+                    if self._is_allowed_srv_exe(self._win_pid_exe_name(pid)):
+                        pids.add(pid)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            inodes: set[str] = set()
+            port_hex = f"{int(port):04X}"
+            for tcp_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+                if not os.path.isfile(tcp_file):
+                    continue
+                try:
+                    with open(tcp_file, encoding="utf-8", errors="ignore") as f:
+                        next(f, None)
+                        for line in f:
+                            parts = line.split()
+                            if len(parts) >= 10 and parts[3] == "0A" and ":" in parts[1]:
+                                if parts[1].rsplit(":", 1)[1].upper() == port_hex:
+                                    inodes.add(f"socket:[{parts[9]}]")
+                except OSError:
+                    continue
+            if inodes and os.path.isdir("/proc"):
+                for name in os.listdir("/proc"):
+                    if not name.isdigit():
+                        continue
+                    pid = int(name)
+                    if pid <= 1 or pid == os.getpid():
+                        continue
+                    try:
+                        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="ignore") as f:
+                            comm = f.read().strip()
+                        if not self._is_allowed_srv_exe(comm):
+                            continue
+                        fd_dir = f"/proc/{pid}/fd"
+                        for fd in os.listdir(fd_dir):
+                            try:
+                                if os.readlink(os.path.join(fd_dir, fd)) in inodes:
+                                    pids.add(pid)
+                                    break
+                            except OSError:
+                                continue
+                    except OSError:
+                        continue
+            elif not os.path.isdir("/proc"):
+                try:
+                    r = subprocess.run(
+                        ["lsof", "-nP", f"-iTCP:{port_s}", "-sTCP:LISTEN", "-t"],
+                        capture_output=True, text=True, timeout=4,
+                    )
+                    for ln in (r.stdout or "").splitlines():
+                        if ln.strip().isdigit():
+                            pid = int(ln.strip())
+                            if pid <= 1 or pid == os.getpid():
+                                continue
+                            pr = subprocess.run(
+                                ["ps", "-p", str(pid), "-o", "comm="],
+                                capture_output=True, text=True, timeout=4,
+                            )
+                            if self._is_allowed_srv_exe(pr.stdout.strip()):
+                                pids.add(pid)
+                except Exception:  # noqa: BLE001
+                    pass
+        return sorted(pids)
+
+    def _stop_server_sync(self) -> tuple[bool, str]:
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        stop_cmd = str(b_cfg.get("stop_cmd") or "").strip()
+        host, port, is_local = self._parse_local_api_endpoint()
+        env = dict(os.environ)
+        env["QWEN_BACKEND_PROVIDER"] = self._effective_provider()
+        if stop_cmd:
+            try:
+                r = subprocess.run(
+                    stop_cmd, shell=True, env=env, capture_output=True, text=True, timeout=30,
+                    creationflags=(0x08000000 if IS_WIN else 0),
+                )
+                if r.returncode != 0:
+                    err = (r.stderr or r.stdout or f"rc={r.returncode}").strip()[:160]
+                    return False, f"stop_cmd 실패: {err}"
+            except Exception as e:  # noqa: BLE001
+                return False, f"stop_cmd 오류: {harness._redact(str(e))}"
+        elif not is_local:
+            return False, f"원격 서버({host}:{port})는 backend.stop_cmd 설정이 필요합니다"
+        else:
+            pids = self._find_local_server_pids(port)
+            if not pids:
+                with self.telemetry.lock:
+                    self.telemetry.online = False
+                    self.telemetry.slot = {}
+                    self.telemetry.busy_slots = 0
+                self._probe_cache["healthy"] = False
+                return True, "이미 꺼져 있음 (OFF)"
+            for pid in pids:
+                if IS_WIN:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        capture_output=True, creationflags=0x08000000, timeout=10,
+                    )
+                else:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+            if not IS_WIN:
+                deadline_sig = time.monotonic() + 3.0
+                while time.monotonic() < deadline_sig and self._find_local_server_pids(port):
+                    time.sleep(0.2)
+                for pid in self._find_local_server_pids(port):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        deadline = time.monotonic() + 10.0
+        api_key = harness._resolve_api_key(self.cfg)
+        while time.monotonic() < deadline:
+            still = self._find_local_server_pids(port) if (is_local and not stop_cmd) else []
+            if not still:
+                info = harness.probe_llama_server(
+                    self.cfg.get("api_base") or harness.DEFAULT_API, api_key, timeout=0.6,
+                    backend_cfg=self.cfg.get("backend"),
+                )
+                if not info.get("healthy"):
+                    break
+            time.sleep(0.35)
+        self._managed_proc = None
+        with self.telemetry.lock:
+            self.telemetry.online = False
+            self.telemetry.slot = {}
+            self.telemetry.busy_slots = 0
+            self.telemetry.props_at = 0.0
+        self._probe_cache["healthy"] = False
+        return True, "서버 종료됨 (OFF)"
+
+    def _start_server_sync(self, provider: str) -> tuple[bool, str]:
+        prov = str(provider or self._effective_provider()).strip().lower() or "llama.cpp"
+        b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
+        start_cmd = str(b_cfg.get("start_cmd") or "").strip()
+        host, port, is_local = self._parse_local_api_endpoint()
+        env = dict(os.environ)
+        env["QWEN_BACKEND_PROVIDER"] = prov
+        if start_cmd:
+            try:
+                subprocess.Popen(
+                    start_cmd, shell=True, env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=(0x08000000 if IS_WIN else 0),
+                    start_new_session=(not IS_WIN),
+                )
+            except Exception as e:  # noqa: BLE001
+                return False, f"start_cmd 오류: {harness._redact(str(e))}"
+        else:
+            if not is_local:
+                return False, f"원격 서버({host}:{port})는 backend.start_cmd 설정이 필요합니다"
+            model_path = os.path.expanduser(str(b_cfg.get("model_path") or self._last_known_model_path or "").strip())
+            if not model_path or not os.path.isfile(model_path):
+                return False, "모델 경로 미설정 — [4] Settings에서 backend.model_path 또는 backend.start_cmd 설정"
+            bin_path = harness.find_ferrum_binary(self.cfg) if prov == "ferrum" else harness.find_llama_server_binary(self.cfg)
+            if not bin_path:
+                return False, f"{prov} 실행 파일을 찾을 수 없습니다"
+            ctx_cfg = int(((self.cfg.get("context") or {}).get("n_ctx") or 0))
+            n_ctx = ctx_cfg if ctx_cfg > 0 else (self.telemetry.n_ctx or 65536)
+            api_key = harness._resolve_api_key(self.cfg)
+            bind_host = "127.0.0.1" if host in ("localhost", "127.0.0.1") else host
+            args = [
+                bin_path, "serve", "-m", model_path,
+                "--host", bind_host, "--port", str(port),
+                "-c", str(n_ctx), "-np", "2", "-kvu",
+                "-ctk", "q8_0", "-ctv", "q8_0",
+            ]
+            if api_key:
+                args.extend(["--api-key", api_key])
+            if prov == "ferrum":
+                args.extend(["--backend", "rocm", "--vram-reserve-mb", "128", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
+            else:
+                args.extend(["-ngl", "99", "-fa", "on", "--jinja"])
+            extra = b_cfg.get("extra_args")
+            if isinstance(extra, list):
+                args.extend(str(x) for x in extra if x is not None)
+            dash_cfg = self.cfg.get("dashboard") if isinstance(self.cfg.get("dashboard"), dict) else {}
+            log_p = os.path.normpath(os.path.expanduser(str(dash_cfg.get("log_file") or os.path.join(self.state_dir, "server.err.log"))))
+            try:
+                os.makedirs(os.path.dirname(log_p), exist_ok=True)
+                err_f = open(log_p, "ab")
+            except OSError:
+                err_f = subprocess.DEVNULL
+            try:
+                self._managed_proc = subprocess.Popen(
+                    args, env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_f,
+                    creationflags=((0x08000000 | 0x00000200) if IS_WIN else 0),
+                    start_new_session=(not IS_WIN),
+                )
+            except Exception as e:  # noqa: BLE001
+                if err_f is not subprocess.DEVNULL:
+                    err_f.close()
+                return False, f"서버 실행 실패: {harness._redact(str(e))}"
+            if err_f is not subprocess.DEVNULL:
+                err_f.close()
+        api_key = harness._resolve_api_key(self.cfg)
+        deadline = time.monotonic() + 180.0
+        while time.monotonic() < deadline:
+            mp = self._managed_proc
+            if mp is not None and mp.poll() is not None:
+                return False, f"{prov} 조기 종료 (rc={mp.returncode})"
+            info = harness.probe_llama_server(
+                self.cfg.get("api_base") or harness.DEFAULT_API, api_key, timeout=1.0,
+                backend_cfg=self.cfg.get("backend"),
+            )
+            if info.get("healthy"):
+                with self.telemetry.lock:
+                    self.telemetry.props_at = 0.0
+                self.poll_telemetry(force=True)
+                return True, f"서버 켜짐: {prov}"
+            time.sleep(1.0)
+        return False, f"{prov} 시작 시간 초과 (180s)"
+
+    def _spawn_srv_worker(self, action: str, target_provider: str, fn) -> dict:
+        with self._srv_lock:
+            if self._srv_action:
+                return {"ok": False, "action": self._srv_action, "error": f"이미 {self._srv_action} 진행 중…"}
+            self._srv_action = action
+            self._srv_action_ts = time.monotonic()
+            self._srv_target_provider = target_provider
+            self._srv_last_msg = f"{action} ({target_provider})…"
+        self._events.append({"kind": "sys", "label": "server", "body": self._srv_last_msg})
+
+        def _run():
+            ok, msg = False, "error"
+            try:
+                ok, msg = fn()
+            except Exception as e:  # noqa: BLE001
+                ok, msg = False, harness._redact(str(e))
+            finally:
+                with self._srv_lock:
+                    self._srv_action = ""
+                    self._srv_action_ts = 0.0
+                    self._srv_last_msg = msg
+                self._events.append({"kind": "sys", "label": "server" if ok else "server-err", "body": msg})
+
+        threading.Thread(target=_run, daemon=True).start()
+        return {"ok": True, "action": action, "target": target_provider, "message": self._srv_last_msg}
+
+    def server_power_status(self) -> dict:
+        with self._srv_lock:
+            elapsed = (time.monotonic() - self._srv_action_ts) if self._srv_action else 0.0
+            return {
+                "action": self._srv_action,
+                "elapsed_s": round(elapsed, 1),
+                "provider": self._effective_provider(),
+                "target": self._srv_target_provider,
+                "server_engine": self.telemetry.server_engine,
+                "last_msg": self._srv_last_msg,
+            }
+
+    def start_backend_server(self) -> dict:
+        prov = self._effective_provider()
+        return self._spawn_srv_worker("starting", prov, lambda: self._start_server_sync(prov))
+
+    def stop_backend_server(self, force: bool = False) -> dict:
+        _, ext_running = self._read_disk_status()
+        if not force and (self.is_running or ext_running or self.telemetry.busy_slots > 0):
+            return {
+                "ok": False, "busy": True,
+                "error": "작업 실행 중 — 취소(x) 후 끄거나 Shift+O로 강제 종료",
+            }
+        return self._spawn_srv_worker("stopping", self._effective_provider(), self._stop_server_sync)
+
+    def toggle_backend_server(self, force: bool = False) -> dict:
+        with self._srv_lock:
+            if self._srv_action:
+                return {"ok": False, "error": f"이미 {self._srv_action} 진행 중…"}
+        online = bool(self.telemetry.online or self._probe_cache.get("healthy"))
+        if online:
+            return self.stop_backend_server(force=force)
+        return self.start_backend_server()
+
+    def switch_backend_provider(self, target: str | None = None, restart_if_online: bool = True, force: bool = False) -> dict:
+        with self._srv_lock:
+            if self._srv_action:
+                return {"ok": False, "error": f"이미 {self._srv_action} 진행 중…"}
+        cur = self.telemetry.server_engine or self._effective_provider()
+        next_prov = str(target).strip().lower() if target else ("llama.cpp" if cur == "ferrum" else "ferrum")
+        if next_prov not in ("ferrum", "llama.cpp"):
+            return {"ok": False, "error": f"지원하지 않는 엔진: {next_prov}"}
+        online = bool(self.telemetry.online or self._probe_cache.get("healthy"))
+        if online and restart_if_online:
+            _, ext_running = self._read_disk_status()
+            if not force and (self.is_running or ext_running or self.telemetry.busy_slots > 0):
+                return {"ok": False, "busy": True, "error": "작업 실행 중 — 완료 후 전환하세요"}
+        self.save_settings({"backend.provider": next_prov})
+        if online and restart_if_online:
+            def _do_switch():
+                ok, msg = self._stop_server_sync()
+                if not ok:
+                    return False, msg
+                return self._start_server_sync(next_prov)
+            return self._spawn_srv_worker("switching", next_prov, _do_switch)
+        msg = f"엔진 설정됨: {next_prov} (o로 켜기)"
+        with self._srv_lock:
+            self._srv_last_msg = msg
+        return {"ok": True, "action": "", "target": next_prov, "message": msg}
 
     def reset_telemetry(self) -> dict:
         self.telemetry.reset_history()
@@ -2192,6 +2595,7 @@ class HarnessController:
                 "external_task": disk_st.get("task_id") if ext_running else None,
                 "conv_turns": sum(1 for m in self._conv_messages if m.get("role") == "user"),
                 "server": server,
+                "server_ctl": self.server_power_status(),
                 "telemetry": tel_snap,
                 "paused": tel_snap.get("paused", False),
                 "interval_s": tel_snap.get("interval_s", 1.0),
@@ -2291,6 +2695,8 @@ th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertic
   <span id="run-pill" class="pill">idle</span>
   <span id="rss-pill" class="pill">RSS -</span>
   <div class="hdr-ctl">
+    <button id="btn-srv-pwr" title="Turn inference server ON/OFF (o)">Server</button>
+    <button id="btn-srv-eng" title="Switch ferrum ↔ llama.cpp (f)">Engine</button>
     <button id="btn-pause" title="Pause telemetry">Pause</button>
     <select id="sel-int" title="Poll interval"><option value="0.5">0.5s</option><option value="1" selected>1s</option><option value="2">2s</option></select>
     <button id="btn-rst-tel" title="Reset graphs & counters">Reset Graphs</button>
@@ -2514,6 +2920,19 @@ function render(s){
   rp.textContent = s.running ? `agent: ${st.phase||''}` : (slot.processing ? `PROCESSING #${slot.task??''}` : (s.external_running ? `ext #${s.external_task}: ${st.phase||''}` : 'IDLE'));
   $('rss-pill').textContent = 'RSS ' + (s.rss_mb!=null ? s.rss_mb.toFixed(0)+'MB' : '-');
   $('btn-pause').textContent = s.paused ? 'Resume' : 'Pause';
+  const sc = s.server_ctl || {};
+  const eng = tel.server_engine || sc.provider || 'llama.cpp';
+  const bp = $('btn-srv-pwr');
+  const be = $('btn-srv-eng');
+  if (bp && be){
+    bp.disabled = !!sc.action;
+    be.disabled = !!sc.action;
+    if (sc.action === 'starting') bp.textContent = `Starting ${sc.elapsed_s||0}s…`;
+    else if (sc.action === 'stopping') bp.textContent = 'Stopping…';
+    else if (sc.action === 'switching') bp.textContent = `Switch→${sc.target||eng}…`;
+    else bp.textContent = online ? 'Server OFF' : 'Server ON';
+    be.textContent = `Engine: ${eng}`;
+  }
   $('btn-start').disabled = !!s.running;
   $('btn-cancel').disabled = !s.running;
   const ew = $('ext-warn');
@@ -2658,6 +3077,8 @@ $('prompt').onkeydown = e=>{ if((e.ctrlKey||e.metaKey)&&e.key==='Enter') startTa
 $('btn-cancel').onclick = async()=>{ try{ await api('/api/task/cancel',{method:'POST'}); toast('중지 요청됨'); }catch(e){ toast(e.message,true);} };
 $('btn-reset').onclick = async()=>{ try{ await api('/api/task/reset',{method:'POST'}); toast('대화 초기화 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-pause').onclick = async()=>{ try{ const r=await api('/api/action/pause',{method:'POST'}); toast(r.paused?'일시정지':'재개'); }catch(e){ toast(e.message,true);} };
+if ($('btn-srv-pwr')) $('btn-srv-pwr').onclick = async()=>{ try{ const r=await api('/api/server/toggle',{method:'POST',body:JSON.stringify({})}); toast(r.message||r.error||'ok',!r.ok); }catch(e){ toast(e.message,true);} };
+if ($('btn-srv-eng')) $('btn-srv-eng').onclick = async()=>{ try{ const r=await api('/api/server/switch',{method:'POST',body:JSON.stringify({})}); toast(r.message||r.error||'ok',!r.ok); }catch(e){ toast(e.message,true);} };
 $('sel-int').onchange = async()=>{ try{ await api('/api/action/interval',{method:'POST',body:JSON.stringify({interval_s:Number($('sel-int').value)})}); toast('주기 변경: '+$('sel-int').value+'s'); }catch(e){ toast(e.message,true);} };
 $('btn-rst-tel').onclick = async()=>{ try{ await api('/api/action/reset_telemetry',{method:'POST'}); toast('그래프 초기화 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-doctor').onclick = async()=>{ try{ toast('진단 중…'); await api('/api/action/doctor',{method:'POST'}); toast('진단 완료'); }catch(e){ toast(e.message,true);} };
@@ -2845,6 +3266,22 @@ class HarnessGuiServer:
                     if path == "/api/memory/search":
                         q = str(data.get("query") or "").strip()
                         self._json({"result": parent.ctrl.search_memory(q) if q else ""})
+                        return
+                    if path == "/api/server/toggle":
+                        self._json(parent.ctrl.toggle_backend_server(force=bool(data.get("force", False))))
+                        return
+                    if path == "/api/server/start":
+                        self._json(parent.ctrl.start_backend_server())
+                        return
+                    if path == "/api/server/stop":
+                        self._json(parent.ctrl.stop_backend_server(force=bool(data.get("force", False))))
+                        return
+                    if path == "/api/server/switch":
+                        self._json(parent.ctrl.switch_backend_provider(
+                            target=data.get("target") or None,
+                            restart_if_online=bool(data.get("restart_if_online", True)),
+                            force=bool(data.get("force", False)),
+                        ))
                         return
                     if path == "/api/settings":
                         self._json(parent.ctrl.save_settings(data))
@@ -3273,7 +3710,8 @@ def _panel_gpu(tel: dict, width: int, height: int, pal: dict) -> list[str]:
     lw = 10
     bw = max(8, p.inner - lw - 5)
     util = sysi.get("gpu_util")
-    p.add(_sty(_fit_width("llama GPU", lw), pal, "dim") + _bar(util, bw, pal, "warn") + _sty(f" {util:3.0f}%" if util is not None else "   -", pal, "fg"))
+    proc_lbl = "ferrum" if (sysi.get("proc_name") == "ferrum" or tel.get("server_engine") == "ferrum") else "llama"
+    p.add(_sty(_fit_width(f"{proc_lbl} GPU", lw), pal, "dim") + _bar(util, bw, pal, "warn") + _sty(f" {util:3.0f}%" if util is not None else "   -", pal, "fg"))
     gr = max(1, height - 6)
     graph, _ = _area_graph(ser.get("gpu") or [], bw, gr, vmax=100.0)
     for ln in graph:
@@ -3324,15 +3762,16 @@ def _panel_cpu_ram(tel: dict, width: int, height: int, pal: dict) -> list[str]:
             p.add(row_s, row_w)
     if inner_h >= 9:
         p.add(_sty(_fit_width("CPU 기록", lw), pal, "dim") + _sty(_spark(ser.get("cpu") or [], bw, vmax=100.0), pal, "ok"), lw + bw)
+    proc_lbl = "ferrum" if (sysi.get("proc_name") == "ferrum" or tel.get("server_engine") == "ferrum") else "llama"
     l_cpu = f"{sysi['llama_cpu']:.0f}%" if sysi.get("llama_cpu") is not None else "-"
-    p.kv("llama", f"CPU {l_cpu}" + (f" · pid {sysi['llama_pid']}" if sysi.get("llama_pid") else "") + (f" · {_fmt_dur(sysi.get('llama_elapsed'))}" if sysi.get("llama_elapsed") else ""), label_w=lw)
+    p.kv(proc_lbl, f"CPU {l_cpu}" + (f" · pid {sysi['llama_pid']}" if sysi.get("llama_pid") else "") + (f" · {_fmt_dur(sysi.get('llama_elapsed'))}" if sysi.get("llama_elapsed") else ""), label_w=lw)
     if sysi.get("ram_total"):
         used = sysi["ram_total"] - (sysi.get("ram_avail") or 0.0)
         pct = min(100.0, used * 100.0 / sysi["ram_total"])
         p.add(_sty(_fit_width("RAM", lw), pal, "dim") + _bar(pct, bw, pal, "err" if pct >= 92 else "cyan") + _sty(f" {pct:3.0f}%", pal, "fg"))
         p.kv("", f"{_fmt_gb(used)}/{_fmt_gb(sysi['ram_total'])} · 여유 {_fmt_gb(sysi.get('ram_avail'))}" + (f" · 커밋 {sysi['committed_pct']:.0f}%" if sysi.get("committed_pct") is not None else ""), label_w=lw)
     if sysi.get("llama_ws") is not None:
-        p.kv("llama 메모리", f"WS {_fmt_gb(sysi['llama_ws'])}" + (f" · Priv {_fmt_gb(sysi['llama_private'])}" if sysi.get("llama_private") is not None else ""), label_w=lw)
+        p.kv(f"{proc_lbl} 메모", f"WS {_fmt_gb(sysi['llama_ws'])}" + (f" · Priv {_fmt_gb(sysi['llama_private'])}" if sysi.get("llama_private") is not None else ""), label_w=lw)
     io_parts = []
     if sysi.get("disk_r") is not None:
         io_parts.append(f"R {_fmt_rate(sysi['disk_r'])} W {_fmt_rate(sysi.get('disk_w'))}")
@@ -3372,8 +3811,20 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
 
     # Header line
     clock = time.strftime("%H:%M:%S")
-    if not online:
-        badge_txt = " OFFLINE "
+    sctl = s.get("server_ctl") or {}
+    eng = tel.get("server_engine") or sctl.get("provider") or "llama.cpp"
+    s_act = sctl.get("action") or ""
+    if s_act == "starting":
+        badge_txt = f" STARTING {eng} {sctl.get('elapsed_s', 0):.0f}s "
+        badge = _sty(badge_txt, pal, "rev", "warn")
+    elif s_act == "stopping":
+        badge_txt = " STOPPING… "
+        badge = _sty(badge_txt, pal, "rev", "warn")
+    elif s_act == "switching":
+        badge_txt = f" SWITCH→{sctl.get('target') or eng} {sctl.get('elapsed_s', 0):.0f}s "
+        badge = _sty(badge_txt, pal, "rev", "warn")
+    elif not online:
+        badge_txt = " OFFLINE (o:켜기) "
         badge = _sty(badge_txt, pal, "rev", "err")
     elif s["running"]:
         badge_txt = " AGENT RUN "
@@ -3385,7 +3836,7 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
         badge_txt = " IDLE "
         badge = _sty(badge_txt, pal, "bold")
     model = tel.get("model") or sv.get("model") or "offline"
-    meta_parts = []
+    meta_parts = [f"[{eng}]"]
     if tel.get("ftype"):
         meta_parts.append(str(tel["ftype"]))
     n_ctx = tel.get("n_ctx") or sv.get("n_ctx")
@@ -3596,13 +4047,13 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
     elif ts.input_mode == "memory":
         foot = f"MEMORY SEARCH> {ts.input_buf}_   (Enter=search, Esc=cancel)"
     elif ts.tab == 0:
-        foot = f"n:Task  /:Mem  x:Cancel  p:Pause  r:Reset  v:Theme  +/-:{s.get('interval_s',1.0):.1f}s  Tab/1-4:Tabs  q:Quit"
+        foot = f"o:On/Off  f:Engine  n:Task  /:Mem  x:Cancel  p:Pause  r:Reset  v:Theme  +/-:{s.get('interval_s',1.0):.1f}s  Tab/1-4  q:Quit"
     elif ts.tab == 1:
-        foot = "n:Task  /:Mem  x:Cancel  c:Clear  m:Mode  t:Think  j/k:Scroll  v:Theme  Tab/1-4:Tabs  q:Quit"
+        foot = "o:On/Off  f:Engine  n:Task  /:Mem  x:Cancel  c:Clear  m:Mode  t:Think  j/k:Scroll  v:Theme  Tab/1-4  q:Quit"
     elif ts.tab == 2:
-        foot = "d:Doctor  e:Evolve  b:Benchmark  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4:Tabs  q:Quit"
+        foot = "o:On/Off  f:Engine  d:Doctor  e:Evolve  b:Bench  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4  q:Quit"
     else:
-        foot = "j/k:Move  Enter/Space:Edit  s:Save  R:Reload  v:Theme  Tab/1-4:Tabs  q:Quit"
+        foot = "o:On/Off  f:Engine  j/k:Move  Enter/Space:Edit  s:Save  R:Reload  v:Theme  Tab/1-4  q:Quit"
     if ts.notice and not ts.input_mode:
         foot = f"{ts.notice} | {foot}"
     lines.append(_sty(_fit_width(" " + foot, w), pal, "dim"))
@@ -3661,6 +4112,14 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
     if key == "p":
         res = ctrl.set_paused()
         ts.notice = "paused" if res["paused"] else "resumed"
+        return True
+    if key in ("o", "O"):
+        res = ctrl.toggle_backend_server(force=(key == "O"))
+        ts.notice = res.get("message") or res.get("error") or ""
+        return True
+    if key == "f":
+        res = ctrl.switch_backend_provider()
+        ts.notice = res.get("message") or res.get("error") or ""
         return True
     if key in ("+", "="):
         res = ctrl.set_interval(ctrl.telemetry.interval_s / 1.5)

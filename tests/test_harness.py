@@ -2514,6 +2514,135 @@ class PublicHarnessTests(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_tui_gui_server_power_toggle_and_engine_switch(self):
+        import harness_ui
+        import socket
+        import urllib.request
+
+        # Reserve an ephemeral port and release it for the dummy backend script
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        srv_py = os.path.join(self.tmp.name, "dummy_srv.py")
+        pid_file = os.path.join(self.tmp.name, "dummy_srv.pid")
+        cfg_file = os.path.join(self.tmp.name, "srv_cfg.json")
+        stop_py = os.path.join(self.tmp.name, "stop_dummy.py")
+
+        with open(srv_py, "w", encoding="utf-8") as f:
+            f.write(
+                "import http.server, json, os, sys\n"
+                "port, pidf = int(sys.argv[1]), sys.argv[2]\n"
+                "prov = os.environ.get('QWEN_BACKEND_PROVIDER', 'ferrum')\n"
+                "open(pidf, 'w').write(str(os.getpid()))\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "  def log_message(self, *a): pass\n"
+                "  def _j(self, obj):\n"
+                "    b = json.dumps(obj).encode()\n"
+                "    self.send_response(200); self.send_header('Content-Type','application/json')\n"
+                "    self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "  def do_GET(self):\n"
+                "    if self.path == '/health': self._j({'status':'ok'})\n"
+                "    elif self.path == '/v1/models': self._j({'data':[{'id':'m-test'}]})\n"
+                "    elif self.path == '/props':\n"
+                "      p = {'model_alias':'m-test','total_slots':2,'default_generation_settings':{'n_ctx':4096}}\n"
+                "      if prov == 'ferrum': p['ferrum_backend'] = 'mock-rocm'\n"
+                "      self._j(p)\n"
+                "    elif self.path == '/slots': self._j([{'id':0,'is_processing':False,'n_ctx':4096},{'id':1,'is_processing':False,'n_ctx':4096}])\n"
+                "    else: self._j({})\n"
+                "http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+            )
+        with open(stop_py, "w", encoding="utf-8") as f:
+            f.write(
+                "import os, signal, subprocess, sys\n"
+                "pf = sys.argv[1]\n"
+                "if os.path.isfile(pf):\n"
+                "  pid = int(open(pf).read().strip() or '0')\n"
+                "  if pid > 0:\n"
+                "    if os.name == 'nt': subprocess.run(['taskkill','/PID',str(pid),'/T','/F'], capture_output=True, creationflags=0x08000000)\n"
+                "    else:\n"
+                "      try: os.kill(pid, signal.SIGTERM)\n"
+                "      except OSError: pass\n"
+                "  try: os.remove(pf)\n"
+                "  except OSError: pass\n"
+            )
+
+        start_cmd = f'"{sys.executable}" "{srv_py}" {port} "{pid_file}"'
+        stop_cmd = f'"{sys.executable}" "{stop_py}" "{pid_file}"'
+        cfg = harness._deep_merge(self.cfg, {
+            "api_base": f"http://127.0.0.1:{port}/v1",
+            "backend": {"provider": "ferrum", "start_cmd": start_cmd, "stop_cmd": stop_cmd},
+        })
+        cfg["_config_path"] = cfg_file
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({k: v for k, v in cfg.items() if not k.startswith("_")}, f)
+
+        ctrl = harness_ui.HarnessController(cfg=cfg, config_path=cfg_file, auto_probe=True)
+        gui = None
+        try:
+            ts = harness_ui.TuiState(tab=0)
+            offline_frame = harness_ui.render_tui_frame(ctrl, ts, width=120, height=36, plain=True)
+            self.assertIn("OFFLINE (o:켜기)", offline_frame)
+            self.assertIn("[ferrum]", offline_frame)
+            self.assertIn("o:On/Off", offline_frame)
+            self.assertIn("f:Engine", offline_frame)
+
+            # Turn ON with 'o'
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "o"))
+            boot_frame = harness_ui.render_tui_frame(ctrl, ts, width=120, height=36, plain=True)
+            self.assertTrue("STARTING" in boot_frame or "IDLE" in boot_frame)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if ctrl.telemetry.online and not ctrl.server_power_status()["action"]:
+                    break
+                time.sleep(0.15)
+            self.assertTrue(ctrl.telemetry.online)
+            self.assertEqual(ctrl.telemetry.server_engine, "ferrum")
+
+            # Busy guard blocks normal 'o', allows Shift+O force
+            ctrl.telemetry.busy_slots = 1
+            res_busy = ctrl.toggle_backend_server(force=False)
+            self.assertFalse(res_busy["ok"])
+            self.assertTrue(res_busy.get("busy"))
+            ctrl.telemetry.busy_slots = 0
+
+            # Switch engine ferrum -> llama.cpp via 'f'
+            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "f"))
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                if ctrl.telemetry.online and ctrl.telemetry.server_engine == "llama.cpp" and not ctrl.server_power_status()["action"]:
+                    break
+                time.sleep(0.2)
+            self.assertTrue(ctrl.telemetry.online)
+            self.assertEqual(ctrl.telemetry.server_engine, "llama.cpp")
+            with open(cfg_file, encoding="utf-8") as cf:
+                disk_cfg = json.load(cf)
+            self.assertEqual(disk_cfg["backend"]["provider"], "llama.cpp")
+
+            # Web GUI endpoints /api/server/toggle & /api/server/switch respond cleanly
+            gui = harness_ui.HarnessGuiServer(ctrl, port=0)
+            gui.start_background()
+            hdr = {"Content-Type": "application/json", "X-Harness-Token": gui.token}
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{gui.port}/api/server/toggle",
+                data=b'{"force":true}', headers=hdr, method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = json.loads(r.read().decode())
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["action"], "stopping")
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if not ctrl.telemetry.online and not ctrl.server_power_status()["action"]:
+                    break
+                time.sleep(0.15)
+            self.assertFalse(ctrl.telemetry.online)
+        finally:
+            if gui is not None:
+                gui.shutdown()
+            subprocess.run([sys.executable, stop_py, pid_file], capture_output=True)
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
