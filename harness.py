@@ -375,7 +375,12 @@ class ThinkRouter:
             self.last_wire_level, self.last_pace = self.mode, ""
             return self.mode, ""
         kv_mutates = bool(self.backend_caps.get("kv_prefix_mutates_on_effort_change", True))
-        if not kv_mutates or est_prompt_tokens <= self.kv_switch_max_tokens:
+        # Meta Muse Glimmer injects `Reasoning strength: <level>.` inside `<|start|>system`,
+        # so once turn 0 picks an anchor level we lock wire_level immediately (threshold 0)
+        # to keep `<|start|>system` 100% KV-invariant from turn 1 onward.
+        is_muse = bool(self.backend_caps.get("is_muse_glimmer", False))
+        switch_limit = 0 if (is_muse and self.anchor_level) else self.kv_switch_max_tokens
+        if not kv_mutates or (est_prompt_tokens <= switch_limit and not (is_muse and self.anchor_level)):
             if est_prompt_tokens <= 0 or not self.anchor_level:
                 self.anchor_level = call_level
             pace = "focused" if call_level == "med" else ("concise" if call_level == "off" else "")
@@ -779,19 +784,29 @@ def _resolve_api_key(cfg: dict) -> str:
     return ""
 
 
+def is_muse_glimmer_model(model_id: str | None, model_file: str | None = None) -> bool:
+    """Detect Meta Muse Glimmer (`Muse-Glimmer-1.0`, `Muse-Glimmer-1.5-30B`, `muse-glimmer` GGUF)."""
+    hay = f"{model_id or ''} {model_file or ''}".lower()
+    return ("glimmer" in hay) or ("muse-glimmer" in hay) or ("muse_glimmer" in hay)
+
+
 def normalize_backend_capabilities(provider: str, chat_template_caps: dict | None = None,
-                                   overrides: dict | None = None) -> dict:
+                                   overrides: dict | None = None,
+                                   model_hint: str = "") -> dict:
     """Build normalized capability flags across llama.cpp, OpenAI-compat, and custom backends."""
     prov = str(provider or "llama.cpp").strip().lower() or "llama.cpp"
     ct = chat_template_caps if isinstance(chat_template_caps, dict) else {}
+    is_muse = is_muse_glimmer_model(model_hint)
+    muse_levels = ["low", "medium", "high", "xhigh"]
     if prov in ("openai-compat", "openai", "vllm", "sglang"):
         caps = {
             "provider": prov,
+            "is_muse_glimmer": is_muse,
             "supports_thinking_toggle": False,
-            "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", False)),
-            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or ["low", "medium", "high"]),
+            "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", is_muse)),
+            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or (muse_levels if is_muse else ["low", "medium", "high"])),
             "supports_per_request_thinking_budget": False,
-            "kv_prefix_mutates_on_effort_change": False,
+            "kv_prefix_mutates_on_effort_change": is_muse,
             "supports_slots_endpoint": False,
             "supports_top_k": False,
             "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
@@ -799,11 +814,12 @@ def normalize_backend_capabilities(provider: str, chat_template_caps: dict | Non
     elif prov == "ferrum":
         caps = {
             "provider": "ferrum",
+            "is_muse_glimmer": is_muse,
             "supports_thinking_toggle": True,
             "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", True)),
-            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or ["low", "high", "xhigh"]),
+            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or (muse_levels if is_muse else ["low", "high", "xhigh"])),
             "supports_per_request_thinking_budget": bool(ct.get("supports_per_request_thinking_budget", True)),
-            "kv_prefix_mutates_on_effort_change": bool(ct.get("kv_prefix_mutates_on_effort_change", False)),
+            "kv_prefix_mutates_on_effort_change": bool(ct.get("kv_prefix_mutates_on_effort_change", is_muse)),
             "supports_slots_endpoint": True,
             "supports_top_k": True,
             "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
@@ -812,9 +828,10 @@ def normalize_backend_capabilities(provider: str, chat_template_caps: dict | Non
         # llama.cpp (default) or custom starting from llama.cpp defaults unless overridden
         caps = {
             "provider": prov,
+            "is_muse_glimmer": is_muse,
             "supports_thinking_toggle": True,
-            "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", False)),
-            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or []),
+            "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", is_muse)),
+            "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or (muse_levels if is_muse else [])),
             "supports_per_request_thinking_budget": bool(ct.get("supports_per_request_thinking_budget", False)),
             "kv_prefix_mutates_on_effort_change": True,
             "supports_slots_endpoint": prov == "llama.cpp",
@@ -930,11 +947,15 @@ def probe_llama_server(api_url: str, api_key: str = "", timeout: float = 4.0,
                     provider = "ferrum"
             if ct_caps:
                 info["chat_template_caps"] = ct_caps
-                info["backend_capabilities"] = normalize_backend_capabilities(
-                    provider, ct_caps, b_cfg.get("capabilities")
-                )
     except Exception:  # noqa: BLE001
         pass
+    model_hint = f"{info.get('model') or ''} {info.get('model_file') or ''}"
+    info["backend_capabilities"] = normalize_backend_capabilities(
+        provider,
+        info.get("chat_template_caps") or None,
+        b_cfg.get("capabilities"),
+        model_hint=model_hint,
+    )
     return info
 
 
@@ -1080,6 +1101,8 @@ def default_config() -> dict:
             "ferrum_path": "",             # optional explicit path to ferrum binary
             "llama_server_path": "",       # optional explicit path to llama-server / llama binary
             "model_path": "",              # optional GGUF path for UI/CLI managed server start
+            "draft_model_path": "",        # optional DFlash / DFlash-2 / draft GGUF path for speculative decoding
+            "spec_type": "auto",           # auto | draft-mtp | draft-dflash | draft-dflash2 | ngram | none
             "start_cmd": "",               # optional custom start command (receives QWEN_BACKEND_PROVIDER env)
             "stop_cmd": "",                # optional custom stop command
             "extra_args": [],              # optional extra CLI args when spawning server directly
@@ -3570,15 +3593,21 @@ class LlamaCppBackend(InferenceBackend):
         v1_base, _ = _normalize_api(str(b_cfg.get("api_base") or self.cfg.get("api_base") or DEFAULT_API))
         api_key = _resolve_api_key(self.cfg)
         caps = budgets.get("backend_capabilities") if isinstance(budgets.get("backend_capabilities"), dict) else self.capabilities()
+        is_muse = bool(caps.get("is_muse_glimmer")) or is_muse_glimmer_model(model)
+        cfg_temp = float(self.cfg.get("temperature", 0.6))
+        eff_temp = (
+            1.0 if (is_muse and not self.cfg.get("lock_sampling") and abs(cfg_temp - 0.6) < 1e-6) else cfg_temp
+        ) if temperature is None else float(temperature)
         payload: dict = {
             "model": model,
             "messages": messages,
             "max_tokens": budgets["max_tokens"],
-            "temperature": float(self.cfg.get("temperature", 0.6) if temperature is None else temperature),
+            "temperature": eff_temp,
             "top_p": float(self.cfg.get("top_p", 0.95)),
         }
         if caps.get("supports_top_k", True):
-            payload["top_k"] = int(self.cfg.get("top_k", 20))
+            cfg_tk = int(self.cfg.get("top_k", 20))
+            payload["top_k"] = 64 if (is_muse and not self.cfg.get("lock_sampling") and cfg_tk == 20) else cfg_tk
         if caps.get("supports_thinking_toggle", True):
             ct_kw: dict = {"enable_thinking": bool(budgets.get("enable_thinking", True))}
             eff = budgets.get("reasoning_effort")
@@ -3621,15 +3650,21 @@ class OpenAICompatBackend(InferenceBackend):
         v1_base, _ = _normalize_api(str(b_cfg.get("api_base") or self.cfg.get("api_base") or DEFAULT_API))
         api_key = _resolve_api_key(self.cfg)
         caps = budgets.get("backend_capabilities") if isinstance(budgets.get("backend_capabilities"), dict) else self.capabilities()
+        is_muse = bool(caps.get("is_muse_glimmer")) or is_muse_glimmer_model(model)
+        cfg_temp = float(self.cfg.get("temperature", 0.6))
+        eff_temp = (
+            1.0 if (is_muse and not self.cfg.get("lock_sampling") and abs(cfg_temp - 0.6) < 1e-6) else cfg_temp
+        ) if temperature is None else float(temperature)
         payload: dict = {
             "model": model,
             "messages": messages,
             "max_tokens": budgets["max_tokens"],
-            "temperature": float(self.cfg.get("temperature", 0.6) if temperature is None else temperature),
+            "temperature": eff_temp,
             "top_p": float(self.cfg.get("top_p", 0.95)),
         }
         if caps.get("supports_top_k", False):
-            payload["top_k"] = int(self.cfg.get("top_k", 20))
+            cfg_tk = int(self.cfg.get("top_k", 20))
+            payload["top_k"] = 64 if (is_muse and not self.cfg.get("lock_sampling") and cfg_tk == 20) else cfg_tk
         eff = budgets.get("reasoning_effort")
         if budgets.get("enable_thinking") and eff and caps.get("supports_reasoning_effort"):
             payload["reasoning_effort"] = eff
@@ -3927,25 +3962,46 @@ def _normalize_tool_args(name: str, args: dict, default_shell: str = "direct") -
 
 _TOOL_NAME_ALIASES: dict[str, str] = {
     "bash": "run_command",
+    "bash.exec": "run_command",
     "sh": "run_command",
     "shell": "run_command",
+    "shell.exec": "run_command",
     "terminal": "run_command",
+    "terminal.exec": "run_command",
     "exec": "run_command",
     "cmd": "run_command",
+    "cmd.exec": "run_command",
+    "system.run": "run_command",
+    "command.run": "run_command",
     "powershell": "run_command",
     "pwsh": "run_command",
     "cat": "read_file",
     "view_file": "read_file",
     "open_file": "read_file",
     "read": "read_file",
+    "file.read": "read_file",
+    "fs.read": "read_file",
     "write": "write_file",
+    "file.write": "write_file",
+    "fs.write": "write_file",
     "edit": "edit_file",
     "replace": "edit_file",
+    "file.edit": "edit_file",
+    "fs.edit": "edit_file",
+    "file.patch": "edit_file",
     "rg": "grep",
     "search": "grep",
     "find_in_files": "grep",
+    "search.grep": "grep",
+    "code.grep": "grep",
+    "fs.grep": "grep",
     "ls": "list_dir",
     "dir": "list_dir",
+    "file.list": "list_dir",
+    "fs.list": "list_dir",
+    "web.search": "web_search",
+    "web.browse": "web_browse",
+    "browser.open": "web_browse",
 }
 
 
@@ -4043,6 +4099,91 @@ def _parse_xml_tool_calls_all(text: str, allowed_extra: set[str]) -> list[tuple[
     return found
 
 
+def _strip_single_outer_newline(raw_v: str) -> str:
+    if raw_v.startswith("\r\n"):
+        raw_v = raw_v[2:]
+    elif raw_v.startswith("\n"):
+        raw_v = raw_v[1:]
+    if raw_v.endswith("\r\n"):
+        raw_v = raw_v[:-2]
+    elif raw_v.endswith("\n"):
+        raw_v = raw_v[:-1]
+    return raw_v
+
+
+def _coerce_xml_param_value(raw_v: str) -> object:
+    raw_v = _strip_single_outer_newline(raw_v)
+    v_str = raw_v.strip()
+    if v_str and (v_str[0] in "{[\"" or v_str in ("true", "false", "null")
+                  or re.fullmatch(r"-?\d+(?:\.\d+)?", v_str)):
+        try:
+            return json.loads(v_str)
+        except json.JSONDecodeError:
+            return raw_v
+    return raw_v
+
+
+def extract_muse_glimmer_channels(content: str, reasoning: str = "") -> tuple[str, str]:
+    """Extract Meta Muse Glimmer `to=self<|message|>...<|eom|>` private reasoning
+    and strip channel headers / turn markers (`<|start|>...<|message|>`, `<|eom|>`, `<|eot|>`)."""
+    raw = content or ""
+    r_parts: list[str] = [reasoning.strip()] if (reasoning and reasoning.strip()) else []
+    if "to=self<|message|>" in raw:
+        def _pull_self(m: re.Match) -> str:
+            body = (m.group(1) or "").strip()
+            if body:
+                r_parts.append(body)
+            return ""
+        raw = re.sub(
+            r"(?:<\|start\|>\s*(?:assistant\s+)?)?to=self<\|message\|>(.*?)(?:<\|eom\|>|<\|eot\|>|$)",
+            _pull_self,
+            raw,
+            flags=re.S,
+        )
+    if "<|start|>" in raw or "<|message|>" in raw:
+        raw = re.sub(r"<\|start\|>[^<]*?<\|message\|>", "", raw)
+    for tok in ("<|begin_of_text|>", "<|end_of_text|>", "<|eom|>", "<|eot|>"):
+        if tok in raw:
+            raw = raw.replace(tok, "")
+    return raw.strip(), "\n\n".join(p for p in r_parts if p).strip()
+
+
+def _parse_atem_tool_calls_all(text: str, allowed_extra: set[str]) -> list[tuple[str, dict]]:
+    """Parse one or more Meta Muse Glimmer ATEM `<atem:invoke name=\"...\">` tool calls."""
+    if "<atem:invoke" not in text:
+        return []
+    blocks = re.findall(r"<atem:function_calls>\s*(.*?)\s*(?:</atem:function_calls>|$)", text, re.S)
+    candidates = blocks if blocks else [text]
+    found: list[tuple[str, dict]] = []
+    for blk in candidates:
+        for im in re.finditer(
+            r"<atem:invoke\s+name=[\"']([A-Za-z0-9_.-]+)[\"']\s*>(.*?)(?:</atem:invoke>|(?=<atem:invoke\b)|$)",
+            blk,
+            re.S,
+        ):
+            name, inner = im.group(1).strip(), im.group(2)
+            if not _is_known_tool_name(name, allowed_extra):
+                continue
+            stripped = inner.strip()
+            if stripped.startswith("{") and "<atem:parameter" not in stripped:
+                try:
+                    obj = json.loads(stripped)
+                    if isinstance(obj, dict):
+                        found.append((name, obj))
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            params: dict = {}
+            for pm in re.finditer(
+                r"<atem:parameter\s+name=[\"']([A-Za-z0-9_.-]+)[\"']\s*>(.*?)(?:</atem:parameter>|(?=<atem:parameter\b)|$)",
+                inner,
+                re.S,
+            ):
+                params[pm.group(1).strip()] = _coerce_xml_param_value(pm.group(2))
+            found.append((name, params))
+    return found
+
+
 def _parse_xml_tool_call(text: str, allowed_extra: set[str]) -> tuple[str, dict] | None:
     """Parse Qwen XML <tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>."""
     found = _parse_xml_tool_calls_all(text, allowed_extra)
@@ -4051,9 +4192,12 @@ def _parse_xml_tool_call(text: str, allowed_extra: set[str]) -> tuple[str, dict]
 
 def parse_all_text_tool_calls(content: str, extra_names=None,
                               reasoning: str = "") -> list[tuple[str, dict]]:
-    """Rescue one or more XML, JSON (OpenAI/Anthropic `input`), or Markdown (`**tool**` + fenced JSON) tool calls."""
+    """Rescue one or more ATEM, XML, JSON (OpenAI/Anthropic `input`), or Markdown (`**tool**` + fenced JSON) tool calls."""
     allowed_extra = set(extra_names or ())
-    raw_content = content or ""
+    raw_content, _ = extract_muse_glimmer_channels(content or "", "")
+    atem_calls = _parse_atem_tool_calls_all(raw_content, allowed_extra)
+    if atem_calls:
+        return atem_calls
     xml_calls = _parse_xml_tool_calls_all(raw_content, allowed_extra)
     if xml_calls:
         return xml_calls
@@ -4124,10 +4268,15 @@ def parse_all_text_tool_calls(content: str, extra_names=None,
     if json_calls:
         return json_calls
 
-    # Rescue reasoning-content `<tool_call>` / `<function=` leakage.
-    if reasoning and ("<tool_call>" in reasoning[-2000:] or "<function=" in reasoning[-2000:]):
-        tail = reasoning[-2000:]
-        return _parse_xml_tool_calls_all(tail, allowed_extra)
+    # Rescue reasoning-content `<atem:invoke` / `<tool_call>` / `<function=` leakage.
+    if reasoning:
+        tail = reasoning[-2500:]
+        if "<atem:invoke" in tail:
+            atem_tail = _parse_atem_tool_calls_all(tail, allowed_extra)
+            if atem_tail:
+                return atem_tail
+        if "<tool_call>" in tail or "<function=" in tail:
+            return _parse_xml_tool_calls_all(tail, allowed_extra)
     return []
 
 
@@ -4562,7 +4711,9 @@ def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
     detected_slots = 1
     model_meta = {"model_ftype": "", "model_file": "", "n_params": None,
                   "model_size": None, "build_info": ""}
-    backend_caps = normalize_backend_capabilities(provider, None, b_cfg.get("capabilities"))
+    backend_caps = normalize_backend_capabilities(
+        provider, None, b_cfg.get("capabilities"), model_hint=configured_model
+    )
     if configured_model == "auto" or configured_ctx == 0:
         if provider == "custom":
             try:
@@ -4573,6 +4724,7 @@ def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
             info = probe_llama_server(
                 str(b_cfg.get("api_base") or cfg.get("api_base") or DEFAULT_API),
                 _resolve_api_key(cfg),
+                backend_cfg=b_cfg,
             )
         if configured_model == "auto":
             configured_model = info.get("model") or "qwen"
@@ -4588,7 +4740,15 @@ def _select_model_and_budgets(cfg: dict, think: str) -> tuple[str, dict]:
         if isinstance(info.get("backend_capabilities"), dict):
             backend_caps = dict(info["backend_capabilities"])
         elif isinstance(info.get("chat_template_caps"), dict):
-            backend_caps = normalize_backend_capabilities(provider, info["chat_template_caps"], b_cfg.get("capabilities"))
+            backend_caps = normalize_backend_capabilities(
+                provider, info["chat_template_caps"], b_cfg.get("capabilities"),
+                model_hint=f"{configured_model} {model_meta.get('model_file') or ''}",
+            )
+    if is_muse_glimmer_model(configured_model, model_meta.get("model_file")) and not backend_caps.get("is_muse_glimmer"):
+        backend_caps = normalize_backend_capabilities(
+            provider, None, b_cfg.get("capabilities"),
+            model_hint=f"{configured_model} {model_meta.get('model_file') or ''}",
+        )
     if not cfg.get("allow_think_override", True):
         think = normalize_think(cfg.get("think") or "auto")
     budgets = compute_context_budgets(cfg, think, detected_n_ctx=detected_ctx)
@@ -9778,9 +9938,10 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             choice = body["choices"][0]
             finish_reason = choice.get("finish_reason") or ""
             msg = choice["message"]
-            content = (msg.get("content") or "").strip()
+            raw_content = (msg.get("content") or "").strip()
             calls = msg.get("tool_calls") or []
-            reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+            raw_reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+            content, reasoning = extract_muse_glimmer_channels(raw_content, raw_reasoning)
             think_router.record_call(
                 step=step, tier=step_tier, level=call_level, reason=call_reason,
                 reasoning_chars=len(reasoning),

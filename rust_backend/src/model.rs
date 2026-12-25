@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::backend_cpu::{apply_rope_neox, gated_delta_net_step, grouped_rms_norm, rms_norm, rms_norm_unit, sigmoid, silu, softmax_inplace, softplus};
+use crate::backend_cpu::{apply_rope_neox, apply_rope_norm, gated_delta_net_step, grouped_rms_norm, rms_norm, rms_norm_unit, sigmoid, silu, softmax_inplace, softplus};
 use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::hybrid::{GpuBuffer, HybridEngine};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
@@ -28,11 +28,13 @@ pub enum ModelArch {
     Qwen3,
     Qwen3Moe,
     Qwen4Exp,
+    MuseGlimmer,
 }
 
 impl ModelArch {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "muse-glimmer" | "muse_glimmer" | "museglimmer" | "glimmer" => Self::MuseGlimmer,
             "qwen4exp" | "qwen4" => Self::Qwen4Exp,
             "qwen3moe" => Self::Qwen3Moe,
             "qwen3" => Self::Qwen3,
@@ -46,6 +48,10 @@ impl ModelArch {
         self == Self::Qwen4Exp
     }
 
+    pub fn is_muse_glimmer(self) -> bool {
+        self == Self::MuseGlimmer
+    }
+
     pub fn has_recurrent(self) -> bool {
         self == Self::Qwen4Exp
     }
@@ -56,6 +62,7 @@ pub enum SpecType {
     None,
     Ngram,
     DraftMtp,
+    DraftDFlash,
 }
 
 impl SpecType {
@@ -63,6 +70,7 @@ impl SpecType {
         match s.trim().to_ascii_lowercase().as_str() {
             "ngram" | "ngram-simple" | "prompt-lookup" => Self::Ngram,
             "draft-mtp" | "mtp" => Self::DraftMtp,
+            "draft-dflash" | "draft-dflash2" | "dflash" | "dflash2" => Self::DraftDFlash,
             _ => Self::None,
         }
     }
@@ -189,6 +197,10 @@ pub struct ModelConfig {
     pub ple_head_vocab_sizes: Vec<u64>,
     pub ple_layer_multipliers: Vec<u64>,
     pub recurrent_layers: Vec<bool>,
+    pub sliding_window: usize,
+    pub sliding_window_layers: Vec<bool>,
+    pub no_rope_layers: Vec<bool>,
+    pub rope_is_norm: bool,
     pub compress_ratios: Vec<i32>,
     pub context_length: usize,
 }
@@ -214,7 +226,13 @@ impl ModelConfig {
         let n_kv_heads = get_u("attention.head_count_kv").unwrap_or(n_heads).max(1);
         let head_dim = get_u("attention.key_length").unwrap_or(n_embd / n_heads).max(1);
         let rope_dim = get_u("rope.dimension_count").unwrap_or(head_dim).min(head_dim);
-        let rope_freq_base = get_f("rope.freq_base").unwrap_or(if arch.is_qwen4() { 10_000_000.0 } else { 10_000.0 });
+        let rope_freq_base = get_f("rope.freq_base").unwrap_or(if arch.is_qwen4() {
+            10_000_000.0
+        } else if arch.is_muse_glimmer() {
+            500_000.0
+        } else {
+            10_000.0
+        });
         let rms_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
         let n_ff = get_u("feed_forward_length").unwrap_or(n_embd * 4);
         let n_experts = get_u("expert_count").unwrap_or(0);
@@ -281,12 +299,62 @@ impl ModelConfig {
                     .map(|l| arch.is_qwen4() && l < n_layers && ((l + 1) % full_attn_interval) != 0)
                     .collect()
             });
+        let sliding_window = get_u("attention.sliding_window")
+            .or_else(|| get_u("sliding_window"))
+            .or_else(|| get_u("attention.sliding_window_size"))
+            .unwrap_or(if arch.is_muse_glimmer() { 2048 } else { 0 });
+        let sliding_window_layers = gguf
+            .metadata
+            .get(&format!("{}.attention.sliding_window_layers", p))
+            .and_then(|v| v.as_bool_array())
+            .or_else(|| {
+                gguf.metadata
+                    .get(&format!("{}.attention.layer_types", p))
+                    .or_else(|| gguf.metadata.get(&format!("{}.layer_types", p)))
+                    .and_then(|v| v.as_str_array())
+                    .map(|arr| {
+                        arr.into_iter()
+                            .map(|s| s.to_ascii_lowercase().contains("sliding"))
+                            .collect()
+                    })
+            })
+            .unwrap_or_else(|| {
+                (0..(n_layers + n_nextn_layers))
+                    .map(|l| {
+                        sliding_window > 0
+                            && (if arch.is_muse_glimmer() {
+                                l < n_layers && ((l + 1) % full_attn_interval) != 0
+                            } else {
+                                false
+                            })
+                    })
+                    .collect()
+            });
+        let no_rope_layers = gguf
+            .metadata
+            .get(&format!("{}.attention.no_rope_layers", p))
+            .or_else(|| gguf.metadata.get(&format!("{}.rope.no_rope_layers", p)))
+            .and_then(|v| v.as_bool_array())
+            .unwrap_or_else(|| {
+                // Meta Muse Glimmer uses selective RoPE on SWA layers and NoPE on global layers by default.
+                (0..(n_layers + n_nextn_layers))
+                    .map(|l| {
+                        arch.is_muse_glimmer()
+                            && sliding_window > 0
+                            && !sliding_window_layers.get(l).copied().unwrap_or(false)
+                    })
+                    .collect()
+            });
+        let rope_is_norm = gguf
+            .get_u32(&format!("{}.rope.scaling.original_context_length", p))
+            .map(|_| arch.is_muse_glimmer())
+            .unwrap_or(arch.is_muse_glimmer());
         let compress_ratios = gguf
             .metadata
             .get(&format!("{}.attention.compress_ratios", p))
             .and_then(|v| v.as_i32_array())
             .unwrap_or_default();
-        let context_length = get_u("context_length").unwrap_or(4096);
+        let context_length = get_u("context_length").unwrap_or(if arch.is_muse_glimmer() { 1_048_576 } else { 4096 });
 
         Self {
             arch_str,
@@ -328,6 +396,10 @@ impl ModelConfig {
             ple_head_vocab_sizes,
             ple_layer_multipliers,
             recurrent_layers,
+            sliding_window,
+            sliding_window_layers,
+            no_rope_layers,
+            rope_is_norm,
             compress_ratios,
             context_length,
         }
@@ -376,6 +448,18 @@ impl ModelConfig {
 
     pub fn is_ple_layer(&self, l: usize) -> bool {
         self.ple_layers.contains(&l)
+    }
+
+    pub fn layer_sliding_window(&self, l: usize) -> usize {
+        if self.sliding_window > 0 && self.sliding_window_layers.get(l).copied().unwrap_or(false) {
+            self.sliding_window
+        } else {
+            0
+        }
+    }
+
+    pub fn layer_uses_rope(&self, l: usize) -> bool {
+        !self.no_rope_layers.get(l).copied().unwrap_or(false)
     }
 
     pub fn layer_qsa_kpool(&self, l: usize) -> usize {
@@ -599,6 +683,7 @@ impl Model {
                     && (self.cfg.is_ple_layer(l) || self.tinfo(&format!("blk.{}.ple_key.weight", l)).is_some());
                 specs.push(crate::kv_cache::LayerSpec {
                     has_kv: !is_recr && !gpu_owns_kv,
+                    sliding_window: 0,
                     ssm_state_len: if is_recr { self.cfg.ssm_state_len() } else { 0 },
                     conv_state_len: if is_recr { self.cfg.conv_state_len() } else { 0 },
                     ple_conv_len: if has_ple { self.cfg.ple_conv_len() } else { 0 },
@@ -606,6 +691,7 @@ impl Model {
             } else {
                 specs.push(crate::kv_cache::LayerSpec {
                     has_kv: true,
+                    sliding_window: self.cfg.layer_sliding_window(l),
                     ssm_state_len: 0,
                     conv_state_len: 0,
                     ple_conv_len: 0,
@@ -1409,18 +1495,46 @@ impl Model {
                         k[s..s + c.head_dim].copy_from_slice(&tmp);
                     }
                 }
-                apply_rope_neox(&mut q, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
-                apply_rope_neox(&mut k, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
+                if c.layer_uses_rope(l) {
+                    if c.rope_is_norm {
+                        apply_rope_norm(&mut q, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
+                        apply_rope_norm(&mut k, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
+                    } else {
+                        apply_rope_neox(&mut q, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
+                        apply_rope_neox(&mut k, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
+                    }
+                }
 
                 let kv = &mut slot.layers[l];
-                kv.k.write(pos, &k);
-                kv.v.write(pos, &v);
+                kv.write_pos(pos, &k, &v);
                 self.attend_gqa(&q, kv, pos, c.n_heads, c.n_kv_heads, c.head_dim, &mut attn_out);
 
                 proj.fill(0.0);
-                self.linear(&format!("{}.attn_output.weight", pre), &attn_out, &mut proj);
-                for (xi, &pi) in x.iter_mut().zip(proj.iter()) {
-                    *xi += pi;
+                if !self.linear(&format!("{}.attn_output.weight", pre), &attn_out, &mut proj) {
+                    let _ = self.linear(&format!("{}.attn_out.weight", pre), &attn_out, &mut proj);
+                }
+                // Dual post-attention norm topology (Muse Glimmer / Gemma2+): when `attn_post_norm`
+                // exists (or `post_attention_norm` coexists with `ffn_norm`), normalize `proj` prior to residual add.
+                let has_explicit_ffn_norm = self.f32_vec(&format!("{}.ffn_norm.weight", pre)).is_some();
+                let post_attn_w = self
+                    .f32_vec(&format!("{}.attn_post_norm.weight", pre))
+                    .or_else(|| {
+                        if has_explicit_ffn_norm {
+                            self.f32_vec(&format!("{}.post_attention_norm.weight", pre))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(paw) = post_attn_w {
+                    let mut p_norm = vec![0.0f32; c.n_embd];
+                    rms_norm(&proj, paw, c.rms_eps, &mut p_norm);
+                    for (xi, &pi) in x.iter_mut().zip(p_norm.iter()) {
+                        *xi += pi;
+                    }
+                } else {
+                    for (xi, &pi) in x.iter_mut().zip(proj.iter()) {
+                        *xi += pi;
+                    }
                 }
             }
 
@@ -1438,8 +1552,19 @@ impl Model {
             } else {
                 self.run_dense_ffn(&pre, &xn, &mut proj);
             }
-            for (xi, &pi) in x.iter_mut().zip(proj.iter()) {
-                *xi += pi;
+            if let Some(fpw) = self
+                .f32_vec(&format!("{}.ffn_post_norm.weight", pre))
+                .or_else(|| self.f32_vec(&format!("{}.post_ffw_norm.weight", pre)))
+            {
+                let mut p_norm = vec![0.0f32; c.n_embd];
+                rms_norm(&proj, fpw, c.rms_eps, &mut p_norm);
+                for (xi, &pi) in x.iter_mut().zip(p_norm.iter()) {
+                    *xi += pi;
+                }
+            } else {
+                for (xi, &pi) in x.iter_mut().zip(proj.iter()) {
+                    *xi += pi;
+                }
             }
         }
 
@@ -2137,7 +2262,12 @@ impl Model {
         head_dim: usize,
         out: &mut [f32],
     ) {
-        let positions: Vec<usize> = (0..=pos).collect();
+        let start = if kv.sliding_window > 0 {
+            (pos + 1).saturating_sub(kv.sliding_window)
+        } else {
+            0
+        };
+        let positions: Vec<usize> = (start..=pos).map(|t| kv.phys_pos(t)).collect();
         self.attend_gqa_selected(q, kv, &positions, n_heads, n_kv_heads, head_dim, out);
     }
 
@@ -2186,17 +2316,30 @@ impl Model {
     fn run_dense_ffn(&self, pre: &str, x: &[f32], out: &mut [f32]) {
         let gate_n = format!("{}.ffn_gate.weight", pre);
         let up_n = format!("{}.ffn_up.weight", pre);
+        let gu_n = format!("{}.ffn_gate_up.weight", pre);
         let down_n = format!("{}.ffn_down.weight", pre);
-        let Some(gt) = self.tinfo(&gate_n) else { return };
-        let n_ff = gt.rows();
-        let mut g = vec![0.0f32; n_ff];
-        let mut u = vec![0.0f32; n_ff];
-        self.linear(&gate_n, x, &mut g);
-        self.linear(&up_n, x, &mut u);
-        for (gi, &ui) in g.iter_mut().zip(u.iter()) {
-            *gi = silu(*gi) * ui;
+        if let Some(gt) = self.tinfo(&gate_n) {
+            let n_ff = gt.rows();
+            let mut g = vec![0.0f32; n_ff];
+            let mut u = vec![0.0f32; n_ff];
+            self.linear(&gate_n, x, &mut g);
+            self.linear(&up_n, x, &mut u);
+            for (gi, &ui) in g.iter_mut().zip(u.iter()) {
+                *gi = silu(*gi) * ui;
+            }
+            self.linear(&down_n, &g, out);
+        } else if let Some(gut) = self.tinfo(&gu_n) {
+            let n_ff = gut.rows() / 2;
+            if n_ff > 0 {
+                let mut gu = vec![0.0f32; n_ff * 2];
+                self.linear(&gu_n, x, &mut gu);
+                let mut h = vec![0.0f32; n_ff];
+                for i in 0..n_ff {
+                    h[i] = silu(gu[i]) * gu[n_ff + i];
+                }
+                self.linear(&down_n, &h, out);
+            }
         }
-        self.linear(&down_n, &g, out);
     }
 
     /// Concurrent GPU+CPU top-K MoE layer + optional sigmoid-gated shared expert.
@@ -2557,6 +2700,100 @@ pub mod tests {
             assert!(max_diff < 1e-3, "hybrid llama logits diff={}", max_diff);
         }
         let _ = std::fs::remove_file(&p_llama);
+
+        // Verify Meta Muse Glimmer (`muse-glimmer`) hybrid 16:1 GQA + Ring-Buffer Sliding Window
+        // (`W=4`, `ring_cap=8` inside `n_ctx=32`) + Selective NORM RoPE + Dual Post-Norms + Fused `ffn_gate_up`!
+        let p_muse = std::env::temp_dir().join("ferrum_mini_muse_glimmer.gguf");
+        {
+            let (vocab, embd, ff) = (16usize, 64usize, 96usize);
+            let kv_embd = 8usize; // 16:1 GQA ratio (`n_heads=16, n_kv_heads=1` or `n_heads=8, n_kv_heads=1`, head_dim=8)
+            let ones = vec![1.0f32; embd];
+            let ones_hd = vec![1.0f32; 8];
+            let tok_emb: Vec<f32> = (0..vocab * embd).map(|i| ((i as f32) * 0.03).sin() * 0.1).collect();
+            let wq: Vec<f32> = (0..embd * embd).map(|i| ((i as f32) * 0.02).cos() * 0.08).collect();
+            let wkv: Vec<f32> = (0..embd * kv_embd).map(|i| ((i as f32) * 0.05).sin() * 0.08).collect();
+            let wgu: Vec<f32> = (0..embd * ff * 2).map(|i| ((i as f32) * 0.017).cos() * 0.06).collect();
+            let wdn: Vec<f32> = (0..ff * embd).map(|i| ((i as f32) * 0.013).sin() * 0.06).collect();
+            let tokens: Vec<GgufValue> = (0..vocab)
+                .map(|i| {
+                    GgufValue::Str(match i {
+                        0 => "<|begin_of_text|>".to_string(),
+                        1 => "<|start|>".to_string(),
+                        2 => "<|message|>".to_string(),
+                        3 => "<|eom|>".to_string(),
+                        4 => "<|eot|>".to_string(),
+                        _ => format!("g{}", i),
+                    })
+                })
+                .collect();
+            let mut b = GgufBuilder::new()
+                .kv_str("general.architecture", "muse-glimmer")
+                .kv_str("general.name", "mini-muse-glimmer-1.5")
+                .kv_u32("muse-glimmer.embedding_length", embd as u32)
+                .kv_u32("muse-glimmer.block_count", 2)
+                .kv_u32("muse-glimmer.full_attention_interval", 2) // layer 0 = SWA, layer 1 = Global NoPE
+                .kv_u32("muse-glimmer.attention.sliding_window", 4)
+                .kv_u32("muse-glimmer.attention.head_count", 8)
+                .kv_u32("muse-glimmer.attention.head_count_kv", 1)
+                .kv_u32("muse-glimmer.attention.key_length", 8)
+                .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+                .kv_u32("muse-glimmer.context_length", 64)
+                .kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_arr("tokenizer.ggml.tokens", tokens)
+                .kv_u32("tokenizer.ggml.eos_token_id", 4)
+                .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+                .tensor_f32("output_norm.weight", vec![embd], &ones);
+            for l in 0..2 {
+                let p = format!("blk.{}", l);
+                b = b
+                    .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                    .tensor_f32(&format!("{}.attn_q.weight", p), vec![embd, embd], &wq)
+                    .tensor_f32(&format!("{}.attn_k.weight", p), vec![embd, kv_embd], &wkv)
+                    .tensor_f32(&format!("{}.attn_v.weight", p), vec![embd, kv_embd], &wkv)
+                    .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![8], &ones_hd)
+                    .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![8], &ones_hd)
+                    .tensor_f32(&format!("{}.attn_out.weight", p), vec![embd, embd], &wq)
+                    .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
+                    .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                    .tensor_f32(&format!("{}.ffn_gate_up.weight", p), vec![embd, ff * 2], &wgu)
+                    .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &wdn)
+                    .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones);
+            }
+            std::fs::write(&p_muse, b.build()).unwrap();
+        }
+        let mut muse_opts = LoadOptions::default();
+        muse_opts.n_ctx = 32;
+        let m_muse = Model::load(&p_muse, HybridEngine::init(BackendChoice::Auto, None, 2, None), muse_opts, None).unwrap();
+        assert!(m_muse.cfg.arch.is_muse_glimmer());
+        // `<|eom|>` (id 3) must NEVER be a stop token; `<|eot|>` (id 4) MUST be a stop token!
+        assert!(!m_muse.tok.is_stop(3));
+        assert!(m_muse.tok.is_stop(4));
+        let mut pool_m = m_muse.new_kv_pool();
+        // Layer 0 is SWA (`W=4` -> `ring_cap=8 < n_ctx=32`), Layer 1 is Global (`ring_cap=0`, full 32)!
+        assert_eq!(pool_m.slots[0].layers[0].sliding_window, 4);
+        assert_eq!(pool_m.slots[0].layers[0].ring_cap, 8);
+        assert_eq!(pool_m.slots[0].layers[1].sliding_window, 0);
+        // Evaluate 12 tokens (wraps the 8-slot SWA ring buffer!) and verify finite logits + rewind guard
+        let seq12: Vec<u32> = vec![5, 6, 7, 8, 9, 10, 11, 12, 5, 6, 7, 8];
+        let (sm, _, _) = pool_m.acquire_slot(&seq12).unwrap();
+        let logits_m = m_muse.eval_tokens(&mut pool_m.slots[sm], &seq12);
+        assert_eq!(logits_m.len(), 16);
+        assert!(logits_m.iter().all(|v| v.is_finite()));
+        pool_m.release_slot(sm);
+        // Small rewind within slack (`12 -> 10`, rewind 2 <= `8 - 4 = 4`) reuses LCP=10!
+        let mut seq_small_rew = seq12[..10].to_vec();
+        seq_small_rew.push(13);
+        let (_, reuse_ok, _) = pool_m.acquire_slot(&seq_small_rew).unwrap();
+        assert_eq!(reuse_ok, 10);
+        pool_m.slots[0].n_past = 12;
+        pool_m.slots[0].tokens = seq12.clone();
+        pool_m.release_slot(0);
+        // Large rewind exceeding slack (`12 -> 5`, rewind 7 > `8 - 4 = 4`) safely resets to 0!
+        let mut seq_big_rew = seq12[..5].to_vec();
+        seq_big_rew.push(14);
+        let (_, reuse_rst, _) = pool_m.acquire_slot(&seq_big_rew).unwrap();
+        assert_eq!(reuse_rst, 0);
+        let _ = std::fs::remove_file(&p_muse);
 
         // Verify qwen4exp (4-stream HC + Gated DeltaNet + MoE top-2)
         let p_q4 = std::env::temp_dir().join("ferrum_mini_qwen4.gguf");

@@ -408,7 +408,29 @@ fn msg_content_str(msg: &json::Val) -> String {
     }
 }
 
-/// Render chat completion messages into a model prompt matching Qwen4/ChatML/Llama-3.
+/// Detect Meta Muse Glimmer (`muse-glimmer` / `Muse-Glimmer-1.5-30B`) architecture or model alias.
+pub fn is_muse_glimmer_id(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("glimmer") || low.contains("muse-glimmer") || low.contains("muse_glimmer")
+}
+
+/// Strip at most one leading `\r\n`/`\n` and one trailing `\r\n`/`\n` without destroying
+/// leading indentation on line 1 of multi-line `edit_file` code blocks.
+fn strip_single_outer_newline(mut s: &str) -> &str {
+    if let Some(r) = s.strip_prefix("\r\n") {
+        s = r;
+    } else if let Some(r) = s.strip_prefix('\n') {
+        s = r;
+    }
+    if let Some(r) = s.strip_suffix("\r\n") {
+        s = r;
+    } else if let Some(r) = s.strip_suffix('\n') {
+        s = r;
+    }
+    s
+}
+
+/// Render chat completion messages into a model prompt matching Muse Glimmer (ATEM), Qwen4, ChatML, or Llama-3.
 /// Returns `(rendered_prompt, started_in_think)`.
 pub fn format_chat_prompt(
     arch: &str,
@@ -420,8 +442,224 @@ pub fn format_chat_prompt(
     reasoning_effort: Option<&str>,
     preserve_thinking: bool,
 ) -> (String, bool) {
-    let is_qwen4 = arch.eq_ignore_ascii_case("qwen4exp") || arch.to_ascii_lowercase().contains("qwen4");
+    let is_muse = is_muse_glimmer_id(arch);
+    let is_qwen4 = !is_muse && (arch.eq_ignore_ascii_case("qwen4exp") || arch.to_ascii_lowercase().contains("qwen4"));
     let use_chatml = has_im_start || arch.to_ascii_lowercase().contains("qwen") || !has_llama3_hdr;
+
+    let is_synthetic_harness_user = |m: &json::Val| -> bool {
+        let c = msg_content_str(m);
+        let t = c.trim_start();
+        t.starts_with("[Quality Gate]")
+            || t.starts_with("[System]")
+            || t.starts_with("[Periodic Reflection]")
+            || t.starts_with("[Auto-Resume")
+            || t.starts_with("[Evaluator Critique]")
+            || t.starts_with("[Adversarial Probe")
+    };
+
+    if is_muse {
+        let norm_eff = reasoning_effort.map(|eff| match eff.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => "off",
+            "low" | "minimal" => "low",
+            "med" | "medium" => "medium",
+            "high" => "high",
+            _ => "xhigh",
+        });
+        let effort = match enable_thinking {
+            Some(false) => "off",
+            Some(true) | None => norm_eff.unwrap_or("xhigh"),
+        };
+
+        let mut sys_body = String::new();
+        for m in messages {
+            let r = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if r == "system" || r == "developer" {
+                let c = msg_content_str(m);
+                if !c.trim().is_empty() {
+                    if !sys_body.is_empty() {
+                        sys_body.push_str("\n\n");
+                    }
+                    sys_body.push_str(c.trim());
+                }
+            }
+        }
+        let tool_names = collect_tool_names(tools);
+        let mut prompt = String::from("<|start|>system<|message|>");
+        if !sys_body.is_empty() {
+            prompt.push_str(&sys_body);
+            prompt.push_str("\n\n");
+        }
+        if effort != "off" {
+            prompt.push_str("Reasoning strength: ");
+            prompt.push_str(effort);
+            prompt.push_str(".\n");
+        }
+        prompt.push_str("# Valid recipients: \"self\", \"user\"");
+        for tn in &tool_names {
+            prompt.push_str(", \"");
+            prompt.push_str(tn);
+            prompt.push('"');
+        }
+        prompt.push('.');
+        if let Some(ts) = tools {
+            if !ts.is_empty() {
+                prompt.push_str("\n\n<atem:tools>\n");
+                for t in ts {
+                    prompt.push_str(&render_tool_schema_json(t));
+                    prompt.push('\n');
+                }
+                prompt.push_str(
+                    "</atem:tools>\n\
+                     Invoke tools via ATEM channel blocks:\n\
+                     <|start|>assistant to={tool_name}<|message|>\n\
+                     <atem:function_calls>\n\
+                     <atem:invoke name=\"{tool_name}\">\n\
+                     <atem:parameter name=\"{param_name}\">{param_value}</atem:parameter>\n\
+                     </atem:invoke>\n\
+                     </atem:function_calls><|eom|>",
+                );
+            }
+        }
+        prompt.push_str("<|eot|>");
+
+        let last_user_idx = if !preserve_thinking {
+            messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.get("role").and_then(|v| v.as_str()) == Some("user")
+                        && !is_synthetic_harness_user(m)
+                })
+                .map(|(i, _)| i)
+                .last()
+                .map(|i| i as isize)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+
+        let mut call_id_to_name: BTreeMap<String, String> = BTreeMap::new();
+        for (idx, m) in messages.iter().enumerate() {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "system" || role == "developer" {
+                continue;
+            }
+            if role == "user" {
+                prompt.push_str("<|start|>user<|message|>");
+                prompt.push_str(&msg_content_str(m));
+                prompt.push_str("<|eot|>");
+            } else if role == "assistant" {
+                let reasoning = if !preserve_thinking && (idx as isize) < last_user_idx {
+                    ""
+                } else if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+                    rc.trim()
+                } else if let Some(r) = m.get("reasoning").and_then(|v| v.as_str()) {
+                    r.trim()
+                } else {
+                    ""
+                };
+                if !reasoning.is_empty() {
+                    prompt.push_str("<|start|>assistant to=self<|message|>");
+                    prompt.push_str(reasoning);
+                    prompt.push_str("<|eom|>");
+                }
+                let content = msg_content_str(m);
+                let tcs_opt = m.get("tool_calls").and_then(|v| v.as_arr());
+                let has_tcs = tcs_opt.map(|a| !a.is_empty()).unwrap_or(false);
+                if has_tcs {
+                    let tcs = tcs_opt.unwrap();
+                    let first_name = tcs
+                        .first()
+                        .and_then(|tc| {
+                            tc.get("function")
+                                .and_then(|f| f.get("name"))
+                                .or_else(|| tc.get("name"))
+                                .and_then(|v| v.as_str())
+                        })
+                        .unwrap_or("tool");
+                    prompt.push_str("<|start|>assistant to=");
+                    prompt.push_str(first_name);
+                    prompt.push_str("<|message|>\n<atem:function_calls>\n");
+                    for tc in tcs {
+                        let fn_obj = tc.get("function");
+                        let name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| tc.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if let Some(cid) = tc.get("id").and_then(|v| v.as_str()) {
+                            call_id_to_name.insert(cid.to_string(), name.to_string());
+                        }
+                        prompt.push_str("  <atem:invoke name=\"");
+                        prompt.push_str(name);
+                        prompt.push_str("\">\n");
+                        let args_val = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .or_else(|| tc.get("arguments"));
+                        let parsed_obj = match args_val {
+                            Some(json::Val::Str(s)) => {
+                                let t = s.trim();
+                                if t.is_empty() { None } else { json::parse(t).ok() }
+                            }
+                            Some(v @ json::Val::Obj(_)) => Some(v.clone()),
+                            _ => None,
+                        };
+                        if let Some(json::Val::Obj(map)) = parsed_obj {
+                            for (k, v) in &map {
+                                prompt.push_str("    <atem:parameter name=\"");
+                                prompt.push_str(k);
+                                prompt.push_str("\">");
+                                if let json::Val::Str(s) = v {
+                                    prompt.push_str(s);
+                                } else {
+                                    prompt.push_str(&v.to_json());
+                                }
+                                prompt.push_str("</atem:parameter>\n");
+                            }
+                        }
+                        prompt.push_str("  </atem:invoke>\n");
+                    }
+                    prompt.push_str("</atem:function_calls><|eom|>");
+                    if !content.trim().is_empty() {
+                        prompt.push_str("<|start|>assistant to=user<|message|>");
+                        prompt.push_str(content.trim());
+                    }
+                } else {
+                    prompt.push_str("<|start|>assistant to=user<|message|>");
+                    prompt.push_str(content.trim());
+                }
+                prompt.push_str("<|eot|>");
+            } else if role == "tool" {
+                let tname = m
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        m.get("tool_call_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|cid| call_id_to_name.get(cid).cloned())
+                    })
+                    .unwrap_or_else(|| "tool".to_string());
+                prompt.push_str("<|start|>tool ");
+                prompt.push_str(&tname);
+                prompt.push_str("<|message|><tool_output name=\"");
+                prompt.push_str(&tname);
+                prompt.push_str("\">");
+                prompt.push_str(&msg_content_str(m));
+                prompt.push_str("</tool_output><|eot|>");
+            }
+        }
+        if effort == "off" {
+            prompt.push_str("<|start|>assistant to=user<|message|>");
+            return (prompt, false);
+        }
+        prompt.push_str("<|start|>assistant to=self<|message|>");
+        return (prompt, true);
+    }
 
     if is_qwen4 {
         let norm_eff = reasoning_effort.map(|eff| match eff.trim().to_ascii_lowercase().as_str() {
@@ -675,8 +913,13 @@ pub fn format_chat_prompt(
 
 pub const COMMON_TOOL_ALIASES: &[&str] = &[
     "bash", "sh", "shell", "terminal", "exec", "cmd", "powershell", "pwsh",
-    "cat", "view_file", "open_file", "read", "write", "edit", "replace",
-    "rg", "search", "find_files", "ls", "dir",
+    "bash.exec", "shell.exec", "terminal.exec", "cmd.exec", "system.run", "command.run",
+    "cat", "view_file", "open_file", "read", "file.read", "fs.read",
+    "write", "file.write", "fs.write",
+    "edit", "replace", "file.edit", "fs.edit", "file.patch",
+    "rg", "search", "find_files", "search.grep", "code.grep", "fs.grep",
+    "ls", "dir", "file.list", "fs.list",
+    "web.search", "web.browse", "browser.open",
 ];
 
 fn is_allowed_fallback_tool(name: &str, known_tools: &[String]) -> bool {
@@ -713,18 +956,167 @@ pub fn extract_reasoning_and_tools(raw: &str, started_in_think: bool) -> (String
     extract_reasoning_and_tools_with_known(raw, started_in_think, &[])
 }
 
+fn strip_muse_channel_headers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(st) = rest.find("<|start|>") {
+        out.push_str(&rest[..st]);
+        let after = &rest[st + "<|start|>".len()..];
+        if let Some(mp) = after.find("<|message|>") {
+            rest = &after[mp + "<|message|>".len()..];
+        } else {
+            break;
+        }
+    }
+    if !rest.starts_with("<|start|>") {
+        out.push_str(rest);
+    }
+    out.replace("<|eom|>", "")
+        .replace("<|eot|>", "")
+        .replace("<|end_of_text|>", "")
+}
+
+fn parse_xml_attr<'a>(tag_head: &'a str, attr: &str) -> Option<&'a str> {
+    for pat in [format!("{}=\"", attr), format!("{}='", attr)] {
+        if let Some(p) = tag_head.find(&pat) {
+            let quote = pat.as_bytes()[pat.len() - 1] as char;
+            let after = &tag_head[p + pat.len()..];
+            if let Some(ed) = after.find(quote) {
+                return Some(after[..ed].trim());
+            }
+        }
+    }
+    None
+}
+
+/// Parse Meta Muse Glimmer ATEM `<atem:function_calls>...<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`.
+pub fn parse_atem_tool_calls(text: &str, start_idx: usize) -> (String, Vec<ToolCall>) {
+    if !text.contains("<atem:invoke") {
+        return (text.to_string(), Vec::new());
+    }
+    let mut clean = String::new();
+    let mut calls = Vec::new();
+    let mut rest = text;
+
+    // Strip outer `<atem:function_calls>` wrappers while parsing every `<atem:invoke ...>` block.
+    while let Some(inv_p) = rest.find("<atem:invoke") {
+        let prefix = &rest[..inv_p];
+        clean.push_str(&prefix.replace("<atem:function_calls>", "").replace("</atem:function_calls>", ""));
+        let after_inv = &rest[inv_p + "<atem:invoke".len()..];
+        let Some(gt) = after_inv.find('>') else {
+            break;
+        };
+        let head = &after_inv[..gt];
+        let name = parse_xml_attr(head, "name").unwrap_or("").to_string();
+        let body_start = &after_inv[gt + 1..];
+        let (inv_body, next_rest) = if let Some(ed) = body_start.find("</atem:invoke>") {
+            (&body_start[..ed], &body_start[ed + "</atem:invoke>".len()..])
+        } else {
+            (body_start, "")
+        };
+        if !name.is_empty() {
+            let mut args = BTreeMap::new();
+            let mut p_scan = inv_body;
+            while let Some(pp) = p_scan.find("<atem:parameter") {
+                let after_p = &p_scan[pp + "<atem:parameter".len()..];
+                let Some(pgt) = after_p.find('>') else { break };
+                let phead = &after_p[..pgt];
+                let pkey = parse_xml_attr(phead, "name").unwrap_or("").to_string();
+                let val_start = &after_p[pgt + 1..];
+                let (raw_val, rem_p) = if let Some(ped) = val_start.find("</atem:parameter>") {
+                    (&val_start[..ped], &val_start[ped + "</atem:parameter>".len()..])
+                } else {
+                    (val_start, "")
+                };
+                if !pkey.is_empty() {
+                    let sliced = strip_single_outer_newline(raw_val);
+                    let trimmed = sliced.trim();
+                    let jv = if !trimmed.is_empty()
+                        && (matches!(trimmed.as_bytes()[0], b'{' | b'[' | b'"')
+                            || matches!(trimmed, "true" | "false" | "null")
+                            || trimmed.parse::<f64>().is_ok())
+                    {
+                        json::parse(trimmed).unwrap_or_else(|_| json::Val::Str(sliced.to_string()))
+                    } else {
+                        json::Val::Str(sliced.to_string())
+                    };
+                    args.insert(pkey, jv);
+                }
+                p_scan = rem_p;
+            }
+            calls.push(ToolCall {
+                id: format!("call_{}", start_idx + calls.len() + 1),
+                name,
+                arguments: json::Val::Obj(args).to_json(),
+            });
+        }
+        rest = next_rest;
+    }
+    clean.push_str(&rest.replace("<atem:function_calls>", "").replace("</atem:function_calls>", ""));
+    (clean, calls)
+}
+
 pub fn extract_reasoning_and_tools_with_known(
     raw: &str,
     started_in_think: bool,
     known_tools: &[String],
 ) -> (String, String, Vec<ToolCall>) {
     let mut reasoning = String::new();
+    let owned_rest: String;
     let mut rest = raw;
 
-    if started_in_think {
-        if let Some(end_p) = rest.find("</think>") {
+    // 0. Extract explicit Muse Glimmer `<|start|>assistant to=self<|message|>...<|eom|>` blocks when present.
+    if rest.contains("to=self<|message|>") {
+        let mut r_parts = Vec::new();
+        let mut kept = String::with_capacity(rest.len());
+        let mut cur = rest;
+        while let Some( p_self ) = cur.find("to=self<|message|>") {
+            let hdr_start = cur[..p_self].rfind("<|start|>").unwrap_or(p_self);
+            kept.push_str(&cur[..hdr_start]);
+            let after = &cur[p_self + "to=self<|message|>".len()..];
+            if let Some(eom) = after.find("<|eom|>") {
+                let r_chunk = after[..eom].trim();
+                if !r_chunk.is_empty() {
+                    r_parts.push(r_chunk.to_string());
+                }
+                cur = &after[eom + "<|eom|>".len()..];
+            } else if let Some(at_p) = after.find("<atem:function_calls>").or_else(|| after.find("<atem:invoke")) {
+                let r_chunk = after[..at_p].trim();
+                if !r_chunk.is_empty() {
+                    r_parts.push(r_chunk.to_string());
+                }
+                cur = &after[at_p..];
+                break;
+            } else {
+                let r_chunk = after.trim();
+                if !r_chunk.is_empty() {
+                    r_parts.push(r_chunk.to_string());
+                }
+                cur = "";
+                break;
+            }
+        }
+        kept.push_str(cur);
+        if !r_parts.is_empty() {
+            reasoning = r_parts.join("\n");
+        }
+        owned_rest = kept;
+        rest = &owned_rest;
+    } else if started_in_think {
+        let end_think = rest.find("</think>").map(|p| (p, "</think>".len()));
+        let end_eom = rest.find("<|eom|>").map(|p| (p, "<|eom|>".len()));
+        let chosen_end = match (end_think, end_eom) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some((end_p, tag_len)) = chosen_end {
             reasoning = rest[..end_p].trim().to_string();
-            rest = &rest[end_p + "</think>".len()..];
+            rest = &rest[end_p + tag_len..];
+        } else if let Some(at_p) = rest.find("<atem:function_calls>").or_else(|| rest.find("<atem:invoke")) {
+            reasoning = rest[..at_p].trim().to_string();
+            rest = &rest[at_p..];
         } else if let Some(tc_p) = rest.find("<tool_call>") {
             // Rescue tool calls emitted when `</think>` was omitted or truncated.
             reasoning = rest[..tc_p].trim().to_string();
@@ -733,7 +1125,7 @@ pub fn extract_reasoning_and_tools_with_known(
             reasoning = rest[..fn_p].trim().to_string();
             rest = &rest[fn_p..];
         } else {
-            return (rest.trim().to_string(), String::new(), Vec::new());
+            return (strip_muse_channel_headers(rest).trim().to_string(), String::new(), Vec::new());
         }
     } else if let Some(st) = rest.find("<think>") {
         let after = &rest[st + "<think>".len()..];
@@ -766,6 +1158,15 @@ fn extract_tools_with_fallbacks(
     let mut calls = Vec::new();
     let mut rest = text;
     let mut idx = 0usize;
+
+    // 0. Meta Muse Glimmer ATEM `<atem:function_calls>...<atem:invoke name="...">` extraction
+    if rest.contains("<atem:invoke") {
+        let (cleaned_atem, atem_calls) = parse_atem_tool_calls(rest, 0);
+        if !atem_calls.is_empty() {
+            let clean_c = strip_muse_channel_headers(&cleaned_atem).trim().to_string();
+            return (reasoning, clean_c, atem_calls);
+        }
+    }
 
     while let Some(st) = rest.find("<tool_call>") {
         content.push_str(&rest[..st]);
@@ -812,7 +1213,12 @@ fn extract_tools_with_fallbacks(
         }
     }
 
-    (reasoning, content.trim().to_string(), calls)
+    let final_content = if content.contains("<|start|>") || content.contains("<|eom|>") || content.contains("<|eot|>") {
+        strip_muse_channel_headers(&content)
+    } else {
+        content
+    };
+    (reasoning, final_content.trim().to_string(), calls)
 }
 
 fn extract_json_tool_obj(v: &json::Val, idx: usize, known_tools: &[String]) -> Option<ToolCall> {
@@ -1101,5 +1507,51 @@ mod tests {
         assert_eq!(tcs3.len(), 2);
         assert_eq!(tcs3[0].name, "todo");
         assert_eq!(tcs3[1].name, "note");
+    }
+
+    #[test]
+    fn muse_glimmer_atem_template_channel_reasoning_and_parallel_tools() {
+        let msgs_val = json::parse(
+            r#"[
+              {"role":"system","content":"You are an autonomous coding agent."},
+              {"role":"user","content":"Check tests"},
+              {"role":"assistant","reasoning_content":"old self thought","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"pytest -q\",\"timeout\":30}"}}]},
+              {"role":"tool","tool_call_id":"c1","content":"2 passed"},
+              {"role":"user","content":"[Quality Gate] Verify edge cases"}
+            ]"#,
+        ).unwrap();
+        let tools_val = json::parse(
+            r#"[{"type":"function","function":{"name":"run_command","parameters":{"type":"object"}}}]"#,
+        ).unwrap();
+        let (prompt, in_think) = format_chat_prompt(
+            "muse-glimmer",
+            false,
+            false,
+            msgs_val.as_arr().unwrap(),
+            tools_val.as_arr(),
+            Some(true),
+            Some("medium"),
+            false, // preserve_thinking=false must STILL keep turn after last real user when [Quality Gate] is synthetic!
+        );
+        assert!(in_think);
+        assert!(prompt.starts_with("<|start|>system<|message|>You are an autonomous coding agent.\n\nReasoning strength: medium."));
+        assert!(prompt.contains("<atem:tools>"));
+        // Because `[Quality Gate]` is a synthetic harness turn, `old self thought` after `"Check tests"` stays KV-intact!
+        assert!(prompt.contains("<|start|>assistant to=self<|message|>old self thought<|eom|>"));
+        assert!(prompt.contains("<atem:invoke name=\"run_command\">"));
+        assert!(prompt.contains("<atem:parameter name=\"command\">pytest -q</atem:parameter>"));
+        assert!(prompt.contains("<|start|>tool run_command<|message|><tool_output name=\"run_command\">2 passed</tool_output><|eot|>"));
+        assert!(prompt.ends_with("<|start|>assistant to=self<|message|>"));
+
+        // Parse generated ATEM output with `started_in_think = true`, parallel invokes, and preserved indentation
+        let raw_gen = "1. Inspect file\n2. Run test<|eom|><|start|>assistant to=edit_file<|message|>\n<atem:function_calls>\n  <atem:invoke name=\"edit_file\">\n    <atem:parameter name=\"path\">src/lib.rs</atem:parameter>\n    <atem:parameter name=\"old_text\">\n    let x = 1;\n</atem:parameter>\n    <atem:parameter name=\"new_text\">\n    let x = 2;\n</atem:parameter>\n  </atem:invoke>\n  <atem:invoke name=\"bash.exec\">\n    <atem:parameter name=\"command\">cargo test</atem:parameter>\n  </atem:invoke>\n</atem:function_calls><|eom|>";
+        let (r, c, tcs) = extract_reasoning_and_tools(raw_gen, true);
+        assert_eq!(r, "1. Inspect file\n2. Run test");
+        assert!(c.is_empty(), "unexpected content leak: {:?}", c);
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0].name, "edit_file");
+        let a0 = json::parse(&tcs[0].arguments).unwrap();
+        assert_eq!(a0.get("old_text").unwrap().as_str().unwrap(), "    let x = 1;");
+        assert_eq!(tcs[1].name, "bash.exec");
     }
 }

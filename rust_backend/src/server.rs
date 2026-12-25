@@ -215,30 +215,43 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             write_json(&mut writer, 200, "OK", &json::Val::Obj(root));
         }
         ("GET", "/props") => {
+            let is_muse = state.model.cfg.arch.is_muse_glimmer();
+            let effort_levels = if is_muse {
+                vec![
+                    json::Val::Str("low".to_string()),
+                    json::Val::Str("medium".to_string()),
+                    json::Val::Str("high".to_string()),
+                    json::Val::Str("xhigh".to_string()),
+                ]
+            } else {
+                vec![
+                    json::Val::Str("low".to_string()),
+                    json::Val::Str("high".to_string()),
+                    json::Val::Str("xhigh".to_string()),
+                ]
+            };
+            let effort_rejected = if is_muse {
+                vec![
+                    json::Val::Str("minimal".to_string()),
+                    json::Val::Str("max".to_string()),
+                ]
+            } else {
+                vec![
+                    json::Val::Str("minimal".to_string()),
+                    json::Val::Str("medium".to_string()),
+                    json::Val::Str("max".to_string()),
+                ]
+            };
             let mut caps = BTreeMap::new();
             caps.insert("supports_tools".to_string(), json::Val::Bool(true));
             caps.insert("supports_tool_calls".to_string(), json::Val::Bool(true));
             caps.insert("supports_parallel_tool_calls".to_string(), json::Val::Bool(true));
             caps.insert("supports_preserve_reasoning".to_string(), json::Val::Bool(true));
             caps.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
-            caps.insert(
-                "reasoning_effort_levels".to_string(),
-                json::Val::Arr(vec![
-                    json::Val::Str("low".to_string()),
-                    json::Val::Str("high".to_string()),
-                    json::Val::Str("xhigh".to_string()),
-                ]),
-            );
-            caps.insert(
-                "reasoning_effort_rejected".to_string(),
-                json::Val::Arr(vec![
-                    json::Val::Str("minimal".to_string()),
-                    json::Val::Str("medium".to_string()),
-                    json::Val::Str("max".to_string()),
-                ]),
-            );
+            caps.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels.clone()));
+            caps.insert("reasoning_effort_rejected".to_string(), json::Val::Arr(effort_rejected));
             caps.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
-            caps.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(false));
+            caps.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(is_muse));
 
             let mut dgs = BTreeMap::new();
             dgs.insert("n_ctx".to_string(), json::Val::Num(state.model.opts.n_ctx as f64));
@@ -251,16 +264,9 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             root.insert("ferrum_gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
             root.insert("ferrum_cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
             root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
-            root.insert(
-                "reasoning_effort_levels".to_string(),
-                json::Val::Arr(vec![
-                    json::Val::Str("low".to_string()),
-                    json::Val::Str("high".to_string()),
-                    json::Val::Str("xhigh".to_string()),
-                ]),
-            );
+            root.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels));
             root.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
-            root.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(false));
+            root.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(is_muse));
             root.insert("chat_template_caps".to_string(), json::Val::Obj(caps));
             write_json(&mut writer, 200, "OK", &json::Val::Obj(root));
         }
@@ -369,8 +375,14 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_sampling(v: &json::Val) -> SamplingParams {
+fn parse_sampling(v: &json::Val, is_muse_glimmer: bool) -> SamplingParams {
     let mut sp = SamplingParams::default();
+    if is_muse_glimmer {
+        // Meta Muse Glimmer official calibrated defaults (`temp=1.0`, `top_p=0.95`, `top_k=64`).
+        sp.temperature = 1.0;
+        sp.top_k = 64;
+        sp.top_p = 0.95;
+    }
     if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) { sp.temperature = t as f32; }
     if let Some(k) = v.get("top_k").and_then(|x| x.as_usize()) { sp.top_k = k; }
     if let Some(p) = v.get("top_p").and_then(|x| x.as_f64()) { sp.top_p = p as f32; }
@@ -566,9 +578,20 @@ fn generate_for_prompt(
         };
 
         let mut sampler = Sampler::new(params.seed);
-        let mut close_seq = state.model.tok.encode("\n</think>\n", false);
+        let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
+        let (think_end_tok, mut close_seq) = if is_muse {
+            (
+                state.model.tok.eom_id,
+                state.model.tok.encode("<|eom|><|start|>assistant ", false),
+            )
+        } else {
+            (
+                state.model.tok.think_end_id,
+                state.model.tok.encode("\n</think>\n", false),
+            )
+        };
         if close_seq.is_empty() {
-            if let Some(tid) = state.model.tok.think_end_id {
+            if let Some(tid) = think_end_tok {
                 close_seq.push(tid);
             }
         }
@@ -576,7 +599,7 @@ fn generate_for_prompt(
             started_in_think,
             params.reasoning_budget,
             state.model.tok.think_start_id,
-            state.model.tok.think_end_id,
+            think_end_tok,
             close_seq,
         );
         let mut history = prompt_ids.clone();
@@ -950,23 +973,60 @@ impl ChatSseSplitter {
         self.buf.push_str(piece);
         loop {
             if self.in_think {
-                if let Some(pos) = self.buf.find("</think>") {
+                let end_th = self.buf.find("</think>").map(|p| (p, "</think>".len()));
+                let end_eom = self.buf.find("<|eom|>").map(|p| (p, "<|eom|>".len()));
+                let chosen = match (end_th, end_eom) {
+                    (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                if let Some((pos, tlen)) = chosen {
                     if pos > 0 {
                         emit(Some(&self.buf[..pos]), None);
                     }
-                    let rem = self.buf[pos + "</think>".len()..].to_string();
+                    let rem = self.buf[pos + tlen..].to_string();
                     self.buf = rem;
                     self.in_think = false;
                     self.strip_post_think_nl = true;
                     continue;
                 }
-                let keep = partial_tag_suffix_len(&self.buf, "</think>");
+                let keep = partial_tag_suffix_len(&self.buf, "</think>")
+                    .max(partial_tag_suffix_len(&self.buf, "<|eom|>"));
                 let emit_len = self.buf.len() - keep;
                 if emit_len > 0 {
                     emit(Some(&self.buf[..emit_len]), None);
                     self.buf.drain(..emit_len);
                 }
                 break;
+            }
+            // Strip Muse Glimmer channel header `<|start|>assistant to=...<|message|>` between turns
+            if let Some(st) = self.buf.find("<|start|>") {
+                if st == 0 {
+                    if let Some(mp) = self.buf.find("<|message|>") {
+                        let hdr = self.buf[..mp].to_string();
+                        self.buf.drain(..mp + "<|message|>".len());
+                        if hdr.contains("to=self") {
+                            self.in_think = true;
+                        } else if !hdr.contains("to=user") && hdr.contains("to=") {
+                            self.in_tool_call = true;
+                            let rest = std::mem::take(&mut self.buf);
+                            self.tool_raw.push_str(&rest);
+                            break;
+                        }
+                        continue;
+                    } else {
+                        break; // wait for `<|message|>` to arrive
+                    }
+                }
+            }
+            if self.buf.starts_with("<|eom|>") {
+                self.buf.drain(.."<|eom|>".len());
+                continue;
+            }
+            if self.buf.starts_with("<|eot|>") {
+                self.buf.drain(.."<|eot|>".len());
+                continue;
             }
             if self.strip_post_think_nl {
                 if self.buf.is_empty() {
@@ -985,7 +1045,13 @@ impl ChatSseSplitter {
                 }
             }
             let th_pos = self.buf.find("<think>");
-            let tc_pos = self.buf.find("<tool_call>");
+            let tc_pos = self
+                .buf
+                .find("<tool_call>")
+                .into_iter()
+                .chain(self.buf.find("<atem:function_calls>"))
+                .chain(self.buf.find("<atem:invoke"))
+                .min();
             match (th_pos, tc_pos) {
                 (Some(tp), Some(cp)) if tp < cp => {
                     if tp > 0 {
@@ -1015,7 +1081,12 @@ impl ChatSseSplitter {
                 }
                 (None, None) => {
                     let keep = partial_tag_suffix_len(&self.buf, "<think>")
-                        .max(partial_tag_suffix_len(&self.buf, "<tool_call>"));
+                        .max(partial_tag_suffix_len(&self.buf, "<tool_call>"))
+                        .max(partial_tag_suffix_len(&self.buf, "<atem:function_calls>"))
+                        .max(partial_tag_suffix_len(&self.buf, "<atem:invoke"))
+                        .max(partial_tag_suffix_len(&self.buf, "<|start|>"))
+                        .max(partial_tag_suffix_len(&self.buf, "<|eom|>"))
+                        .max(partial_tag_suffix_len(&self.buf, "<|eot|>"));
                     let emit_len = self.buf.len() - keep;
                     if emit_len > 0 {
                         emit(None, Some(&self.buf[..emit_len]));
@@ -1058,7 +1129,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
         .and_then(|s| s.get("include_usage"))
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
-    let params = parse_sampling(&v);
+    let params = parse_sampling(&v, state.model.cfg.arch.is_muse_glimmer());
 
     let enable_thinking = v
         .get("chat_template_kwargs")

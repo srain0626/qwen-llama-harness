@@ -28,7 +28,7 @@ use crate::agent_tools::{
     validate_web_url_ssrf, walk_workspace_files, extract_symbols_from_text, McpServerConn,
     RESULT_CAP,
 };
-use crate::chat::{extract_reasoning_and_tools_with_known, json, ToolCall};
+use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, json, ToolCall};
 use crate::FERRUM_VERSION;
 
 pub const HARNESS_RS_VERSION: &str = "3.16.0";
@@ -480,6 +480,21 @@ pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) ->
                     kv_prefix_mutates_on_effort = b;
                 }
             }
+        }
+    }
+
+    if is_muse_glimmer_id(&model) {
+        supports_reasoning_effort = true;
+        kv_prefix_mutates_on_effort = true;
+        if reasoning_effort_levels.is_empty()
+            || (!reasoning_effort_levels.iter().any(|l| l == "medium") && provider == "llama.cpp")
+        {
+            reasoning_effort_levels = vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+            ];
         }
     }
 
@@ -2953,10 +2968,24 @@ fn call_chat_completion(
     reasoning_budget: usize,
     temperature_override: Option<f64>,
 ) -> Result<ChatReply, String> {
-    let temp = temperature_override
-        .unwrap_or_else(|| cfg.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.6));
+    let is_muse = is_muse_glimmer_id(model);
+    let default_temp = if is_muse { 1.0 } else { 0.6 };
+    let default_top_k = if is_muse { 64usize } else { 20usize };
+    let temp = temperature_override.unwrap_or_else(|| {
+        match cfg.get("temperature").and_then(|v| v.as_f64()) {
+            // Auto-upgrade untouched generic Qwen default (0.6) to Meta's calibrated 1.0 on Muse Glimmer
+            // unless user set `lock_sampling: true`.
+            Some(t) if is_muse && (t - 0.6).abs() < 1e-6 && !cfg.get("lock_sampling").and_then(|v| v.as_bool()).unwrap_or(false) => 1.0,
+            Some(t) => t,
+            None => default_temp,
+        }
+    });
     let top_p = cfg.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95);
-    let top_k = cfg.get("top_k").and_then(|v| v.as_usize()).unwrap_or(20);
+    let top_k = match cfg.get("top_k").and_then(|v| v.as_usize()) {
+        Some(20) if is_muse && !cfg.get("lock_sampling").and_then(|v| v.as_bool()).unwrap_or(false) => 64,
+        Some(k) => k,
+        None => default_top_k,
+    };
     let timeout_s = cfg.get("timeout_s").and_then(|v| v.as_usize()).unwrap_or(600) as u64;
 
     let mut payload = BTreeMap::new();
@@ -3076,7 +3105,11 @@ fn call_chat_completion(
         if !rescued.is_empty() {
             content = c2;
             tool_calls = rescued;
-        } else if !reasoning.is_empty() && (reasoning.contains("<tool_call>") || reasoning.contains("<function=")) {
+        } else if !reasoning.is_empty()
+            && (reasoning.contains("<tool_call>")
+                || reasoning.contains("<function=")
+                || reasoning.contains("<atem:invoke"))
+        {
             let (_, _, r_tcs) = extract_reasoning_and_tools_with_known(&reasoning, false, known_tool_names);
             if !r_tcs.is_empty() {
                 tool_calls = r_tcs;
@@ -3699,15 +3732,17 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
 
         // Keep system prompt KV-invariant on backends whose prompt mutates on effort change.
         let wire_level = if probe.kv_prefix_mutates_on_effort && think_router.mode == "auto" {
-            ThinkLevel::High
+            ThinkLevel::High.clamp(think_router.floor, think_router.ceiling)
         } else {
             call_level
         };
         let (enable_thinking, reasoning_budget, lvl_max_tok) = call_level.preset();
+        let has_medium = probe.reasoning_effort_levels.iter().any(|l| l == "medium");
         let effort_str = match wire_level {
             ThinkLevel::Off => None,
             ThinkLevel::Low => Some("low"),
-            ThinkLevel::Med | ThinkLevel::High => Some("high"),
+            ThinkLevel::Med => Some(if has_medium { "medium" } else { "high" }),
+            ThinkLevel::High => Some("high"),
             ThinkLevel::XHigh => Some("xhigh"),
         };
         let call_max_tok = lvl_max_tok.max(if wire_level >= ThinkLevel::High { 6144 } else { 4096 }).min(budgets.max_tokens.max(4096));

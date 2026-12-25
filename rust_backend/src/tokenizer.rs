@@ -34,6 +34,7 @@ pub struct Tokenizer {
     pub im_end_id: Option<u32>,
     pub think_start_id: Option<u32>,
     pub think_end_id: Option<u32>,
+    pub eom_id: Option<u32>,
     pub add_bos: bool,
     pub stop_ids: Vec<u32>,
 }
@@ -107,7 +108,13 @@ impl Tokenizer {
                 "<|im_start|>"
                     | "<|im_end|>"
                     | "<|endoftext|>"
+                    | "<|begin_of_text|>"
+                    | "<|end_of_text|>"
                     | "<|eot_id|>"
+                    | "<|eot|>"
+                    | "<|eom|>"
+                    | "<|start|>"
+                    | "<|message|>"
                     | "<|start_header_id|>"
                     | "<|end_header_id|>"
                     | "<think>"
@@ -116,6 +123,8 @@ impl Tokenizer {
                     | "</tool_call>"
                     | "<tool_response>"
                     | "</tool_response>"
+                    | "<atem:function_calls>"
+                    | "</atem:function_calls>"
                     | "<s>"
                     | "</s>"
             );
@@ -142,15 +151,22 @@ impl Tokenizer {
         }
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_maps();
-        let bos_id = gguf.get_u32("tokenizer.ggml.bos_token_id").filter(|&i| (i as usize) < tokens.len());
+        let bos_id = gguf
+            .get_u32("tokenizer.ggml.bos_token_id")
+            .filter(|&i| (i as usize) < tokens.len())
+            .or_else(|| token_to_id.get("<|begin_of_text|>").copied());
+        let eom_id = token_to_id.get("<|eom|>").copied();
         let eos_id = gguf
             .get_u32("tokenizer.ggml.eos_token_id")
-            .filter(|&i| (i as usize) < tokens.len())
+            .filter(|&i| (i as usize) < tokens.len() && Some(i) != eom_id)
+            .or_else(|| token_to_id.get("<|eot|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|end_of_text|>").copied())
             .or_else(|| token_to_id.get("<|endoftext|>").copied())
             .unwrap_or(0);
         let im_end_id = token_to_id
             .get("<|im_end|>")
+            .or_else(|| token_to_id.get("<|eot|>"))
             .or_else(|| token_to_id.get("<|eot_id|>"))
             .copied();
         let think_start_id = token_to_id.get("<think>").copied();
@@ -161,20 +177,27 @@ impl Tokenizer {
             .and_then(|v| v.as_bool())
             .unwrap_or(kind == TokenizerKind::Llama);
 
-        let mut stop_ids = vec![eos_id];
-        for cand in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"] {
+        // `<|eom|>` (Muse Glimmer End-of-Message) closes `to=self` reasoning mid-turn and
+        // MUST NEVER be treated as a terminal stop token; `<|eot|>` and `<|end_of_text|>` stop the turn.
+        let mut stop_ids = Vec::new();
+        if Some(eos_id) != eom_id {
+            stop_ids.push(eos_id);
+        }
+        for cand in ["<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<|eot|>", "<|eot_id|>", "</s>"] {
             if let Some(&id) = token_to_id.get(cand) {
-                if !stop_ids.contains(&id) {
+                if Some(id) != eom_id && !stop_ids.contains(&id) {
                     stop_ids.push(id);
                 }
             }
         }
 
+        let has_multi_digit_tok = token_to_id.contains_key("123") || token_to_id.contains_key("00");
         let pre_kind = if kind == TokenizerKind::Llama {
             PreTokenizerKind::Llama
-        } else if pre_str.contains("qwen")
+        } else if (pre_str.contains("qwen")
             || token_to_id.contains_key("<tool_response>")
-            || token_to_id.contains_key("<|im_start|>")
+            || token_to_id.contains_key("<|im_start|>"))
+            && !has_multi_digit_tok
         {
             PreTokenizerKind::Qwen
         } else {
@@ -196,6 +219,7 @@ impl Tokenizer {
             im_end_id,
             think_start_id,
             think_end_id,
+            eom_id,
             add_bos,
             stop_ids,
         }
@@ -406,7 +430,10 @@ impl Tokenizer {
                 continue;
             }
             if let Some(tok) = self.tokens.get(id as usize) {
-                if matches!(tok.as_str(), "<|im_end|>" | "<|endoftext|>" | "<|eot_id|>" | "</s>") {
+                if matches!(
+                    tok.as_str(),
+                    "<|im_end|>" | "<|endoftext|>" | "<|end_of_text|>" | "<|eot|>" | "<|eot_id|>" | "</s>"
+                ) {
                     continue;
                 }
             }

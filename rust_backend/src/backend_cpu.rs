@@ -313,7 +313,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
     }
 }
 
-/// Apply NeoX-style RoPE (partial rotary dimension `rope_dim <= head_dim`).
+/// Apply NeoX-style half-split RoPE (partial rotary dimension `rope_dim <= head_dim`).
 pub fn apply_rope_neox(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32) {
     let half = rope_dim / 2;
     let n_heads = vec.len() / head_dim;
@@ -326,6 +326,23 @@ pub fn apply_rope_neox(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: u
             let x1 = hd[i + half];
             hd[i] = x0 * cos - x1 * sin;
             hd[i + half] = x0 * sin + x1 * cos;
+        }
+    }
+}
+
+/// Apply interleaved NORM-style RoPE `(2*i, 2*i+1)` used by `llama.cpp` for `muse-glimmer` / Llama.
+pub fn apply_rope_norm(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32) {
+    let half = rope_dim / 2;
+    let n_heads = vec.len() / head_dim;
+    for h in 0..n_heads {
+        let hd = &mut vec[h * head_dim..(h + 1) * head_dim];
+        for i in 0..half {
+            let theta = (pos as f32) * freq_base.powf(-2.0 * (i as f32) / (rope_dim as f32));
+            let (sin, cos) = theta.sin_cos();
+            let x0 = hd[2 * i];
+            let x1 = hd[2 * i + 1];
+            hd[2 * i] = x0 * cos - x1 * sin;
+            hd[2 * i + 1] = x0 * sin + x1 * cos;
         }
     }
 }

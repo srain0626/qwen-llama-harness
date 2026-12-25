@@ -108,7 +108,9 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("harness_runtime", "Agent Harness Runtime", "enum", ("auto", "rust", "python"), "Dataset & Backend"),
     ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "ferrum", "openai-compat", "custom"), "Dataset & Backend"),
     ("backend.ferrum_backend", "Ferrum GPU Backend", "enum", ("auto", "cuda", "rocm", "vulkan", "cpu"), "Dataset & Backend"),
+    ("backend.spec_type", "Speculative Mode", "enum", ("auto", "draft-mtp", "draft-dflash", "draft-dflash2", "ngram", "none"), "Dataset & Backend"),
     ("backend.model_path", "Server GGUF Model Path", "str", None, "Dataset & Backend"),
+    ("backend.draft_model_path", "Draft Model GGUF (DFlash)", "str", None, "Dataset & Backend"),
     ("backend.start_cmd", "Server Custom Start Cmd", "str", None, "Dataset & Backend"),
     ("backend.stop_cmd", "Server Custom Stop Cmd", "str", None, "Dataset & Backend"),
 ]
@@ -2189,13 +2191,32 @@ class HarnessController:
             ]
             if api_key:
                 args.extend(["--api-key", api_key])
+            draft_path = os.path.expanduser(str(b_cfg.get("draft_model_path") or "").strip())
+            spec_mode = str(b_cfg.get("spec_type") or "auto").strip().lower()
+            is_muse_gguf = harness.is_muse_glimmer_model(model_path)
             if prov == "ferrum":
                 fb = str(b_cfg.get("ferrum_backend") or "auto").strip().lower()
                 if fb not in ("auto", "cuda", "rocm", "vulkan", "cpu"):
                     fb = "auto"
-                args.extend(["--backend", fb, "--vram-reserve-mb", "128", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
+                args.extend(["--backend", fb, "--vram-reserve-mb", "128"])
+                if spec_mode == "ngram":
+                    args.extend(["--spec-type", "ngram", "--spec-draft-n-max", "4"])
+                elif spec_mode in ("draft-dflash", "draft-dflash2"):
+                    args.extend(["--spec-type", spec_mode, "--spec-draft-n-max", "4"])
+                elif spec_mode == "draft-mtp" or (spec_mode == "auto" and not is_muse_gguf):
+                    args.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
             else:
                 args.extend(["-ngl", "99", "-fa", "on", "--jinja"])
+                if draft_path and os.path.isfile(draft_path) and spec_mode != "none":
+                    eff_spec = spec_mode
+                    if eff_spec == "auto":
+                        dlow = f"{model_path} {draft_path}".lower()
+                        eff_spec = "draft-dflash2" if ("1.5" in dlow or "dflash2" in dlow or "dflash-2" in dlow) else (
+                            "draft-dflash" if ("glimmer" in dlow or "dflash" in dlow) else ""
+                        )
+                    args.extend(["--spec-draft-model", draft_path, "--spec-draft-n-max", "12", "--spec-draft-ngl", "99"])
+                    if eff_spec and eff_spec != "auto":
+                        args.extend(["--spec-type", eff_spec])
             extra = b_cfg.get("extra_args")
             if isinstance(extra, list):
                 args.extend(str(x) for x in extra if x is not None)

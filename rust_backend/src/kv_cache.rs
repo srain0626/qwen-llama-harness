@@ -186,6 +186,10 @@ pub struct LayerKvCache {
     pub k: KvVec,
     pub v: KvVec,
     pub kv_dim: usize,
+    // Sliding-window attention (`0` = global full-context; `>0` = local window `W` stored in a
+    // `ring_cap = (2 * W).min(n_ctx)` circular buffer so multi-turn rewinds up to `W` tokens stay intact!).
+    pub sliding_window: usize,
+    pub ring_cap: usize,
     // Qwen4 Gated DeltaNet recurrent state (None for standard full-attention layers)
     pub ssm_state: Vec<f32>,
     pub conv_state: Vec<f32>,
@@ -198,6 +202,22 @@ pub struct LayerKvCache {
 }
 
 impl LayerKvCache {
+    #[inline]
+    pub fn phys_pos(&self, pos: usize) -> usize {
+        if self.ring_cap > 0 {
+            pos % self.ring_cap
+        } else {
+            pos
+        }
+    }
+
+    #[inline]
+    pub fn write_pos(&mut self, pos: usize, k: &[f32], v: &[f32]) {
+        let p = self.phys_pos(pos);
+        self.k.write(p, k);
+        self.v.write(p, v);
+    }
+
     pub fn clear_recurrent(&mut self) {
         self.ssm_state.fill(0.0);
         self.conv_state.fill(0.0);
@@ -211,6 +231,7 @@ impl LayerKvCache {
 #[derive(Clone, Copy, Debug)]
 pub struct LayerSpec {
     pub has_kv: bool,
+    pub sliding_window: usize,
     pub ssm_state_len: usize,
     pub conv_state_len: usize,
     pub ple_conv_len: usize,
@@ -268,6 +289,7 @@ impl Slot {
         let specs = vec![
             LayerSpec {
                 has_kv: true,
+                sliding_window: 0,
                 ssm_state_len,
                 conv_state_len,
                 ple_conv_len,
@@ -288,11 +310,22 @@ impl Slot {
     ) -> Self {
         let mut layers = Vec::with_capacity(specs.len());
         for sp in specs {
-            let (l_ctx, l_dim) = if sp.has_kv { (n_ctx, kv_dim) } else { (0, 0) };
+            let (l_ctx, l_dim, sw, rcap) = if sp.has_kv {
+                if sp.sliding_window > 0 && sp.sliding_window < n_ctx {
+                    let cap = sp.sliding_window.saturating_mul(2).min(n_ctx);
+                    (cap, kv_dim, sp.sliding_window, cap)
+                } else {
+                    (n_ctx, kv_dim, sp.sliding_window, 0)
+                }
+            } else {
+                (0, 0, 0, 0)
+            };
             layers.push(LayerKvCache {
                 k: KvVec::new(ctk, l_ctx, l_dim),
                 v: KvVec::new(ctv, l_ctx, l_dim),
                 kv_dim: l_dim,
+                sliding_window: sw,
+                ring_cap: rcap,
                 ssm_state: vec![0.0; sp.ssm_state_len],
                 conv_state: vec![0.0; sp.conv_state_len],
                 ple_conv_state: vec![0.0; sp.ple_conv_len],
@@ -419,6 +452,7 @@ impl KvPool {
         let specs = vec![
             LayerSpec {
                 has_kv: true,
+                sliding_window: 0,
                 ssm_state_len,
                 conv_state_len,
                 ple_conv_len,
@@ -462,7 +496,19 @@ impl KvPool {
                 lcp += 1;
             }
             // Leave at least 1 token to evaluate so logits are fresh.
-            let usable_lcp = lcp.min(prompt.len().saturating_sub(1));
+            let mut usable_lcp = lcp.min(prompt.len().saturating_sub(1));
+            // Guard circular ring-buffer SWA layers: if `s.n_past > ring_cap`, entries older than
+            // `s.n_past - ring_cap` were overwritten, so rewinds exceeding `ring_cap - sliding_window`
+            // must re-prefill cleanly rather than reading wrapped ring slots.
+            for l in &s.layers {
+                if l.ring_cap > 0 && s.n_past > l.ring_cap {
+                    let max_rewind = l.ring_cap.saturating_sub(l.sliding_window);
+                    if s.n_past.saturating_sub(usable_lcp) > max_rewind {
+                        usable_lcp = 0;
+                        break;
+                    }
+                }
+            }
             // Recurrent layers (DeltaNet/conv1d/PLE) resume cleanly either at exact n_past
             // OR from a saved prefix checkpoint whose token sequence matches `prompt[..pos]`.
             let (effective, ckpt_idx) = if s.has_recurrent && usable_lcp != s.n_past {

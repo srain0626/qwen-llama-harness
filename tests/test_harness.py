@@ -2974,6 +2974,93 @@ class PublicHarnessTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_muse_glimmer_atem_channel_reasoning_sampling_and_kv_router(self):
+        # 1. Model ID / GGUF detection & 4-level native reasoning_effort capability profile
+        self.assertTrue(harness.is_muse_glimmer_model("Muse-Glimmer-1.5-30B-Q4_K_M.gguf"))
+        self.assertTrue(harness.is_muse_glimmer_model("meta/muse-glimmer-1.0"))
+        self.assertFalse(harness.is_muse_glimmer_model("Qwen4-35B-A3B"))
+        caps = harness.normalize_backend_capabilities("llama.cpp", model_hint="Muse-Glimmer-1.5-30B")
+        self.assertTrue(caps["is_muse_glimmer"])
+        self.assertTrue(caps["supports_reasoning_effort"])
+        self.assertEqual(caps["reasoning_effort_levels"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(harness.map_level_to_backend_effort("med", caps), (True, "medium"))
+        self.assertEqual(harness.map_level_to_backend_effort("xhigh", caps), (True, "xhigh"))
+
+        # 2. Channel-scoped `to=self` reasoning extraction + `<|eom|>` / `<|eot|>` stripping
+        raw_muse = (
+            "<|start|>assistant to=self<|message|>Check target.py and run quick probe first.<|eom|>"
+            "<|start|>assistant to=functions<|message|>"
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"file.edit\">\n"
+            "<atem:parameter name=\"path\">target.py</atem:parameter>\n"
+            "<atem:parameter name=\"old\">\n    VAL = 1\n</atem:parameter>\n"
+            "<atem:parameter name=\"new\">\n    VAL = 2\n</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "<atem:invoke name=\"bash.exec\">\n"
+            "<atem:parameter name=\"argv\">[\"pytest\", \"-q\"]</atem:parameter>\n"
+            "<atem:parameter name=\"timeout\">15</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eom|><|eot|>"
+        )
+        clean_content, extracted_think = harness.extract_muse_glimmer_channels(raw_muse, "")
+        self.assertEqual(extracted_think, "Check target.py and run quick probe first.")
+        self.assertNotIn("to=self", clean_content)
+        self.assertNotIn("<|eom|>", clean_content)
+        self.assertNotIn("<|eot|>", clean_content)
+
+        # 3. Parallel ATEM `<atem:invoke>` parsing, whitespace preservation, and dotted alias resolution
+        parsed = harness.parse_all_text_tool_calls(clean_content, reasoning=extracted_think)
+        self.assertEqual(len(parsed), 2)
+        n0, a0 = harness._resolve_tool_alias(parsed[0][0], parsed[0][1])
+        n1, a1 = harness._resolve_tool_alias(parsed[1][0], parsed[1][1])
+        self.assertEqual(n0, "edit_file")
+        self.assertEqual(a0["path"], "target.py")
+        self.assertEqual(a0["old"], "    VAL = 1")
+        self.assertEqual(a0["new"], "    VAL = 2")
+        self.assertEqual(n1, "run_command")
+        self.assertEqual(a1["argv"], ["pytest", "-q"])
+        self.assertEqual(a1["timeout"], 15)
+
+        # 4. Turn-0 KV-invariant wire_level anchoring on Muse Glimmer (even below 1800 prompt tokens)
+        tr = harness.ThinkRouter(self.cfg, "auto", backend_caps=caps)
+        lv1, _ = tr.decide(step=1, tier="fix", adversarial=False, task="Fix parser bug in target.py")
+        w1, _ = tr.effective_wire_level(lv1, est_prompt_tokens=450)
+        lv2, _ = tr.decide(
+            step=2, tier="fix", adversarial=False, task="Fix parser bug in target.py",
+            success_streak=2, last_tools=["read_file"],
+        )
+        w2, p2 = tr.effective_wire_level(lv2, est_prompt_tokens=620)
+        self.assertEqual(lv2, "low")
+        self.assertEqual(w2, w1)  # `<|start|>system` Reasoning strength NEVER mutates after turn 0!
+        self.assertEqual(p2, "concise")
+
+        # 5. Calibrated Muse Glimmer sampling auto-upgrade (temp 0.6->1.0, top_k 20->64 when untouched)
+        captured_payload = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}).encode()
+
+        def _fake_urlopen(req, timeout=60):
+            captured_payload.update(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            be = harness.LlamaCppBackend(harness.default_config())
+            be.chat_completion(
+                {"max_tokens": 1024, "enable_thinking": True, "reasoning_effort": "medium", "backend_capabilities": caps},
+                "Muse-Glimmer-1.5-30B",
+                [{"role": "user", "content": "hi"}],
+                tools=False,
+            )
+        self.assertAlmostEqual(captured_payload["temperature"], 1.0, places=5)
+        self.assertEqual(captured_payload["top_k"], 64)
+        self.assertEqual(captured_payload["chat_template_kwargs"]["reasoning_effort"], "medium")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
