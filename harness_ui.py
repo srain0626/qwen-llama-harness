@@ -3842,8 +3842,12 @@ def _panel_throughput(tel: dict, width: int, height: int, pal: dict) -> list[str
     # Row 1: Generation speed (single guaranteed line, never wrapped/clipped)
     if tel.get("tg_show") is not None:
         tg_lead = f"{tel['tg_show']:5.1f} t/s"
-    elif slot.get("processing"):
+    elif slot.get("processing") and tel.get("pp_show") is not None:
         tg_lead = "prefill…"
+    elif slot.get("processing") and tel.get("tg_last") is not None:
+        tg_lead = f"run ({tel['tg_last']:.1f})"
+    elif slot.get("processing"):
+        tg_lead = "running…"
     elif tel.get("tg_last") is not None:
         tg_lead = f"last {tel['tg_last']:.1f}"
     else:
@@ -3855,14 +3859,9 @@ def _panel_throughput(tel: dict, width: int, height: int, pal: dict) -> list[str
     p.add(_sty(_fit_width("생성", 5), pal, "dim") + _sty(_fit_width(tg_line, max(4, p.inner - 5)), pal, "fg"), p.inner)
 
     # Row 2: Prompt prefill speed + full-width green sparkline
-    if tel.get("pp_show") is not None:
-        pp_lead = f"{tel['pp_show']:.0f}"
-    elif tel.get("pp_last") is not None:
-        pp_lead = f"last {tel['pp_last']:.0f}"
-    else:
-        pp_lead = "-"
-    pp_avg = f" ({pp_st['avg']:.0f})" if pp_st.get("avg") is not None else ""
-    pp_lbl = _fit_width(f"프롬 {pp_lead}{pp_avg} t/s ", 21)
+    pp_cur = f"{tel['pp_show']:.0f}" if tel.get("pp_show") is not None else (f"{tel['pp_last']:.0f}" if tel.get("pp_last") is not None else "-")
+    pp_avg = f"/{pp_st['avg']:.0f}" if pp_st.get("avg") is not None else ""
+    pp_lbl = _fit_width(f"프롬 {pp_cur}{pp_avg} t/s ", 21)
     pw = max(6, p.inner - _disp_width(pp_lbl))
     p.add(_sty(pp_lbl, pal, "dim") + _sty(_spark(ser.get("pp") or [], pw), pal, "ok"), _disp_width(pp_lbl) + pw)
     return p.render(height)

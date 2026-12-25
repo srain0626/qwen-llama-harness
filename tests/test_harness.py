@@ -2772,7 +2772,8 @@ class PublicHarnessTests(unittest.TestCase):
                 self.assertEqual(s3["series"]["pp"][-1], 200.0)
                 f_idle = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
                 self.assertIn("last 64.0 t/s", f_idle)
-                self.assertIn("last 200", f_idle)
+                pp_lines = [ln for ln in f_idle.splitlines() if "프롬 " in ln]
+                self.assertTrue(pp_lines and "200" in pp_lines[0] and "t/s" in pp_lines[0], repr(pp_lines))
 
                 ts.tab = 2
                 f_stats = harness_ui.render_tui_frame(ctrl, ts, width=124, height=36, plain=True)
