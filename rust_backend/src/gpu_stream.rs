@@ -119,11 +119,6 @@ typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 typedef signed char int8_t;
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
-#ifdef __SIZE_TYPE__
-typedef __SIZE_TYPE__ size_t;
-#else
-typedef unsigned long long size_t;
-#endif
 #define FERRUM_ALIGN(n) __align__(n)
 #define FERRUM_SHFL_DOWN(v, off) __shfl_down_sync(0xffffffffu, (v), (off))
 #define FERRUM_SHFL_XOR(v, off)  __shfl_xor_sync(0xffffffffu, (v), (off))

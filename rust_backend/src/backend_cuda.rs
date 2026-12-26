@@ -594,9 +594,7 @@ typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef signed char int8_t;
-#ifdef __SIZE_TYPE__
-typedef __SIZE_TYPE__ size_t;
-#else
+#if !defined(__CUDACC__) && !defined(__CUDACC_RTC__)
 typedef unsigned long long size_t;
 #endif
 
