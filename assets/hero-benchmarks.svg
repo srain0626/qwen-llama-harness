@@ -1,0 +1,203 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="Ferrum measured benchmarks, co-design optimization, and lightweighting charts">
+  <defs>
+    <radialGradient id="amberGlow" cx="12%" cy="18%" r="45%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#EA580C" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanGlow" cx="88%" cy="82%" r="44%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="amberGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="amberArea" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+    <linearGradient id="emeraldArea" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0.01"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="100%" stop-color="#F87171"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#293548"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94A3B8" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="8" y="8" width="1184" height="544" rx="24"/>
+    </clipPath>
+  </defs>
+  <rect x="8" y="8" width="1184" height="544" rx="24" fill="#0B0F17" stroke="url(#borderGrad)" stroke-width="1.5"/>
+  <g clip-path="url(#cardClip)">
+    <rect x="8" y="8" width="1184" height="544" fill="url(#grid)"/>
+    <rect x="8" y="8" width="1184" height="544" fill="url(#amberGlow)"/>
+    <rect x="8" y="8" width="1184" height="544" fill="url(#cyanGlow)"/>
+    <rect x="80" y="8" width="1040" height="2" fill="url(#amberGrad)" opacity="0.55"/>
+  </g>
+  <text x="34" y="38" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="11.5" font-weight="700" fill="#F59E0B" letter-spacing="1.6">MEASURED BENCHMARKS · ZERO EXTERNAL DEPENDENCIES</text>
+  <text x="34" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="25" font-weight="800" fill="#F8FAFC" letter-spacing="-0.4">Speed, Co-Design Optimization &amp; Radical Lightweighting</text>
+  <g><rect x="808.0" y="42.0" width="360.0" height="26.0" rx="13.0" fill="#131D30" stroke="#263854" stroke-width="1"/><text x="988.0" y="58.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.5" font-weight="700" fill="#93C5FD">RX 9070 XT 16GB · Qwen4-35B-A3B IQ4_XS · 65K ctx</text></g>
+  <rect x="32" y="90" width="560" height="222" rx="14" fill="#111827" fill-opacity="0.92" stroke="#1F2B3F" stroke-width="1.2"/>
+  <circle cx="50" cy="110" r="3.5" fill="#F59E0B"/>
+  <text x="61" y="114.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Inference Engine Speed</text>
+  <g><rect x="476.0" y="100.0" width="102.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="527.0" y="113.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#FBBF24">vs Vulkan 65K</text></g>
+  <line x1="48" y1="126" x2="576" y2="126" stroke="#1E293B" stroke-width="1"/>
+  <text x="48" y="140" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Cold Prefill (pp, higher is better)</text>
+  <g><rect x="462.0" y="128.0" width="114.0" height="17.0" rx="8.5" fill="#271C0B" stroke="#78490E" stroke-width="1"/><text x="519.0" y="139.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#FBBF24">+64% / 4.7× peak</text></g>
+  <text x="48.0" y="153.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Vulkan 65K</text>
+  <rect x="166.0" y="148.0" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="148.0" width="59.1" height="7.0" rx="3.5" fill="#475569"/>
+  <text x="462.0" y="153.9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">82.6 t/s</text>
+  <text x="48.0" y="164.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum ROCm</text>
+  <rect x="166.0" y="158.5" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="158.5" width="97.1" height="7.0" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="462.0" y="164.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">135.8 t/s</text>
+  <text x="48.0" y="174.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Peak Clock</text>
+  <rect x="166.0" y="169.0" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="169.0" width="280.3" height="7.0" rx="3.5" fill="url(#cyanGrad)"/>
+  <text x="462.0" y="174.9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#38BDF8">392 t/s</text>
+  <text x="48" y="194" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Warm Prefix Latency (pp, lower is better)</text>
+  <g><rect x="480.0" y="182.0" width="96.0" height="17.0" rx="8.5" fill="#0C2518" stroke="#166534" stroke-width="1"/><text x="528.0" y="193.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#4ADE80">2.78× faster</text></g>
+  <text x="48.0" y="207.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Vulkan 65K</text>
+  <rect x="166.0" y="202.0" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="202.0" width="272.2" height="7.0" rx="3.5" fill="#475569"/>
+  <text x="462.0" y="207.9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">59.0 ms</text>
+  <text x="48.0" y="218.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum ROCm</text>
+  <rect x="166.0" y="212.5" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="212.5" width="97.8" height="7.0" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="462.0" y="218.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#4ADE80">21.2 ms</text>
+  <text x="48" y="236" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Token Generation (tg, higher is better)</text>
+  <g><rect x="474.0" y="224.0" width="102.0" height="17.0" rx="8.5" fill="#0C2133" stroke="#075985" stroke-width="1"/><text x="525.0" y="235.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#38BDF8">up to 89.7 t/s</text></g>
+  <text x="48.0" y="249.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Vulkan 65K</text>
+  <rect x="166.0" y="244.0" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="244.0" width="179.7" height="7.0" rx="3.5" fill="#475569"/>
+  <text x="462.0" y="249.9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">59.7 t/s</text>
+  <text x="48.0" y="260.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum 16K/P</text>
+  <rect x="166.0" y="254.5" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="254.5" width="198.7" height="7.0" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="462.0" y="260.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">66.0 / 89.7</text>
+  <text x="48" y="278" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">35B Cold Model Load (lower is better)</text>
+  <g><rect x="480.0" y="266.0" width="96.0" height="17.0" rx="8.5" fill="#0C2518" stroke="#166534" stroke-width="1"/><text x="528.0" y="277.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#4ADE80">2.97× faster</text></g>
+  <text x="48.0" y="290.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Ferrum v0.2</text>
+  <rect x="166.0" y="285.0" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="285.0" width="272.5" height="7.0" rx="3.5" fill="#475569"/>
+  <text x="462.0" y="290.9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">36.2 s</text>
+  <text x="48.0" y="301.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum v0.8</text>
+  <rect x="166.0" y="295.5" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
+  <rect x="166.0" y="295.5" width="91.8" height="7.0" rx="3.5" fill="url(#emeraldGrad)"/>
+  <text x="462.0" y="301.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#4ADE80">12.2 s</text>
+  <rect x="608" y="90" width="560" height="222" rx="14" fill="#111827" fill-opacity="0.92" stroke="#1F2B3F" stroke-width="1.2"/>
+  <circle cx="626" cy="110" r="3.5" fill="#22C55E"/>
+  <text x="637" y="114.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Radical Lightweighting · Size &amp; RAM</text>
+  <g><rect x="1038.0" y="100.0" width="116.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="1096.0" y="113.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#4ADE80">0 crates / 0 pip</text></g>
+  <line x1="624" y1="126" x2="1152" y2="126" stroke="#1E293B" stroke-width="1"/>
+  <text x="624" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Full Stack Binary / Runtime Footprint</text>
+  <g><rect x="1042.0" y="132.0" width="110.0" height="17.0" rx="8.5" fill="#271C0B" stroke="#78490E" stroke-width="1"/><text x="1097.0" y="143.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#FBBF24">&gt;450× smaller</text></g>
+  <text x="624.0" y="161.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Typical Stack</text>
+  <rect x="756.0" y="154.0" width="266.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="756.0" y="154.0" width="266.0" height="9.0" rx="4.5" fill="#475569"/>
+  <path d="M 947.5 152.0 l -4 13.0 m 6 -13.0 l -4 13.0" stroke="#111827" stroke-width="2.5" fill="none"/>
+  <text x="1032.0" y="161.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">1,500+ MB</text>
+  <text x="624.0" y="175.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum Binary</text>
+  <rect x="756.0" y="168.0" width="266.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="756.0" y="168.0" width="6.7" height="9.0" rx="4.5" fill="url(#amberGrad)"/>
+  <text x="1032.0" y="175.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">3.26 MB</text>
+  <text x="768" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#64748B">Engine + Harness + TUI + lsh + Installer · No build-time GPU SDK</text>
+  <text x="624" y="212" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Live 4-Tab Studio TUI Resident RAM (RSS)</text>
+  <g><rect x="1050.0" y="200.0" width="102.0" height="17.0" rx="8.5" fill="#0C2518" stroke="#166534" stroke-width="1"/><text x="1101.0" y="211.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#4ADE80">9.6× lighter</text></g>
+  <text x="624.0" y="229.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Python TUI</text>
+  <rect x="756.0" y="222.0" width="266.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="756.0" y="222.0" width="252.3" height="9.0" rx="4.5" fill="#475569"/>
+  <text x="1032.0" y="229.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">60.7 MB</text>
+  <text x="624.0" y="243.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">ferrum tui</text>
+  <rect x="756.0" y="236.0" width="266.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="756.0" y="236.0" width="26.3" height="9.0" rx="4.5" fill="url(#emeraldGrad)"/>
+  <text x="1032.0" y="243.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#4ADE80">6.32 MB WS</text>
+  <text x="789" y="255" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#64748B">1.37 MB Private · Zero-subprocess PDH / /proc telemetry</text>
+  <text x="624" y="274" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Headless Web Browser Idle RAM</text>
+  <g><rect x="1058.0" y="262.0" width="94.0" height="17.0" rx="8.5" fill="#0C2133" stroke="#075985" stroke-width="1"/><text x="1105.0" y="273.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#38BDF8">0 MB idle</text></g>
+  <text x="624.0" y="290.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">CDP Daemon</text>
+  <rect x="756.0" y="283.0" width="266.0" height="8.5" rx="4.2" fill="#1E293B"/>
+  <rect x="756.0" y="283.0" width="266.0" height="8.5" rx="4.2" fill="#475569"/>
+  <text x="1032.0" y="290.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">~250 MB</text>
+  <text x="624.0" y="302.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum 2-Tier</text>
+  <rect x="756.0" y="295.0" width="266.0" height="8.5" rx="4.2" fill="#1E293B"/>
+  <rect x="756.0" y="295.0" width="4.0" height="8.5" rx="4.2" fill="url(#cyanGrad)"/>
+  <text x="1032.0" y="302.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#38BDF8">0 MB idle</text>
+  <rect x="32" y="328" width="560" height="200" rx="14" fill="#111827" fill-opacity="0.92" stroke="#1F2B3F" stroke-width="1.2"/>
+  <circle cx="50" cy="348" r="3.5" fill="#38BDF8"/>
+  <text x="61" y="352.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Engine × Harness Co-Design</text>
+  <g><rect x="468.0" y="338.0" width="110.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="523.0" y="351.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#38BDF8">v0.8.0 Verified</text></g>
+  <line x1="48" y1="364" x2="576" y2="364" stroke="#1E293B" stroke-width="1"/>
+  <text x="48" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Remote SSH Tool RTT (lower is better)</text>
+  <g><rect x="450.0" y="370.0" width="126.0" height="17.0" rx="8.5" fill="#271C0B" stroke="#78490E" stroke-width="1"/><text x="513.0" y="381.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#FBBF24">495× · -99.8%</text></g>
+  <text x="48.0" y="399.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">One-Shot SSH</text>
+  <rect x="184.0" y="392.0" width="260.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="184.0" y="392.0" width="260.0" height="9.0" rx="4.5" fill="#475569"/>
+  <text x="454.0" y="399.6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">217.8 ms</text>
+  <text x="48.0" y="413.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">SshMultiplexer</text>
+  <rect x="184.0" y="406.0" width="260.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="184.0" y="406.0" width="4.0" height="9.0" rx="4.5" fill="url(#amberGrad)"/>
+  <text x="454.0" y="413.6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">0.44 ms warm</text>
+  <text x="48" y="438" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Multi-Turn KV Prefix Hit Rate (Turn-0 + Aux)</text>
+  <g><rect x="462.0" y="426.0" width="114.0" height="17.0" rx="8.5" fill="#0C2518" stroke="#166534" stroke-width="1"/><text x="519.0" y="437.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#4ADE80">3.0× hit rate</text></g>
+  <text x="48.0" y="455.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#94A3B8">Prompt-Mutating</text>
+  <rect x="184.0" y="448.0" width="260.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="184.0" y="448.0" width="83.2" height="9.0" rx="4.5" fill="url(#redGrad)"/>
+  <text x="454.0" y="455.6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#F87171">~32%</text>
+  <text x="48.0" y="469.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum Co-Design</text>
+  <rect x="184.0" y="462.0" width="260.0" height="9.0" rx="4.5" fill="#1E293B"/>
+  <rect x="184.0" y="462.0" width="250.4" height="9.0" rx="4.5" fill="url(#emeraldGrad)"/>
+  <text x="454.0" y="469.6" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#4ADE80">96.3%</text>
+  <text x="48" y="492" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#CBD5E1">Agent ↔ LLM Transport Overhead</text>
+  <g><rect x="474.0" y="480.0" width="102.0" height="17.0" rx="8.5" fill="#0C2133" stroke="#075985" stroke-width="1"/><text x="525.0" y="491.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#38BDF8">0 ms HTTP</text></g>
+  <rect x="48" y="501" width="248" height="19" rx="6" fill="#182234" stroke="#2B3952" stroke-width="0.9"/>
+  <text x="172" y="514" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#94A3B8">External: HTTP/TCP + JSON + Re-tokenize</text>
+  <text x="308" y="514" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="11" font-weight="700" fill="#F59E0B">→</text>
+  <rect x="326" y="501" width="248" height="19" rx="6" fill="#0E2538" stroke="#0EA5E9" stroke-opacity="0.6" stroke-width="1"/>
+  <text x="450" y="514" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#38BDF8">Ferrum: In-Process Arc&lt;ServerState&gt;</text>
+  <rect x="608" y="328" width="560" height="200" rx="14" fill="#111827" fill-opacity="0.92" stroke="#1F2B3F" stroke-width="1.2"/>
+  <circle cx="626" cy="348" r="3.5" fill="#A855F7"/>
+  <text x="637" y="352.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Long-Context KV Memory Savings (65K → 1M)</text>
+  <g><rect x="1032.0" y="338.0" width="122.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="1093.0" y="351.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#FBBF24">O(W) SWA Ceiling</text></g>
+  <line x1="624" y1="364" x2="1152" y2="364" stroke="#1E293B" stroke-width="1"/>
+  <text x="624.0" y="389.8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">40-Layer Dense KV</text>
+  <rect x="800.0" y="382.0" width="224.0" height="9.5" rx="4.8" fill="#1E293B"/>
+  <rect x="800.0" y="382.0" width="224.0" height="9.5" rx="4.8" fill="#475569"/>
+  <text x="1034.0" y="390.1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">100% baseline</text>
+  <text x="800" y="403" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.1" fill="#64748B">Full attention KV allocated per layer</text>
+  <text x="624.0" y="424.8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Skip DeltaNet KV</text>
+  <rect x="800.0" y="417.0" width="224.0" height="9.5" rx="4.8" fill="#1E293B"/>
+  <rect x="800.0" y="417.0" width="56.0" height="9.5" rx="4.8" fill="url(#cyanGrad)"/>
+  <text x="1034.0" y="425.1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#38BDF8">~25% (-75%)</text>
+  <text x="800" y="438" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.1" fill="#64748B">Skips recurrent Gated DeltaNet layers</text>
+  <text x="624.0" y="459.8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Unified Q8_0 (-kvu)</text>
+  <rect x="800.0" y="452.0" width="224.0" height="9.5" rx="4.8" fill="#1E293B"/>
+  <rect x="800.0" y="452.0" width="47.0" height="9.5" rx="4.8" fill="url(#amberGrad)"/>
+  <text x="1034.0" y="460.1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">-792 MiB VRAM</text>
+  <text x="800" y="473" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.1" fill="#64748B">+ 1.58 GiB host RAM reclaimed</text>
+  <text x="624.0" y="494.8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ring-Buffer SWA</text>
+  <rect x="800.0" y="487.0" width="224.0" height="9.5" rx="4.8" fill="#1E293B"/>
+  <rect x="800.0" y="487.0" width="58.2" height="9.5" rx="4.8" fill="url(#emeraldGrad)"/>
+  <text x="1034.0" y="495.1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#4ADE80">-70~75% @1M</text>
+  <text x="800" y="508" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.1" fill="#64748B">Flat O(W) ceiling up to 1M ctx</text>
+  <text x="600" y="544" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.3" fill="#64748B">* Measured on AMD Radeon RX 9070 XT 16GB (ROCm 7.2), Qwen4-35B-A3B-UD-IQ4_XS, -c 65536 -np 2 -kvu -ctk/-ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2. Baseline: Vulkan 65K &amp; one-shot SSH.</text>
+</svg>

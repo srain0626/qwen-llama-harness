@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430" role="img" aria-label="Ferrum Studio 순수 Rust 4탭 8패널 TUI 미리보기">
+  <defs>
+    <radialGradient id="amberGlow" cx="12%" cy="18%" r="45%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#EA580C" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanGlow" cx="88%" cy="82%" r="44%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="amberGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="amberArea" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+    <linearGradient id="emeraldArea" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0.01"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="100%" stop-color="#F87171"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#293548"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94A3B8" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="8" y="8" width="1184" height="414" rx="24"/>
+    </clipPath>
+  </defs>
+  <rect x="8" y="8" width="1184" height="414" rx="24" fill="#0B0F17" stroke="url(#borderGrad)" stroke-width="1.5"/>
+  <g clip-path="url(#cardClip)">
+    <rect x="8" y="8" width="1184" height="414" fill="url(#grid)"/>
+    <rect x="8" y="8" width="1184" height="414" fill="url(#amberGlow)"/>
+    <rect x="8" y="8" width="1184" height="414" fill="url(#cyanGlow)"/>
+    <rect x="80" y="8" width="1040" height="2" fill="url(#amberGrad)" opacity="0.55"/>
+  </g>
+  <text x="34" y="34" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="11.2" font-weight="700" fill="#F59E0B" letter-spacing="1.6">순수 RUST 내장 터미널 스튜디오 · 6.32 MB WS</text>
+  <text x="34" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="21" font-weight="800" fill="#F8FAFC" letter-spacing="-0.3">ferrum tui — 4탭 8패널 실시간 하드웨어 &amp; 추론 대시보드</text>
+  <rect x="32" y="74" width="1136" height="304" rx="12" fill="#0A0F18" stroke="#334155" stroke-width="1.4"/>
+  <path d="M 44 74 H 1156 Q 1168 74 1168 86 V 100 H 32 V 86 Q 32 74 44 74 Z" fill="#162032"/>
+  <circle cx="50" cy="87" r="3.6" fill="#EF4444" fill-opacity="0.85"/>
+  <circle cx="64" cy="87" r="3.6" fill="#F59E0B" fill-opacity="0.85"/>
+  <circle cx="78" cy="87" r="3.6" fill="#22C55E" fill-opacity="0.85"/>
+  <text x="600.0" y="90.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#94A3B8">ferrum.exe tui — FERRUM · STUDIO v0.8.0 (0 crates)</text>
+  <rect x="33" y="101" width="1134" height="22" fill="#122136"/>
+  <text x="46" y="115.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#F8FAFC">FERRUM · STUDIO v0.8.0   qwen4-35b  [ferrum] · ctx 65,536 · slots 2</text>
+  <rect x="538" y="104" width="86" height="16" rx="3" fill="#0C3522" stroke="#22C55E" stroke-opacity="0.6" stroke-width="0.8"/>
+  <text x="581" y="115" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.0" font-weight="700" fill="#4ADE80">PROCESSING</text>
+  <text x="1154" y="115.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.0" font-weight="700" fill="#FBBF24">77.8 t/s · KV 96% · 19:30:12</text>
+  <rect x="33" y="123" width="1134" height="20" fill="#0E1522"/>
+  <rect x="42" y="125" width="104" height="16" rx="3" fill="#E2E8F0"/>
+  <text x="94" y="136" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#0B0F17">[1] Live Dash</text>
+  <text x="160" y="136" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#64748B">[2] Workspace    [3] Statistics    [4] Settings</text>
+  <text x="1154" y="136" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#94A3B8">think=auto→med  mode=strict  color  RSS 6MB  InProc</text>
+  <line x1="40" y1="145" x2="1160" y2="145" stroke="#1E293B" stroke-width="1"/>
+  <rect x="46" y="156" width="598" height="68" rx="6" fill="#0D1420" stroke="#2A3A54" stroke-width="1"/>
+  <rect x="58" y="150" width="99" height="12" fill="#0A0F18"/>
+  <text x="63" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#7DD3FC">STREAM · live</text>
+  <text x="58" y="173.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#64748B">생각┆ 출력▎ 명령» 결과← PEER@   (n:Task  /:Mem  j/k:Scroll)</text>
+  <text x="58" y="187.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#FBBF24">[명령] remote_exec</text>
+  <text x="58" y="200.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#E2E8F0">» cargo test --release --manifest-path rust_backend/Cargo.toml</text>
+  <text x="58" y="213.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#4ADE80">← 40 passed; 0 failed; 0 warnings (auto_bg ready)</text>
+  <rect x="46" y="232" width="598" height="66" rx="6" fill="#0D1420" stroke="#2A3A54" stroke-width="1"/>
+  <rect x="58" y="226" width="157" height="12" fill="#0A0F18"/>
+  <text x="63" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#7DD3FC">AGENT · ferrum harness</text>
+  <text x="58" y="250.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#F8FAFC">#402 [BG:1] kv_cache 슬롯 경합 조건 수정 및 검증</text>
+  <text x="58" y="264.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#94A3B8">단계  verifying · step 12/64 · auto→med · 01:42</text>
+  <text x="58" y="278.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#38BDF8">todo  3/4 · P:O H:2 E:4 V:2 · call 14 err 0 · mux 100%</text>
+  <text x="58" y="291.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#4ADE80">토큰  41,280+3,140 · mask 0 · cmp 0 · [Background active]</text>
+  <rect x="46" y="306" width="598" height="62" rx="6" fill="#0D1420" stroke="#2A3A54" stroke-width="1"/>
+  <rect x="58" y="300" width="234" height="12" fill="#0A0F18"/>
+  <text x="63" y="309" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#7DD3FC">SLOT / KV CACHE  ·  LAST LLM / MTP</text>
+  <text x="58" y="324.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#FBBF24">S0  생성 #34 · 42,512/65,536 · KV 96%  |  PP  385 t/s</text>
+  <text x="58" y="339.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#94A3B8">S1  대기 #24 ·  7,774/65,536 · KV 98%  |  TG  77.8 t/s</text>
+  <text x="58" y="354.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#4ADE80">MTP 65.0% (39/60 · mean 2.30) · ctx 64.9% (42.5K/65.5K)</text>
+  <rect x="656" y="156" width="498" height="84" rx="6" fill="#0D1420" stroke="#2A3A54" stroke-width="1"/>
+  <rect x="668" y="150" width="157" height="12" fill="#0A0F18"/>
+  <text x="673" y="159" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#7DD3FC">THROUGHPUT · tg/pp t/s</text>
+  <text x="668" y="219.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#FBBF24">생성 last 77.8 · avg 68.4 · p95 85.0 · max 89.7</text>
+  <text x="668" y="232.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.4" fill="#38BDF8">프롬 385/392 t/s                    ████████▇█▇██</text>
+  <polygon points="670,206 670.0,195.7 693.5,190.6 716.9,191.7 740.4,185.8 763.9,183.2 787.4,184.7 810.8,180.3 834.3,181.8 857.8,178.8 881.3,176.2 904.7,177.0 928.2,173.0 951.7,177.4 975.2,175.1 998.6,179.6 1022.1,177.3 1045.6,174.8 1069.1,178.1 1092.5,176.6 1116.0,177.4 1116,206" fill="url(#amberArea)"/>
+  <polyline points="670.0,195.7 693.5,190.6 716.9,191.7 740.4,185.8 763.9,183.2 787.4,184.7 810.8,180.3 834.3,181.8 857.8,178.8 881.3,176.2 904.7,177.0 928.2,173.0 951.7,177.4 975.2,175.1 998.6,179.6 1022.1,177.3 1045.6,174.8 1069.1,178.1 1092.5,176.6 1116.0,177.4" fill="none" stroke="#FBBF24" stroke-width="1.8" stroke-linejoin="round"/>
+  <text x="1144" y="178" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" fill="#94A3B8">90</text>
+  <text x="1144" y="206" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" fill="#64748B">0</text>
+  <rect x="656" y="248" width="498" height="44" rx="6" fill="#0D1420" stroke="#2A3A54" stroke-width="1"/>
+  <rect x="668" y="242" width="144" height="12" fill="#0A0F18"/>
+  <text x="673" y="251" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#7DD3FC">KV CACHE · MTP · CTX</text>
+  <text x="668" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" fill="#94A3B8">KV hit</text>
+  <text x="812" y="268" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" font-weight="700" fill="#4ADE80">96.3%</text>
+  <rect x="668" y="273" width="144" height="6" rx="3" fill="#1E293B"/>
+  <rect x="668" y="273" width="138.7" height="6" rx="3" fill="#4ADE80"/>
+  <text x="830" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" fill="#94A3B8">MTP acc</text>
+  <text x="974" y="268" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" font-weight="700" fill="#38BDF8">65.0%</text>
+  <rect x="830" y="273" width="144" height="6" rx="3" fill="#1E293B"/>
+  <rect x="830" y="273" width="93.6" height="6" rx="3" fill="#38BDF8"/>
+  <text x="992" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" fill="#94A3B8">CTX occ</text>
+  <text x="1136" y="268" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" font-weight="700" fill="#FBBF24">64.9%</text>
+  <rect x="992" y="273" width="144" height="6" rx="3" fill="#1E293B"/>
+  <rect x="992" y="273" width="93.5" height="6" rx="3" fill="#FBBF24"/>
+  <rect x="656" y="300" width="498" height="68" rx="6" fill="#0D1420" stroke="#2A3A54" stroke-width="1"/>
+  <rect x="668" y="294" width="202" height="12" fill="#0A0F18"/>
+  <text x="673" y="303" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#7DD3FC">GPU / VRAM  ·  CPU / RAM / IO</text>
+  <text x="668" y="318" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.0" fill="#94A3B8">RX 9070 XT</text>
+  <rect x="740" y="310" width="320" height="7" rx="3.5" fill="#1E293B"/>
+  <rect x="740" y="310" width="282" height="7" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="1142" y="318" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.0" font-weight="700" fill="#FBBF24">88%</text>
+  <text x="668" y="334" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.0" fill="#94A3B8">VRAM ded</text>
+  <rect x="740" y="326" width="320" height="7" rx="3.5" fill="#1E293B"/>
+  <rect x="740" y="326" width="303" height="7" rx="3.5" fill="url(#cyanGrad)"/>
+  <text x="1142" y="334" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.0" font-weight="700" fill="#38BDF8">15.2/16G</text>
+  <text x="668" y="353" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.0" fill="#94A3B8">12 Cores</text>
+  <rect x="740" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="740" y="350.4" width="13" height="4.6" rx="1.5" fill="#4ADE80"/>
+  <rect x="758" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="758" y="352.2" width="13" height="2.8" rx="1.5" fill="#4ADE80"/>
+  <rect x="776" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="776" y="353.0" width="13" height="2.0" rx="1.5" fill="#4ADE80"/>
+  <rect x="794" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="794" y="348.0" width="13" height="7.0" rx="1.5" fill="#4ADE80"/>
+  <rect x="812" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="812" y="351.7" width="13" height="3.3" rx="1.5" fill="#4ADE80"/>
+  <rect x="830" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="830" y="352.6" width="13" height="2.4" rx="1.5" fill="#4ADE80"/>
+  <rect x="848" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="848" y="353.5" width="13" height="1.5" rx="1.5" fill="#4ADE80"/>
+  <rect x="866" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="866" y="349.4" width="13" height="5.6" rx="1.5" fill="#4ADE80"/>
+  <rect x="884" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="884" y="352.9" width="13" height="2.1" rx="1.5" fill="#4ADE80"/>
+  <rect x="902" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="902" y="352.0" width="13" height="3.0" rx="1.5" fill="#4ADE80"/>
+  <rect x="920" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="920" y="353.7" width="13" height="1.3" rx="1.5" fill="#4ADE80"/>
+  <rect x="938" y="344" width="13" height="11" rx="2" fill="#1E293B"/>
+  <rect x="938" y="351.0" width="13" height="4.0" rx="1.5" fill="#4ADE80"/>
+  <text x="1142" y="353" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" fill="#94A3B8">R 2.7M/s · W 14.1M/s</text>
+  <rect x="32" y="388" width="368" height="30" rx="8" fill="#111827" stroke="#233147" stroke-width="1"/>
+  <circle cx="46" cy="403" r="3" fill="#4ADE80"/>
+  <text x="56" y="400.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#F8FAFC">6.32 MB WS / 1.37 MB Priv</text>
+  <text x="56" y="412" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="8.5" fill="#94A3B8">Python TUI 60.7 MB 대비 9.6배 경량화</text>
+  <rect x="416" y="388" width="368" height="30" rx="8" fill="#111827" stroke="#233147" stroke-width="1"/>
+  <circle cx="430" cy="403" r="3" fill="#38BDF8"/>
+  <text x="440" y="400.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#F8FAFC">서브프로세스 0개 텔레메트리</text>
+  <text x="440" y="412" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="8.5" fill="#94A3B8">Windows pdh.dll · Linux /proc &amp; /sys</text>
+  <rect x="800" y="388" width="368" height="30" rx="8" fill="#111827" stroke="#233147" stroke-width="1"/>
+  <circle cx="814" cy="403" r="3" fill="#F59E0B"/>
+  <text x="824" y="400.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" font-weight="700" fill="#F8FAFC">4탭 · 실시간 설정 · 0 크레이트</text>
+  <text x="824" y="412" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="8.5" fill="#94A3B8">CJK 폭 정렬 · 깜빡임 없는 VT 렌더링</text>
+</svg>

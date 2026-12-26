@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430" role="img" aria-label="Ferrum 40-step KV cache stability and zero-timeout async background handoff">
+  <defs>
+    <radialGradient id="amberGlow" cx="12%" cy="18%" r="45%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.14"/>
+      <stop offset="60%" stop-color="#EA580C" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanGlow" cx="88%" cy="82%" r="44%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="amberGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="amberArea" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#16A34A"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+    <linearGradient id="emeraldArea" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22C55E" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#22C55E" stop-opacity="0.01"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="100%" stop-color="#F87171"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#293548"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94A3B8" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="8" y="8" width="1184" height="414" rx="24"/>
+    </clipPath>
+  </defs>
+  <rect x="8" y="8" width="1184" height="414" rx="24" fill="#0B0F17" stroke="url(#borderGrad)" stroke-width="1.5"/>
+  <g clip-path="url(#cardClip)">
+    <rect x="8" y="8" width="1184" height="414" fill="url(#grid)"/>
+    <rect x="8" y="8" width="1184" height="414" fill="url(#amberGlow)"/>
+    <rect x="8" y="8" width="1184" height="414" fill="url(#cyanGlow)"/>
+    <rect x="80" y="8" width="1040" height="2" fill="url(#amberGrad)" opacity="0.55"/>
+  </g>
+  <text x="34" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="11.5" font-weight="700" fill="#F59E0B" letter-spacing="1.6">CO-DESIGN IN ACTION</text>
+  <text x="34" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="22" font-weight="800" fill="#F8FAFC" letter-spacing="-0.3">40-Step KV Cache Stability &amp; Zero-Timeout Async Execution</text>
+  <rect x="32" y="78" width="636" height="322" rx="14" fill="#111827" fill-opacity="0.92" stroke="#1F2B3F" stroke-width="1.2"/>
+  <circle cx="50" cy="98" r="3.5" fill="#22C55E"/>
+  <text x="61" y="102.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">40-Step Coding Session: KV Hit &amp; Context Control</text>
+  <g><rect x="536.0" y="88.0" width="118.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="595.0" y="101.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#94A3B8">Conceptual Profile</text></g>
+  <line x1="48" y1="114" x2="652" y2="114" stroke="#1E293B" stroke-width="1"/>
+  <rect x="86" y="158.0" width="552" height="32.0" fill="#F59E0B" fill-opacity="0.08"/>
+  <line x1="86" y1="158.0" x2="638" y2="158.0" stroke="#F59E0B" stroke-opacity="0.45" stroke-dasharray="4 4" stroke-width="1"/>
+  <line x1="86" y1="190.0" x2="638" y2="190.0" stroke="#F59E0B" stroke-opacity="0.35" stroke-dasharray="4 4" stroke-width="1"/>
+  <line x1="86" y1="334.0" x2="638" y2="334.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="78" y="337.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">0%</text>
+  <line x1="86" y1="284.0" x2="638" y2="284.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="78" y="287.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">25%</text>
+  <line x1="86" y1="234.0" x2="638" y2="234.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="78" y="237.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">50%</text>
+  <line x1="86" y1="184.0" x2="638" y2="184.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="78" y="187.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">75%</text>
+  <line x1="86" y1="134.0" x2="638" y2="134.0" stroke="#1E293B" stroke-width="1"/>
+  <text x="78" y="137.5" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">100%</text>
+  <text x="86.0" y="349" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">S1</text>
+  <text x="213.4" y="349" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">S10</text>
+  <text x="354.9" y="349" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">S20</text>
+  <text x="496.5" y="349" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">S30</text>
+  <text x="638.0" y="349" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#64748B">S40</text>
+  <polygon points="86.0,334.0 86.0,198.0 100.2,156.0 114.3,148.0 156.8,144.0 213.4,141.8 270.0,142.4 326.6,145.0 383.2,149.6 411.5,144.4 482.3,141.4 538.9,147.2 581.4,143.0 638.0,142.0 638.0,334.0" fill="url(#emeraldArea)"/>
+  <polyline points="86.0,202.0 128.5,170.0 199.2,162.0 227.5,306.0 241.7,226.0 298.3,182.0 340.8,298.0 354.9,238.0 425.7,186.0 482.3,174.0 496.5,312.0 510.6,244.0 581.4,198.0 638.0,270.0" fill="none" stroke="#F87171" stroke-width="2" stroke-dasharray="5 4" stroke-linejoin="round"/>
+  <polyline points="86.0,310.0 142.6,286.0 213.4,252.0 284.2,218.0 354.9,188.0 369.1,222.0 439.8,194.0 496.5,178.0 524.8,162.0 538.9,212.0 595.5,186.0 638.0,174.0" fill="none" stroke="#F59E0B" stroke-width="2" stroke-linejoin="round" stroke-opacity="0.9"/>
+  <polyline points="86.0,198.0 100.2,156.0 114.3,148.0 156.8,144.0 213.4,141.8 270.0,142.4 326.6,145.0 383.2,149.6 411.5,144.4 482.3,141.4 538.9,147.2 581.4,143.0 638.0,142.0" fill="none" stroke="#4ADE80" stroke-width="2.6" stroke-linejoin="round"/>
+  <rect x="292" y="150.5" width="124" height="15" rx="4" fill="#0E1726" fill-opacity="0.96" stroke="#F59E0B" stroke-opacity="0.5" stroke-width="0.8"/>
+  <text x="354" y="161.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" font-weight="700" fill="#FBBF24">88% Sparse Compact</text>
+  <rect x="506" y="182.5" width="126" height="15" rx="4" fill="#0E1726" fill-opacity="0.96" stroke="#D97706" stroke-opacity="0.5" stroke-width="0.8"/>
+  <text x="569.0" y="193.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.6" font-weight="700" fill="#F59E0B">72% Aligned Masking</text>
+  <circle cx="227.5" cy="306.0" r="3.5" fill="#EF4444" stroke="#0B0F17" stroke-width="1"/>
+  <text x="227.5" y="319.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.2" fill="#FCA5A5">think mutates</text>
+  <circle cx="340.8" cy="298.0" r="3.5" fill="#EF4444" stroke="#0B0F17" stroke-width="1"/>
+  <text x="340.8" y="311.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.2" fill="#FCA5A5">&lt;50% compact</text>
+  <circle cx="496.5" cy="312.0" r="3.5" fill="#EF4444" stroke="#0B0F17" stroke-width="1"/>
+  <text x="496.5" y="325.0" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.2" fill="#FCA5A5">slot0 wiped</text>
+  <circle cx="638.0" cy="142.0" r="4.5" fill="#4ADE80" stroke="#0B0F17" stroke-width="1.5"/>
+  <text x="632.0" y="133.0" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10" font-weight="700" fill="#4ADE80">96.3%</text>
+  <line x1="68" y1="374" x2="90" y2="374" stroke="#4ADE80" stroke-width="2.6"/>
+  <text x="96" y="377.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#E2E8F0">Ferrum KV Hit (90–96%)</text>
+  <line x1="274" y1="374" x2="296" y2="374" stroke="#F59E0B" stroke-width="2.2"/>
+  <text x="302" y="377.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#E2E8F0">Ferrum Context Occupancy</text>
+  <line x1="468" y1="374" x2="490" y2="374" stroke="#F87171" stroke-width="2" stroke-dasharray="4 3"/>
+  <text x="496" y="377.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.5" fill="#FCA5A5">Glued Stack (Frequent Resets)</text>
+  <rect x="688" y="78" width="480" height="322" rx="14" fill="#111827" fill-opacity="0.92" stroke="#1F2B3F" stroke-width="1.2"/>
+  <circle cx="706" cy="98" r="3.5" fill="#38BDF8"/>
+  <text x="717" y="102.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Zero-Timeout Auto-Background Handoff</text>
+  <g><rect x="1088.0" y="88.0" width="66.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="1121.0" y="101.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#FBBF24">v0.8.0</text></g>
+  <line x1="704" y1="114" x2="1152" y2="114" stroke="#1E293B" stroke-width="1"/>
+  <text x="708" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#FCA5A5">Blocking Harness (Timeout = Killed &amp; Retry)</text>
+  <rect x="708" y="148" width="440" height="44" rx="8" fill="#1A131A" stroke="#7F1D1D" stroke-opacity="0.7" stroke-width="1"/>
+  <rect x="718" y="158" width="198" height="24" rx="5" fill="#7F1D1D" fill-opacity="0.65" stroke="#EF4444" stroke-width="1"/>
+  <text x="817" y="174" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.6" fill="#FEE2E2">run_command blocks...</text>
+  <rect x="922" y="158" width="102" height="24" rx="5" fill="#991B1B" stroke="#F87171" stroke-width="1"/>
+  <text x="973" y="174" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.6" font-weight="700" fill="#FFFFFF">TIMEOUT ×</text>
+  <rect x="1030" y="158" width="108" height="24" rx="5" fill="#271C23" stroke="#7F1D1D" stroke-dasharray="3 2" stroke-width="1"/>
+  <text x="1084" y="174" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#FCA5A5">retry loop ↻</text>
+  <line x1="708" y1="210" x2="1148" y2="210" stroke="#1E293B" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="708" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#4ADE80">Ferrum v0.8.0 (Non-Killing Handoff + Reactive Wakeup)</text>
+  <rect x="708" y="242" width="440" height="86" rx="8" fill="#0F1B2B" stroke="#1E3A5F" stroke-width="1"/>
+  <rect x="718" y="253" width="94" height="24" rx="5" fill="#271C0B" stroke="#F59E0B" stroke-width="1"/>
+  <text x="765" y="269" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#FBBF24">soft timeout</text>
+  <path d="M 812 265 L 826 265 L 826 297 L 836 297" fill="none" stroke="#38BDF8" stroke-width="1.6"/>
+  <rect x="836" y="253" width="174" height="24" rx="5" fill="#0E2538" stroke="#38BDF8" stroke-width="1"/>
+  <text x="923" y="269" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#BAE6FD">parallel read/edit (0.44ms)</text>
+  <rect x="836" y="289" width="188" height="24" rx="5" fill="#1E293B" stroke="#F59E0B" stroke-opacity="0.85" stroke-width="1"/>
+  <text x="930" y="305" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#FDE68A">job=bg1 continues running</text>
+  <path d="M 1024 301 L 1038 301 L 1038 265 L 1044 265" fill="none" stroke="#4ADE80" stroke-width="1.8"/>
+  <rect x="1044" y="253" width="94" height="60" rx="6" fill="#0C2518" stroke="#22C55E" stroke-width="1.2"/>
+  <text x="1091" y="274" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.0" font-weight="700" fill="#4ADE80">auto-injected</text>
+  <text x="1091" y="290" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.4" fill="#86EFAC">[BG done]</text>
+  <text x="1091" y="304" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="8.4" fill="#86EFAC">KV preserved</text>
+  <rect x="708" y="344" width="140" height="40" rx="9" fill="#151E2E" stroke="#243248" stroke-width="1"/>
+  <text x="778" y="361" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">auto_bg</text>
+  <text x="778" y="376" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="9.3" fill="#94A3B8">Local &amp; Remote</text>
+  <rect x="858" y="344" width="140" height="40" rx="9" fill="#151E2E" stroke="#243248" stroke-width="1"/>
+  <text x="928" y="361" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">wait_any</text>
+  <text x="928" y="376" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="9.3" fill="#94A3B8">Multi-Job Wait</text>
+  <rect x="1008" y="344" width="140" height="40" rx="9" fill="#151E2E" stroke="#243248" stroke-width="1"/>
+  <text x="1078" y="361" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">Gate Guard</text>
+  <text x="1078" y="376" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="9.3" fill="#94A3B8">No Lost Jobs</text>
+  <text x="600" y="414" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.3" fill="#64748B">* Right lane illustrates v0.8.0 non-killing soft-timeout handoff across both local LlmShell and remote SshMultiplexer.</text>
+</svg>

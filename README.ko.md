@@ -5,7 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
-  <img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_only-0f172a?style=flat-square&logo=python&logoColor=f8fafc" alt="Python 3.10+ stdlib only"/>
+  <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
+  <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
   <img src="https://img.shields.io/badge/backends-CUDA_%7C_ROCm_%7C_Vulkan_%7C_AVX2-1e293b?style=flat-square" alt="Backends"/>
   <img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License"/>
 </p>
@@ -13,52 +14,41 @@
 <p align="center">
   <a href="README.md">English</a> ·
   <b>한국어</b> ·
-  <a href="#왜-ferrum인가">핵심 장점</a> ·
-  <a href="#벤치마크-및-비교-결과">성능 비교</a> ·
+  <a href="#벤치마크-및-비교-결과">성능 그래프</a> ·
+  <a href="#왜-326-mb-무의존성-단일-바이너리가-더-빠를까">왜 빠른가?</a> ·
   <a href="#빠른-시작">빠른 시작</a> ·
   <a href="#내부-구조">내부 구조</a> ·
-  <a href="#에이전트-루프-및-내장-도구">루프 & 도구</a> ·
+  <a href="#에이전트-루프-및-내장-도구">도구</a> ·
   <a href="#설정">설정</a>
 </p>
 
 <p align="center">
-  <b>Ferrum</b>은 검증 중심 자율 코딩 에이전트 하네스와 하이브리드 GPU+CPU LLM 추론 엔진을 하나로 통합한 <b>무의존성</b> 런타임입니다.<br/>
-  PyTorch도, 외부 Cargo 크레이트도, 빌드 시 GPU SDK도, Node.js도 필요 없이 단 하나의 <b>2.65 MB</b> 네이티브 바이너리(및 선택형 표준 라이브러리 Python CLI)로 동작합니다.
+  <b>외부 크레이트 <code>0</code>개, 단 <code>3.26 MB</code>짜리 단일 바이너리가 수 GB짜리 로컬 스택보다 빠르게 35B MoE 모델을 추론하고 — 그 안에 자율 코딩 에이전트, 전용 쉘, <code>0.44 ms</code> 원격 SSH 멀티플렉서, <code>6.32 MB</code> 실시간 스튜디오 대시보드까지 전부 담았다면?</b><br/>
+  PyTorch 없음 · Cargo 크레이트 없음 · 빌드 시 GPU SDK 없음 · Node.js 없음 · 오직 <b>Ferrum</b>.
+</p>
+
+<p align="center">
+  <img src="assets/hero-benchmarks.ko.svg" alt="Ferrum 실측 벤치마크, 엔진-하네스 공동 최적화 및 극한 경량화 그래프" width="880"/>
 </p>
 
 ---
 
-## 왜 Ferrum인가?
+## 왜 `3.26 MB` 무의존성 단일 바이너리가 더 빠를까?
 
-대부분의 로컬 에이전트 환경은 수 GB짜리 추론 서버 위에 KV 캐시 재사용·재귀 상태 체크포인트·추측 디코딩을 전혀 모르는 외부 에이전트 프레임워크를 덧붙여 사용합니다. **Ferrum**은 추론 엔진과 에이전트 하네스를 **처음부터 하나의 런타임으로 공동 설계**했습니다.
+대부분의 로컬 에이전트 환경은 수 GB짜리 추론 서버 위에 KV 캐시 재사용·재귀 상태 체크포인트·추측 디코딩을 전혀 모르는 외부 에이전트 프레임워크를 덧붙여 사용합니다. **Ferrum**은 추론 엔진과 에이전트 하네스를 **처음부터 하나의 무의존성 런타임으로 공동 설계**했습니다.
 
-| | 핵심 장점 | 실제 효과 |
+| | 핵심 돌파구 | 실제 체감 효과 |
 | :-: | :--- | :--- |
-| **0** | **완전 무의존성 `2.65 MB` 단일 바이너리** | `Cargo.toml`의 `[dependencies]`와 `pyproject.toml`의 `dependencies`가 완전히 비어 있습니다. 실행 시 `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, `vulkan-1`(메모리 내 **SPIR-V 1.3** 바이트코드 생성기)을 동적 로드하므로 빌드 시 GPU SDK가 필요 없습니다. |
-| **⚡** | **무HTTP 인프로세스 엔진·하네스 통합** | `ferrum agent -m model.gguf "<작업>"`으로 `Arc<ServerState>` 위에서 **HTTP/JSON 직렬화 오버헤드 0**으로 에이전트 루프를 직접 돌립니다. `ferrum serve`는 OpenAI 호환 HTTP/SSE, `/v1/agent/run`, `/v1/agent/status`, 자체 내장 `/ui` 웹 스튜디오를 함께 제공합니다. |
-| **🧠** | **KV · 재귀 캐시 공동 최적화** | 0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`(`reasoning_budget`), `critic_review`·하위 에이전트가 `slot 0` 핫 캐시를 밀어내지 못하게 막는 `SlotRole`(`Main`/`Aux`) 격리, 시스템+도구 BPE 프리픽스 토큰 캐시, DeltaNet 체크포인트 정렬 관찰 마스킹(`observe_mask_aligned`). |
-| **🚀** | **`O(1)` 장문 컨텍스트 & 추측 디코딩** | 단일 스트림 60커널 CUDA(`dp4a`) / ROCm(`sudot4`) `qwen4exp` 파이프라인, GPU **QSA 라이트닝 인덱서**(`top_k=2048`), 통합 페이징 `Q8_0` KV 풀(`-kvu`), **링버퍼 SWA**(`W=2048`, Muse Glimmer 최대 1M ctx), GPU+AVX2 CPU 동시 연산, 무손실 확률적 MTP(`blk.40.nextn`) / DFlash-2 검증. |
-| **✅** | **검증 중심 자율 에이전트 루프** | `todo`+`note` 원장, 페이퍼필링 방지 품질 게이트(`head:`+`verify:` 강제), 결정론적 `fact_log` 기반 `critic_review`, 5-벡터 적대적 PR 감사 + 자동 반증 `adversarial_probe`, 내부 RL(UCB1 + MemRL $Q$-은행), 다윈식 RSI(`--evolve`), SFT/DPO/GRPO 데이터셋 수집, 중단 복구 `checkpoint_schema: 2`. |
-| **🛠** | **에이전트 전용 도구 25+ 내장** | 상태 유지형 크로스플랫폼 `llm_shell`(`ferrum sh`, 무스폰 POSIX 내장 18종·스필 로그), 인메모리 트라이그램 블룸 인덱서(`fast_index.rs`), 순수 Rust 영속 **`SshMultiplexer`**(`ssh_mux.rs`, 인프로세스 작업 간 웜 풀 공유), 유휴 **`0 MB`** 2계층 헤드리스 브라우저. |
+| **0** | **완전 무의존성 `3.26 MB` 단일 바이너리** | `Cargo.toml`의 `[dependencies]`와 `pyproject.toml`의 `dependencies`가 완전히 비어 있습니다. 실행 시 `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, `vulkan-1`(메모리 내 **SPIR-V 1.3** 바이트코드 생성기)을 동적 로드하므로 빌드 시 GPU SDK가 필요 없습니다. |
+| **⚡** | **무HTTP 인프로세스 통합 & 자동 백그라운드** | `ferrum agent -m model.gguf "<작업>"`으로 `Arc<ServerState>` 위에서 **HTTP/JSON 직렬화 오버헤드 0**으로 에이전트 루프를 직접 돌립니다. 오래 걸리는 로컬·원격 명령은 소프트 타임아웃 시 강제 종료 없이 백그라운드로 전환하고, 완료 시 KV 캐시를 유지한 채 결과를 자동 주입합니다. |
+| **🧠** | **KV · 재귀 캐시 공동 최적화 (`96.3%` 히트)** | 0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`(`reasoning_budget`), 비평가·하위 에이전트가 `slot 0` 핫 캐시를 밀어내지 못하게 막는 `SlotRole`(`Main`/`Aux`) 격리, BPE 프리픽스 토큰 캐시, DeltaNet 체크포인트 정렬 마스킹(`observe_mask_aligned`). |
+| **🚀** | **`O(1)` 장문 컨텍스트 & `0.44 ms` 네이티브 도구** | 단일 스트림 60커널 CUDA(`dp4a`) / ROCm(`sudot4`) `qwen4exp` 파이프라인, GPU **QSA 라이트닝 인덱서**(`top_k=2048`), 통합 페이징 `Q8_0` KV 풀(`-kvu`), **링버퍼 SWA**(`W=2048`, 최대 1M ctx), GPU+AVX2 CPU 동시 연산, 순수 Rust **`SshMultiplexer`**(**`495배`** 가속), 트라이그램 블룸 **`fast_index`**, `6.32 MB` 4탭 **`ferrum tui`**. |
 
 ---
 
 ## 벤치마크 및 비교 결과
 
-### 1. 아키텍처 스택 비교
-
-| 항목 | 일반 로컬 구성 (외부 추론 서버 + 에이전트 프레임워크) | **Ferrum `v0.7.0`** |
-| :--- | :--- | :--- |
-| **외부 의존성** | npm / pip / Cargo 패키지 수십~수백 개 | **0 크레이트 / 0 pip 패키지** (`std` + Python 표준 라이브러리) |
-| **바이너리/배포 크기** | 추론 서버 + 프레임워크 별도 (수백 MB ~ 수 GB) | **`2.65 MB`** 단일 바이너리 (엔진 + 하네스 + 쉘 + TUI + 인스톨러) |
-| **빌드 시 GPU SDK** | CUDA / ROCm / Vulkan 헤더 및 `glslc`/`shaderc` 필수 | **불필요** (런타임 FFI + JIT PTX/HIP + 메모리 내 SPIR-V 1.3) |
-| **에이전트 → LLM 호출** | 매 스텝 HTTP/TCP + JSON 직렬화 | **인프로세스 `Arc<ServerState>`** (`ferrum serve` 시 Keep-Alive HTTP/SSE) |
-| **동적 `think` 조절** | 시스템 프롬프트 변조 → **KV 프리픽스 100% 무효화** | **0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`** (캐시 손실 0%) |
-| **멀티슬롯 비평가/서브에이전트** | 단순 BOS 일치로 `slot 0`의 1만+ 토큰 캐시 오염 | **`SlotRole::Aux` 친화도**로 실행 중 에이전트 슬롯 100% 보존 |
-| **컨텍스트 압축** | 50% 미만 조기 압축 또는 tool-call 쌍 손실 | 실측 `prompt_tokens` 기반 **72% 히스테리시스 마스킹 / 88% 희소 요약** |
-| **LLM용 로컬 쉘** | 매 호출 `bash`/`pwsh` 스폰, `cwd` 초기화·ANSI 노이즈 | **내장 `lsh`(`ferrum sh`)**: 상태 유지, POSIX 내장 18종, 로그 스필 |
-
-### 2. 추론 엔진 실측 속도 (`Qwen4-35B-A3B-UD-IQ4_XS`)
+### 1. 추론 엔진 실측 속도 (`Qwen4-35B-A3B-UD-IQ4_XS`)
 
 `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2` (`temp=0`, thinking off). 동일 옵션의 기존 Vulkan `65K` 기준선과 연속 비교했습니다:
 
@@ -69,20 +59,32 @@
 | **장문 콜드** (`249–252 tok`, `gen=128`) | 총 시간 / `pp` / `tg` | `3.588s` / `171.7 t/s` (`1450.4ms`) / `59.7 t/s` | **`3.333s`** / **`189.0 t/s`** (`1333.3ms`) / **`66.0 t/s`** | **`3.412s`** / **`184.6 t/s`** (`1365.0ms`) / **`64.1 t/s`** |
 | **장문 웜** (프리픽스 재사용) | 총 시간 / `pp` / `tg` | `1.897s` / `56.1ms` / `69.1 t/s` | **`1.808s`** / **`26.2ms`** / **`73.6 t/s`** | **`1.886s`** / **`27.0ms`** / **`70.6 t/s`** |
 
-- **모델 콜드 로딩**: `36.2s`(`v0.2.0`) → **`12.2s`(`16K`) / `13.1s`(`65K`)**로 약 3배 단축.
+- **모델 콜드 로딩**: `36.2s`(`v0.2.0`) → **`12.2s`(`16K`) / `13.1s`(`65K`)** (**`2.97배`** 단축).
 - **피크 GPU 클럭 구간**: **`pp 387–392 t/s`** (`643–651ms`), **`tg 89.7 t/s`** (`2.129s` 총 시간).
 - **메모리 절감**: 재귀 DeltaNet 레이어 KV 생략(약 **75% KV RAM 절감**), 통합 페이징 KV(`-kvu`)로 약 **792 MiB VRAM** + **1.58 GiB 호스트 RAM** 회수, Muse Glimmer 링버퍼 SWA(`W=2048`)로 64K~1M 컨텍스트에서 약 **70–75% KV 메모리 절감**.
 
-### 3. 하네스 진화 비교 (초기 프로토타입 → `Ferrum v0.7.0`)
+### 2. 공동 설계 동작: KV 캐시 안정성 & 무타임아웃 비동기 실행
 
-| 영역 | 초기 프로토타입 | **Ferrum `v0.8.0`** |
+<p align="center">
+  <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율 및 무타임아웃 비동기 백그라운드 전환 타임라인" width="880"/>
+</p>
+
+### 3. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.8.0`)
+
+| 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.8.0`** |
 | :--- | :--- | :--- |
-| **컨텍스트 관리** | 고정 문자수 기준, 절반도 안 써서 조기 압축 | 실측 `chars/tok` 보정 + **72% 히스테리시스 마스킹 / 88% 희소 요약** (**KV 히트 90–96%**) |
-| **도구 호출 성공률** | 기본 JSON만 허용, 절단 시 즉시 중단 | 다중 포맷 복구(**Qwen XML**, **Muse ATEM**, JSON, Markdown, `</think>` 말미), HTTP 400/500 절단 재시도, 별칭 정규화 |
-| **쉘 및 비동기 실행** | 쿼팅 깨짐·긴 명령 타임아웃 에러 중단 | 내장 **`lsh`(`ferrum sh`)**, **소프트 타임아웃 자동 백그라운드 전환**(로컬·원격), `[Background Task Completed]` 자동 결과 주입, `bg_process wait_any` |
-| **원격 SSH 병목** | 매 호출 핸드셰이크 (`~350–800 ms`/회) | 순수 Rust **`SshMultiplexer`**(`ssh_mux.rs`, 작업 간 웜 풀) + `fast_index.rs` 블룸 필터 & **`remote.primary`** 스키마 정리 |
+| **외부 의존성** | npm / pip / Cargo 패키지 수십~수백 개 | **0 크레이트 / 0 pip 패키지** (`std` + Python 표준 라이브러리) |
+| **바이너리/배포 크기** | 수백 MB ~ 수 GB 분리 스택 | **`3.26 MB`** 단일 바이너리 (엔진 + 하네스 + 쉘 + TUI + 인스톨러) |
+| **빌드 시 GPU SDK** | CUDA / ROCm / Vulkan 헤더 및 `glslc`/`shaderc` 필수 | **불필요** (런타임 FFI + JIT PTX/HIP + 메모리 내 SPIR-V 1.3) |
+| **에이전트 → LLM 호출** | 매 스텝 HTTP/TCP + JSON 직렬화 | **인프로세스 `Arc<ServerState>`** (`ferrum serve` 시 Keep-Alive HTTP/SSE) |
+| **동적 `think` 조절** | 시스템 프롬프트 변조 → **KV 프리픽스 100% 무효화** | **0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`** (캐시 손실 0%) |
+| **멀티슬롯 비평가/서브에이전트** | 단순 BOS 일치로 `slot 0` 핫 캐시 오염 | **`SlotRole::Aux` 친화도**로 실행 중 에이전트 슬롯 100% 보존 |
+| **컨텍스트 관리** | 고정 문자수 기준, 절반도 안 써서 조기 압축 | 실측 `chars/tok` 보정 + **72% 히스테리시스 마스킹 / 88% 희소 요약** (**KV 히트 90–96.3%**) |
+| **도구 호출 성공률** | 기본 JSON만 허용, 절단 시 즉시 중단 | 다중 포맷 복구(**Qwen XML**, **Muse ATEM**, JSON, Markdown, `</think>` 말미), 재시도·별칭 정규화 |
+| **쉘 및 비동기 실행** | 쿼팅 깨짐·긴 명령 타임아웃 에러 중단 | 내장 **`lsh`(`ferrum sh`)**, **소프트 타임아웃 자동 백그라운드 전환**, `[Background Task Completed]` 자동 주입, `wait_any` |
+| **원격 SSH 병목** | 단발 SSH 핸드셰이크 (평균 **`217.8 ms`**) | 순수 Rust **`SshMultiplexer`** (**`0.44 ms` 웜**, **`495배`** 가속) + `fast_index.rs` 블룸 필터 & `remote.primary` |
 | **품질 & 자기 개선** | 단일 패스 답변, 검증 게이트 없음 | `todo`+`note` 원장, `head:`/`verify:` 게이트, `fact_log` 비평가, `adversarial_probe`, UCB1 + MemRL + RSI(`--evolve`) |
-| **모니터링/대시보드** | 단순 텍스트 로그 | 순수 Rust 4탭 **`ferrum tui`**(OS CPU/RAM/RSS, `<5 MB`), 4탭 SVG **웹 스튜디오**, `/metrics`(`ferrum:*`), SFT/DPO/GRPO 데이터셋 수집 |
+| **실시간 대시보드 RSS** | Python ANSI TUI (`60.7 MB`) | 순수 Rust 4탭 **`ferrum tui`** (**`6.32 MB` WS / `1.37 MB` private**, **`9.6배`** 경량화) |
 
 ---
 
@@ -116,7 +118,7 @@ ferrum install --mode full --port 8080 --gen-api-key --yes
 ferrum agent -m /path/to/Qwen4-35B-A3B.gguf "실패하는 테스트를 찾아 원인을 수정해줘"
 ```
 
-### 3. 서버 + 내장 TUI + 웹 스튜디오 + `lsh`
+### 3. 서버 + 내장 `FERRUM · STUDIO` TUI + 웹 스튜디오 + `lsh`
 
 ```bash
 # Ferrum 추론 서버 실행 (Windows: .\examples\start-ferrum-server.ps1 -ModelPath ...)
@@ -125,7 +127,7 @@ ferrum agent -m /path/to/Qwen4-35B-A3B.gguf "실패하는 테스트를 찾아 �
 # 또는 직접 실행
 ferrum serve -m /path/to/Qwen4-35B-A3B.gguf --backend auto --hybrid-auto -c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2
 
-# 순수 Rust 내장 실시간 TUI 대시보드 (스냅샷 1프레임은 --once)
+# 순수 Rust 내장 4탭 8패널 실시간 TUI 대시보드 (6.32 MB WS, 스냅샷은 --once)
 ferrum tui
 
 # 내장 웹 스튜디오 (에이전트 라우트 활성화 시)
@@ -134,6 +136,10 @@ ferrum tui
 # Local-LLM 전용 상태 유지형 쉘 단독 사용
 ferrum sh -c "ls && grep -n main rust_backend/src/main.rs | head -5"
 ```
+
+<p align="center">
+  <img src="assets/studio-preview.ko.svg" alt="Ferrum Studio 순수 Rust 4탭 8패널 TUI 대시보드 미리보기" width="880"/>
+</p>
 
 ### 4. 소스 빌드 및 선택형 Python CLI
 
@@ -156,7 +162,7 @@ python harness.py --tui     # 4탭 ANSI 터미널 대시보드
 flowchart TB
     subgraph UX["인터페이스 및 진입점"]
         CLI["ferrum agent / run / sh"]
-        TUI["ferrum tui & Web Studio (/ui)"]
+        TUI["ferrum tui (6.32 MB) & Web Studio (/ui)"]
         PY["harness.py / harness_ui.py (선택형 stdlib Python)"]
         HTTP["OpenAI HTTP/SSE & /v1/agent/run + /metrics"]
     end
@@ -169,10 +175,10 @@ flowchart TB
         SUB["KV-인지 하위 에이전트 (delegate + adversarial_probe)"]
     end
 
-    subgraph Tools["에이전트 전용 도구 (25+ 종)"]
+    subgraph Tools["에이전트 전용 도구 (28+ 종)"]
         LSH["llm_shell (lsh): POSIX 내장 18종 + 스필 로그"]
-        IDX["qh-fast (C11/Rust 트라이그램 블룸) & repo_map"]
-        SSH["SshMultiplexer (영속 프레이밍 원격 개발서버)"]
+        IDX["fast_index.rs / qh-fast (트라이그램 블룸) & repo_map"]
+        SSH["SshMultiplexer (0.44 ms 웜 풀 + 자동 BG)"]
         WEB["2계층 웹 브라우저 (MicroEngine + 지연 CDP + Tavily)"]
         EXT["MCP (HTTP+SSE / stdio) & A2A 클라이언트/서버"]
     end
@@ -210,30 +216,30 @@ flowchart TB
 
 | 계층 | 파일 | 라인 수 | 역할 |
 | :--- | :--- | ---: | :--- |
-| **추론 코어** | `rust_backend/src/main.rs` | 517 | CLI 라우터 (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
-| | `rust_backend/src/server.rs` | 1,921 | 멀티스레드 HTTP/1.1 + SSE 서버, BPE 프리픽스 캐시, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
-| | `rust_backend/src/model.rs` | 3,025 | 멀티 샤드 GGUF 로더, 우선순위 티어링, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` 포워드 |
-| | `rust_backend/src/gguf.rs` | 634 | GGUF v2/v3 파서 및 멀티 샤드 mmap 로더 |
-| | `rust_backend/src/kv_cache.rs` | 855 | 레이어별 `KvPool`, `SlotRole` 격리, 링버퍼 SWA, Q8_0/F16 KV 및 재귀 체크포인트 |
-| | `rust_backend/src/quant.rs` | 1,097 | 11종 GGUF 양자화 포맷 역양자화 및 내적 연산 |
-| | `rust_backend/src/sampler.rs` | 564 | `O(V)` / GPU Top-K, 확률적 추측 검증, 샘플러 레벨 `ThinkingGuard` |
-| | `rust_backend/src/tokenizer.rs` | 634 | Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 서로게이트, 특수 토큰 경계 |
-| | `rust_backend/src/chat.rs` | 1,590 | 단일 블록 Qwen4 XML & Muse Glimmer ATEM 채팅 템플릿 + 실시간 SSE 분리기 |
-| **GPU & 하이브리드** | `rust_backend/src/rocm_qwen4.rs` | 5,590 | 60커널 단일 스트림 `qwen4exp` 엔진 (ROCm `sudot4`·CUDA `dp4a`, QSA 인덱서, MTP) |
-| | `rust_backend/src/backend_cuda.rs` | 1,905 | 동적 `nvcuda` + `nvrtc`/`nvcc` JIT 드라이버 (Windows/Linux/WSL2, 제로카피 오버플로) |
-| | `rust_backend/src/backend_rocm.rs` | 1,470 | 동적 `amdhip64` + `hiprtc` 웨이브-행 GEMV JIT 및 `.hsaco` 디스크 캐시 |
-| | `rust_backend/src/backend_vulkan.rs` | 1,087 | 동적 Vulkan 1.2/1.3 컴퓨트 백엔드 (`glslc`/`shaderc` 불필요) |
-| | `rust_backend/src/spirv.rs` | 919 | 11종 양자화용 런타임 메모리 내 SPIR-V 1.3 바이트코드 생성기 |
-| | `rust_backend/src/backend_cpu.rs` | 517 | AVX2+FMA CPU 스레드풀 (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quant, DeltaNet) |
-| | `rust_backend/src/hybrid.rs` | 535 | GPU+CPU 동시 행/MoE 분할 및 ROCm vs Vulkan `IQ4_XS` 자동 슛아웃 |
-| **에이전트 하네스** | `rust_backend/src/agent.rs` | 7,769 | 전체 루프: 원장, `ThinkRouter`, 마스킹/요약, 게이트, 비평가, RL/RSI, MCP/A2A, 데이터셋 |
-| | `rust_backend/src/agent_tools.rs` | 1,679 | 샌드박스 FS, SSH, SSRF 가드 HTTP, 아카이브, 데이터 질의, BM25 기억, Keep-Alive 클라이언트 |
-| | `rust_backend/src/llm_shell.rs` | 2,173 | 상태 유지형 크로스플랫폼 `lsh`(`ferrum sh`), 무스폰 POSIX 내장 18종, 압축기, 스필 로그 |
-| | `rust_backend/src/fast_index.rs` | ~470 | 인메모리+디스크 캐시 2048비트 트라이그램 블룸 필터, 리터럴 검색, `repo_map`, `symbol_impact` |
-| | `rust_backend/src/ssh_mux.rs` | ~460 | 영속 프레이밍 SSH 멀티플렉서 풀 (단일 RTT 원격 연산, EOF 자동 복구, 작업 간 웜 재사용) |
-| | `rust_backend/src/tui.rs` | ~470 | 순수 Rust 4탭 대화형 ANSI 대시보드 (`ferrum tui`, OS CPU/RAM/RSS, `--pid-file`) |
-| | `rust_backend/src/installer.rs` | 860 | 대화형·CLI 인스톨러/언인스톨러 (`full` vs `backend`, 포트 점검, CSPRNG API Key) |
-| | `rust_backend/src/os.rs` | 469 | 헤드리스 실행 플래그, mmap, `BCryptGenRandom`/`/dev/urandom` CSPRNG |
+| **추론 코어** | `rust_backend/src/main.rs` | 506 | CLI 라우터 (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
+| | `rust_backend/src/server.rs` | 1,863 | 멀티스레드 HTTP/1.1 + SSE 서버, BPE 프리픽스 캐시, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
+| | `rust_backend/src/model.rs` | 2,881 | 멀티 샤드 GGUF 로더, 우선순위 티어링, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` 포워드 |
+| | `rust_backend/src/gguf.rs` | 587 | GGUF v2/v3 파서 및 멀티 샤드 mmap 로더 |
+| | `rust_backend/src/kv_cache.rs` | 803 | 레이어별 `KvPool`, `SlotRole` 격리, 링버퍼 SWA, Q8_0/F16 KV 및 재귀 체크포인트 |
+| | `rust_backend/src/quant.rs` | 1,058 | 11종 GGUF 양자화 포맷 역양자화 및 내적 연산 |
+| | `rust_backend/src/sampler.rs` | 530 | `O(V)` / GPU Top-K, 확률적 추측 검증, 샘플러 레벨 `ThinkingGuard` |
+| | `rust_backend/src/tokenizer.rs` | 594 | Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 서로게이트, 특수 토큰 경계 |
+| | `rust_backend/src/chat.rs` | 1,530 | 단일 블록 Qwen4 XML & Muse Glimmer ATEM 채팅 템플릿 + 실시간 SSE 분리기 |
+| **GPU & 하이브리드** | `rust_backend/src/rocm_qwen4.rs` | 5,331 | 60커널 단일 스트림 `qwen4exp` 엔진 (ROCm `sudot4`·CUDA `dp4a`, QSA 인덱서, MTP) |
+| | `rust_backend/src/backend_cuda.rs` | 1,813 | 동적 `nvcuda` + `nvrtc`/`nvcc` JIT 드라이버 (Windows/Linux/WSL2, 제로카피 오버플로) |
+| | `rust_backend/src/backend_rocm.rs` | 1,396 | 동적 `amdhip64` + `hiprtc` 웨이브-행 GEMV JIT 및 `.hsaco` 디스크 캐시 |
+| | `rust_backend/src/backend_vulkan.rs` | 1,025 | 동적 Vulkan 1.2/1.3 컴퓨트 백엔드 (`glslc`/`shaderc` 불필요) |
+| | `rust_backend/src/spirv.rs` | 860 | 11종 양자화용 런타임 메모리 내 SPIR-V 1.3 바이트코드 생성기 |
+| | `rust_backend/src/backend_cpu.rs` | 491 | AVX2+FMA CPU 스레드풀 (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quant, DeltaNet) |
+| | `rust_backend/src/hybrid.rs` | 508 | GPU+CPU 동시 행/MoE 분할 및 ROCm vs Vulkan `IQ4_XS` 자동 슛아웃 |
+| **에이전트 하네스** | `rust_backend/src/agent.rs` | 8,588 | 전체 루프: 원장, `ThinkRouter`, 마스킹/요약, 자동 BG 수신, 게이트, 비평가, RL/RSI, MCP/A2A |
+| | `rust_backend/src/agent_tools.rs` | 1,636 | 샌드박스 FS, SSH, SSRF 가드 HTTP, 아카이브, 데이터 질의, BM25 기억, Keep-Alive 클라이언트 |
+| | `rust_backend/src/llm_shell.rs` | 2,167 | 상태 유지형 크로스플랫폼 `lsh`(`ferrum sh`), 무스폰 POSIX 내장 18종, 압축기, 스필 로그 |
+| | `rust_backend/src/fast_index.rs` | 630 | 인메모리+디스크 캐시 2048비트 트라이그램 블룸 필터, 리터럴 검색, `repo_map`, `symbol_impact` |
+| | `rust_backend/src/ssh_mux.rs` | 1,254 | 영속 프레이밍 SSH 멀티플렉서 풀 (`0.44 ms` 웜 RTT, 자동 BG, EOF 자동 복구) |
+| | `rust_backend/src/tui.rs` | 3,248 | 4탭 8패널 `FERRUM · STUDIO` 순수 Rust TUI (CJK 폭 정렬, 로그 tail, `6.32 MB` WS) |
+| | `rust_backend/src/installer.rs` | 815 | 대화형·CLI 인스톨러/언인스톨러 (`full` vs `backend`, 포트 점검, CSPRNG API Key) |
+| | `rust_backend/src/os.rs` | 1,589 | 헤드리스 플래그, mmap, CSPRNG, UTF-8 콘솔 VT, 서브프로세스 없는 PDH & `/proc` 텔레메트리 |
 | **컴패니언** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | 선택형 Python 3.10+ 표준 라이브러리 하네스, 4탭 SVG 웹 GUI & ANSI TUI |
 | | `native/qh_fast.c` / `.rs` | 1.1K / 0.8K | 자동 빌드 무의존성 트라이그램 블룸 필터 + 심볼 테이블 가속기 |
 
@@ -247,10 +253,10 @@ flowchart TB
 ## 에이전트 루프 및 내장 도구
 
 ```text
-  계획 (todo + note) ──▶ 탐색 (실제 읽기/검색) ──▶ 실행 (원자적 편집 / lsh)
+  계획 (todo + note) ──▶ 탐색 (실제 읽기/검색) ──▶ 실행 (원자적 편집 / lsh / 자동 BG)
           ▲                                                 │
           │            ┌── 품질 게이트 (head: + verify:) ◀───┘
-          │            ▼         + 거짓 no-exec-tool 차단
+          │            ▼         + 실행중 BG & 거짓 no-exec-tool 차단
           └── 보완 ────┴── 적대적 반증 프로브(자동) & fact_log 비평가
                                     │
                                     ▼
@@ -261,7 +267,7 @@ flowchart TB
 | :--- | :--- |
 | **원장 · 장기기억** | `todo`, `note`, `memory_append`, `memory_search` (Okapi BM25 + 최신성 + $Q$-효용) |
 | **코드 · 파일시스템** | `list_dir`, `find_files`, `read_file`, `grep`, `write_file`, `edit_file`, `multi_edit`, `fs_manage`, `repo_map`, `symbol_impact`, `git`, `git_commit` |
-| **쉘 · 프로세스** | `llm_shell` (`lsh` / `ferrum sh`), `run_command` (타임아웃 자동 백그라운드), `bg_process` (`start`/`status`/`logs`/`wait`/`wait_any`/`stop`/`list`, 로컬·원격), `system_info`, `ask_user` |
+| **쉘 · 비동기 작업** | `llm_shell` (`lsh` / `ferrum sh`), `run_command` (소프트 타임아웃 자동 백그라운드), `bg_process` (`start`/`status`/`logs`/`wait`/`wait_any`/`stop`/`list`, 로컬·원격), `system_info`, `ask_user` |
 | **데이터 · 네트워크 · 압축** | `data_query` (JSON/JSONL/CSV), `http_request` (SSRF 가드), `archive_tool` (Zip/Tar-Slip 방어) |
 | **웹 (유휴 0 MB)** | `web_search` (Tavily / DDG / GitHub / SO / HN / Wiki), `web_browse` (`MicroEngine` + 지연 CDP) |
 | **하위 에이전트 · 연동** | `delegate_subtasks` (슬롯/KV-인지 병렬 읽기/프로브), `a2a_send`, `a2a_get`, `a2a_card`, `mcp__<server>__<tool>` |
@@ -344,7 +350,7 @@ answer, summary = harness.run_agent(
 ## 테스트
 
 ```bash
-# 순수 Rust 단위 · GPU · HTTP · 에이전트 · 인스톨러 테스트 (36개, 경고 0개)
+# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (40개, 경고 0개)
 cargo test --release --manifest-path rust_backend/Cargo.toml
 
 # Python 표준 라이브러리 전용 테스트 (60개: 모의 서버, MCP, A2A, 브라우저, TUI/GUI, 누출/의존성 감사)

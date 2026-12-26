@@ -5,7 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
-  <img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_only-0f172a?style=flat-square&logo=python&logoColor=f8fafc" alt="Python 3.10+ stdlib only"/>
+  <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
+  <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
   <img src="https://img.shields.io/badge/backends-CUDA_%7C_ROCm_%7C_Vulkan_%7C_AVX2-1e293b?style=flat-square" alt="Backends"/>
   <img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License"/>
 </p>
@@ -13,52 +14,41 @@
 <p align="center">
   <b>English</b> ·
   <a href="README.ko.md">한국어</a> ·
-  <a href="#why-ferrum">Why Ferrum</a> ·
   <a href="#benchmarks--comparison">Benchmarks</a> ·
+  <a href="#how-is-a-326-mb-binary-this-fast">Why So Fast?</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#internal-architecture">Architecture</a> ·
-  <a href="#agent-loop--built-in-tools">Agent Loop & Tools</a> ·
+  <a href="#agent-loop--built-in-tools">Tools</a> ·
   <a href="#configuration">Config</a>
 </p>
 
 <p align="center">
-  <b>Ferrum</b> is an ultra-lightweight, <b>zero-dependency</b> hybrid GPU+CPU LLM inference engine fused with a verification-first autonomous coding agent harness.<br/>
-  No PyTorch, no Cargo crates, no compile-time GPU SDKs, no Node.js runtime — just one <b>2.65 MB</b> native binary (and an optional stdlib-only Python CLI).
+  <b>What if a single <code>3.26 MB</code> binary with <i>zero</i> external crates ran a 35B MoE model faster than a bloated multi-GB stack — and shipped an autonomous coding agent, stateful shell, <code>0.44 ms</code> SSH multiplexer, and <code>6.32 MB</code> live studio dashboard inside?</b><br/>
+  No PyTorch · No Cargo crates · No compile-time GPU SDKs · No Node.js · Just <b>Ferrum</b>.
+</p>
+
+<p align="center">
+  <img src="assets/hero-benchmarks.svg" alt="Ferrum Measured Benchmarks, Engine-Harness Co-Design & Radical Lightweighting" width="880"/>
 </p>
 
 ---
 
-## Why Ferrum?
+## How Is a `3.26 MB` Binary This Fast?
 
-Most local agent setups glue together a heavy multi-GB inference stack with an external Python/Node agent framework that knows nothing about KV cache reuse, recurrent state checkpoints, or speculative drafting. **Ferrum** co-designs the inference engine and the agent harness as **one cohesive runtime**.
+Most local agent setups glue a multi-GB inference stack to an external Python/Node framework that knows nothing about KV prefix reuse, recurrent DeltaNet checkpoints, or speculative drafting. **Ferrum** co-designs the inference engine and the agent harness as **one cohesive zero-dependency runtime**.
 
-| | Capability | What it gives you |
+| | Breakthrough | What It Unlocks |
 | :-: | :--- | :--- |
-| **0** | **True Zero-Dependency `2.65 MB` Binary** | Empty `[dependencies]` in `Cargo.toml` (`std` only) and `dependencies = []` in `pyproject.toml`. Dynamically loads `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, or `vulkan-1` (with an in-memory **SPIR-V 1.3** bytecode emitter) at runtime — zero compile-time GPU SDK required. |
-| **⚡** | **Zero-HTTP In-Process Fusion** | `ferrum agent -m model.gguf "<task>"` runs the entire agent loop directly against `Arc<ServerState>` with **0 HTTP/JSON serialization overhead**. `ferrum serve` also exposes OpenAI-compatible HTTP/SSE, `/v1/agent/run`, `/v1/agent/status`, and the self-contained `/ui` Web Studio. |
-| **🧠** | **KV- & Recurrent-Cache Co-Design** | Turn-0 `wire_level` anchoring + sampler-level `ThinkingGuard` (`reasoning_budget`), `SlotRole` (`Main` vs `Aux`) isolation so `critic_review` & subagents never evict `slot 0`'s hot cache, BPE system+tools prefix token caching, and DeltaNet checkpoint-aligned observation masking (`observe_mask_aligned`). |
-| **🚀** | **`O(1)` Long-Context & Speculative Decoding** | 60-kernel single-stream CUDA (`dp4a`) / ROCm (`sudot4`) `qwen4exp` pipeline, GPU **QSA Lightning Indexer** (`top_k=2048`), Unified Paged `Q8_0` KV Pool (`-kvu`), **Ring-Buffer SWA** (`W=2048` for Meta Muse Glimmer up to 1M ctx), simultaneous GPU + AVX2 CPU co-execution, and lossless stochastic MTP (`blk.40.nextn`) / DFlash-2 verification. |
-| **✅** | **Verification-First Autonomous Agent** | Structured ledger (`todo` + `note`), anti-paper-filling Quality Gate (`head:` + `verify:` evidence required), deterministic `fact_log` `critic_review`, 5-vector Adversarial PR Audit + `adversarial_probe` subagent, internal RL (UCB1 + MemRL $Q$-bank), Darwinian RSI (`--evolve`), SFT/DPO/GRPO dataset capture, and crash-safe `checkpoint_schema: 2` resume. |
-| **🛠** | **Agent-Native Tooling (25+ Built-in Tools)** | Stateful cross-platform `llm_shell` (`ferrum sh`) with 18 zero-spawn POSIX built-ins & spill logs, in-memory trigram Bloom indexer (`fast_index.rs`), pure-Rust persistent framed **`SshMultiplexer`** (`ssh_mux.rs`, warm pool across in-process tasks), and `0 MB`-idle dual-tier headless web browser. |
+| **0** | **True Zero-Dependency `3.26 MB` Single Binary** | Empty `[dependencies]` in `Cargo.toml` (`std` only) and `dependencies = []` in `pyproject.toml`. Dynamically loads `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, or `vulkan-1` (with an in-memory **SPIR-V 1.3** bytecode emitter) at runtime — zero compile-time GPU SDK required. |
+| **⚡** | **Zero-HTTP In-Process Fusion & Auto-Background** | `ferrum agent -m model.gguf "<task>"` runs the entire agent loop directly against `Arc<ServerState>` with **0 HTTP/JSON serialization overhead**. Long local/remote commands auto-handoff to non-killing background jobs on soft timeout and reactively inject `[Background Task Completed]` with KV prefix preserved. |
+| **🧠** | **KV- & Recurrent-Cache Co-Design (`96.3%` Hit)** | Turn-0 `wire_level` anchoring + sampler-level `ThinkingGuard` (`reasoning_budget`), `SlotRole` (`Main` vs `Aux`) isolation so `critic_review` & subagents never evict `slot 0`'s hot cache, BPE system+tools prefix token caching, and DeltaNet checkpoint-aligned observation masking (`observe_mask_aligned`). |
+| **🚀** | **`O(1)` Long-Context & `0.44 ms` Native Tooling** | 60-kernel single-stream CUDA (`dp4a`) / ROCm (`sudot4`) `qwen4exp` pipeline, GPU **QSA Lightning Indexer** (`top_k=2048`), Unified Paged `Q8_0` KV Pool (`-kvu`), **Ring-Buffer SWA** (`W=2048` up to 1M ctx), simultaneous GPU + AVX2 CPU co-execution, pure-Rust **`SshMultiplexer`** (**`495×`** faster warm RTT), trigram Bloom **`fast_index`**, and `6.32 MB` 4-tab **`ferrum tui`**. |
 
 ---
 
 ## Benchmarks & Comparison
 
-### 1. Architecture Stack Comparison
-
-| Dimension | Typical Local Stack (External Server + Agent Framework) | **Ferrum `v0.7.0`** |
-| :--- | :--- | :--- |
-| **External dependencies** | Dozens–hundreds of npm/pip/Cargo packages | **0 crates / 0 pip packages** (`std` + Python stdlib) |
-| **Native binary size** | Separate runtime + framework (hundreds of MB – GB) | **`2.65 MB`** single stripped binary (engine + harness + shell + TUI + installer) |
-| **GPU SDK at build time** | CUDA / ROCm / Vulkan SDK headers & `glslc`/`shaderc` | **None** (runtime FFI + JIT PTX/HIP + in-memory SPIR-V 1.3) |
-| **Agent → LLM transport** | HTTP/TCP + JSON encode/decode every step | **In-process `Arc<ServerState>`** (or Keep-Alive HTTP/SSE for `ferrum serve`) |
-| **Dynamic thinking effort** | Mutates system prompt → **100% KV prefix invalidation** | **Turn-0 `wire_level` anchor + sampler-level `ThinkingGuard`** (0% cache loss) |
-| **Critic / subagent on `-np 2+`** | Trivial BOS overlap can wipe `slot 0`'s 10K+ token cache | **`SlotRole::Aux` affinity** preserves active agent's hot KV slot |
-| **Context compression** | Often triggers below 50% or loses tool-call pairs | **72% hysteresis masking / 88% sparse compaction** calibrated to real `prompt_tokens` |
-| **Local shell for LLMs** | Spawns `bash`/`pwsh` per command, loses `cwd`/ANSI noise | **Built-in `lsh` (`ferrum sh`)**: persistent state, 18 POSIX built-ins, spill logs |
-
-### 2. Inference Engine Speed (`Qwen4-35B-A3B-UD-IQ4_XS`)
+### 1. Inference Engine Speed (`Qwen4-35B-A3B-UD-IQ4_XS`)
 
 Measured on `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2` (`temp=0`, thinking off). Baseline compared against a standard Vulkan `65K` server with matching flags:
 
@@ -69,20 +59,32 @@ Measured on `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c
 | **Long cold** (`249–252 tok`, `gen=128`) | Wall / `pp` / `tg` | `3.588s` / `171.7 t/s` (`1450.4ms`) / `59.7 t/s` | **`3.333s`** / **`189.0 t/s`** (`1333.3ms`) / **`66.0 t/s`** | **`3.412s`** / **`184.6 t/s`** (`1365.0ms`) / **`64.1 t/s`** |
 | **Long warm** (prefix cache hit) | Wall / `pp` / `tg` | `1.897s` / `56.1ms` / `69.1 t/s` | **`1.808s`** / **`26.2ms`** / **`73.6 t/s`** | **`1.886s`** / **`27.0ms`** / **`70.6 t/s`** |
 
-- **Model cold load**: dropped from `36.2s` (`v0.2.0`) → **`12.2s` (`16K`) / `13.1s` (`65K`)**.
+- **Model cold load**: `36.2s` (`v0.2.0`) → **`12.2s` (`16K`) / `13.1s` (`65K`)** (**`2.97×`** faster).
 - **Peak GPU clock window**: **`pp 387–392 t/s`** (`643–651ms`) and **`tg 89.7 t/s`** (`2.129s` total wall).
 - **Memory savings**: per-layer KV skips recurrent DeltaNet layers (~**75% KV RAM reduction**); Unified Paged KV (`-kvu`) reclaims ~**792 MiB VRAM** + **1.58 GiB host RAM**; Muse Glimmer Ring-Buffer SWA (`W=2048`) saves ~**70–75% KV memory** at 64K–1M context.
 
-### 3. Harness Evolution (`Initial Prototype` → `Ferrum v0.7.0`)
+### 2. Co-Design in Action: KV Stability & Zero-Timeout Async Execution
 
-| Area | Early Prototype | **Ferrum `v0.8.0`** |
+<p align="center">
+  <img src="assets/codesign-timeline.svg" alt="40-Step KV Cache Stability and Zero-Timeout Async Background Handoff" width="880"/>
+</p>
+
+### 3. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.8.0`)
+
+| Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.8.0`** |
 | :--- | :--- | :--- |
-| **Context management** | Fixed char limit; compressed before 50% ctx | `chars/tok` auto-calibration + **72% hysteresis mask / 88% sparse compact** (**90–96% KV hit**) |
-| **Tool-call reliability** | Raw native JSON only; truncated calls aborted | Multi-format rescue (**Qwen XML**, **Muse ATEM**, JSON, Markdown, `</think>` tail), HTTP 400/500 truncation retry, alias normalization |
-| **Execution & async jobs** | Fragile quoting; long runs died on timeout | Built-in **`lsh` (`ferrum sh`)**, **auto-background on soft timeout** (`local`/`remote`), reactive `[Background Task Completed]` injection, `bg_process wait_any` |
-| **Remote SSH dev workflow** | One-shot SSH handshake (`~350–800 ms`/call) | Pure-Rust **`SshMultiplexer`** (`ssh_mux.rs`, warm pool across tasks) + `fast_index.rs` Bloom filter & **`remote.primary`** schema pruning |
+| **External dependencies** | Dozens–hundreds of npm/pip/Cargo packages | **0 crates / 0 pip packages** (`std` + Python stdlib) |
+| **Binary / runtime footprint** | Hundreds of MB – multi-GB stack | **`3.26 MB`** single stripped binary (engine + harness + shell + TUI + installer) |
+| **GPU SDK at build time** | CUDA / ROCm / Vulkan SDK headers & `glslc`/`shaderc` | **None** (runtime FFI + JIT PTX/HIP + in-memory SPIR-V 1.3) |
+| **Agent → LLM transport** | HTTP/TCP + JSON encode/decode every step | **In-process `Arc<ServerState>`** (or Keep-Alive HTTP/SSE for `ferrum serve`) |
+| **Dynamic thinking effort** | Mutates system prompt → **100% KV prefix loss** | **Turn-0 `wire_level` anchor + sampler-level `ThinkingGuard`** (0% cache loss) |
+| **Critic / subagent on `-np 2+`** | Trivial BOS overlap wipes `slot 0`'s hot cache | **`SlotRole::Aux` affinity** preserves active agent's hot KV slot |
+| **Context compression** | Fixed char limit; triggers `<50%` ctx | `chars/tok` calibration + **72% hysteresis mask / 88% sparse compact** (**90–96.3% KV hit**) |
+| **Tool-call reliability** | Raw native JSON only; truncated calls abort | Multi-format rescue (**Qwen XML**, **Muse ATEM**, JSON, Markdown, `</think>` tail), retry & alias normalization |
+| **Execution & async jobs** | Fragile quoting; long runs die on timeout | Built-in **`lsh` (`ferrum sh`)**, **auto-background on soft timeout**, reactive `[Background Task Completed]`, `bg_process wait_any` |
+| **Remote SSH dev workflow** | One-shot SSH handshake (**`217.8 ms`** avg/call) | Pure-Rust **`SshMultiplexer`** (**`0.44 ms` warm**, **`495×`** faster) + `fast_index.rs` Bloom filter & `remote.primary` |
 | **Quality & self-improvement** | Single-pass answer, no verification gate | `todo`+`note` ledger, `head:`/`verify:` gate, `fact_log` critic, `adversarial_probe`, UCB1 + MemRL + RSI (`--evolve`) |
-| **Telemetry & observability** | Plain log file | Pure-Rust 4-tab **`ferrum tui`** (OS CPU/RAM/RSS, `<5 MB`), 4-tab SVG **Web Studio**, Prometheus `/metrics` (`ferrum:*`), SFT/DPO/GRPO dataset collector |
+| **Live dashboard RSS** | Python ANSI TUI (`60.7 MB`) | Pure-Rust 4-tab **`ferrum tui`** (**`6.32 MB` WS / `1.37 MB` private**, **`9.6×`** lighter) |
 
 ---
 
@@ -116,7 +118,7 @@ ferrum install --mode full --port 8080 --gen-api-key --yes
 ferrum agent -m /path/to/Qwen4-35B-A3B.gguf "Inspect failing unit tests and fix the root cause"
 ```
 
-### 3. Server + Built-in TUI + Web Studio + `lsh`
+### 3. Server + Built-in `FERRUM · STUDIO` TUI + Web Studio + `lsh`
 
 ```bash
 # Start Ferrum inference server (Windows: .\examples\start-ferrum-server.ps1 -ModelPath ...)
@@ -125,7 +127,7 @@ ferrum agent -m /path/to/Qwen4-35B-A3B.gguf "Inspect failing unit tests and fix 
 # Or launch directly
 ferrum serve -m /path/to/Qwen4-35B-A3B.gguf --backend auto --hybrid-auto -c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2
 
-# Open built-in zero-dependency Rust TUI dashboard (or --once for a snapshot)
+# Open built-in pure-Rust 4-tab, 8-panel Studio TUI (6.32 MB WS, --once for snapshot)
 ferrum tui
 
 # Open self-contained Web Studio in your browser (available when agent routes are enabled)
@@ -134,6 +136,10 @@ ferrum tui
 # Standalone Local-LLM-optimized stateful shell
 ferrum sh -c "ls && grep -n main rust_backend/src/main.rs | head -5"
 ```
+
+<p align="center">
+  <img src="assets/studio-preview.svg" alt="Ferrum Studio Pure-Rust 4-Tab 8-Panel TUI Dashboard Preview" width="880"/>
+</p>
 
 ### 4. Build from Source & Optional Python Companion CLI
 
@@ -156,7 +162,7 @@ python harness.py --tui     # 4-tab ANSI dashboard
 flowchart TB
     subgraph UX["Interfaces & Entrypoints"]
         CLI["ferrum agent / run / sh"]
-        TUI["ferrum tui & Web Studio (/ui)"]
+        TUI["ferrum tui (6.32 MB) & Web Studio (/ui)"]
         PY["harness.py / harness_ui.py (Optional stdlib Python)"]
         HTTP["OpenAI HTTP/SSE & /v1/agent/run + /metrics"]
     end
@@ -169,10 +175,10 @@ flowchart TB
         SUB["KV-Aware Subagents (delegate_subtasks + adversarial_probe)"]
     end
 
-    subgraph Tools["Agent-Native Tool Suite (25+ Tools)"]
+    subgraph Tools["Agent-Native Tool Suite (28+ Tools)"]
         LSH["llm_shell (lsh): 18 POSIX Built-ins + Spill Logs"]
-        IDX["qh-fast (C11/Rust Trigram Bloom) & repo_map"]
-        SSH["SshMultiplexer (Framed Persistent Remote Dev)"]
+        IDX["fast_index.rs / qh-fast (Trigram Bloom) & repo_map"]
+        SSH["SshMultiplexer (0.44 ms Warm Pool + Auto-BG)"]
         WEB["2-Tier Web (MicroEngine + Lazy CDP + Tavily)"]
         EXT["MCP (HTTP+SSE / stdio) & A2A Client/Server"]
     end
@@ -210,30 +216,30 @@ flowchart TB
 
 | Layer | File | Lines | Responsibility |
 | :--- | :--- | ---: | :--- |
-| **Inference Core** | `rust_backend/src/main.rs` | 517 | CLI router (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
-| | `rust_backend/src/server.rs` | 1,921 | Multi-threaded HTTP/1.1 + SSE server, BPE prefix cache, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
-| | `rust_backend/src/model.rs` | 3,025 | Multi-shard GGUF graph loader, priority tiering, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` forward pass |
-| | `rust_backend/src/gguf.rs` | 634 | GGUF v2/v3 parser & mmap multi-shard loader |
-| | `rust_backend/src/kv_cache.rs` | 855 | Per-layer `KvPool`, `SlotRole` isolation, Ring-Buffer SWA, Q8_0/F16 KV & recurrent checkpoints |
-| | `rust_backend/src/quant.rs` | 1,097 | Dequantization & dot products for 11 GGUF quant types |
-| | `rust_backend/src/sampler.rs` | 564 | `O(V)` / on-GPU Top-K, stochastic speculative verify, sampler-level `ThinkingGuard` |
-| | `rust_backend/src/tokenizer.rs` | 634 | Exact Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 surrogates, special-token boundaries |
-| | `rust_backend/src/chat.rs` | 1,590 | Single-block Qwen4 XML & Muse Glimmer ATEM chat templates + real-time SSE splitter |
-| **GPU & Hybrid** | `rust_backend/src/rocm_qwen4.rs` | 5,590 | 60-kernel single-stream `qwen4exp` engine (ROCm `sudot4` & CUDA `dp4a`, QSA indexer, MTP) |
-| | `rust_backend/src/backend_cuda.rs` | 1,905 | Dynamic `nvcuda` + `nvrtc`/`nvcc` JIT driver (Windows/Linux/WSL2, zero-copy mapped overflow) |
-| | `rust_backend/src/backend_rocm.rs` | 1,470 | Dynamic `amdhip64` + `hiprtc` wave-per-row GEMV JIT with `.hsaco` disk cache |
-| | `rust_backend/src/backend_vulkan.rs` | 1,087 | Dynamic Vulkan 1.2/1.3 compute backend (zero `glslc`/`shaderc`) |
-| | `rust_backend/src/spirv.rs` | 919 | Runtime in-memory SPIR-V 1.3 bytecode emitter for all 11 quant types |
-| | `rust_backend/src/backend_cpu.rs` | 517 | AVX2+FMA CPU threadpool (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quants, DeltaNet) |
-| | `rust_backend/src/hybrid.rs` | 535 | Simultaneous GPU+CPU row/MoE split & automatic ROCm-vs-Vulkan `IQ4_XS` shootout |
-| **Agent Harness** | `rust_backend/src/agent.rs` | 7,769 | Full loop: ledger, `ThinkRouter`, masking/compaction, gate, critic, RL/RSI, MCP/A2A, datasets |
-| | `rust_backend/src/agent_tools.rs` | 1,679 | Sandboxed FS, SSH, SSRF-guarded HTTP, archives, data query, BM25 memory, Keep-Alive client |
-| | `rust_backend/src/llm_shell.rs` | 2,173 | Stateful cross-platform `lsh` (`ferrum sh`), 18 zero-spawn POSIX built-ins, condenser, spill logs |
-| | `rust_backend/src/fast_index.rs` | ~470 | In-memory + disk-cached 2048-bit trigram Bloom filter, literal grep, `repo_map`, `symbol_impact` |
-| | `rust_backend/src/ssh_mux.rs` | ~460 | Persistent framed SSH multiplexer pool (single-RTT remote ops, auto-recovery, warm across tasks) |
-| | `rust_backend/src/tui.rs` | ~470 | Pure-Rust 4-tab interactive ANSI dashboard (`ferrum tui`, OS CPU/RAM/RSS, `--pid-file`) |
-| | `rust_backend/src/installer.rs` | 860 | Interactive & CLI installer/uninstaller (`full` vs `backend`, port check, CSPRNG API keys) |
-| | `rust_backend/src/os.rs` | 469 | Headless process flags, mmap, `BCryptGenRandom` / `/dev/urandom` CSPRNG |
+| **Inference Core** | `rust_backend/src/main.rs` | 506 | CLI router (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
+| | `rust_backend/src/server.rs` | 1,863 | Multi-threaded HTTP/1.1 + SSE server, BPE prefix cache, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
+| | `rust_backend/src/model.rs` | 2,881 | Multi-shard GGUF graph loader, priority tiering, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` forward pass |
+| | `rust_backend/src/gguf.rs` | 587 | GGUF v2/v3 parser & mmap multi-shard loader |
+| | `rust_backend/src/kv_cache.rs` | 803 | Per-layer `KvPool`, `SlotRole` isolation, Ring-Buffer SWA, Q8_0/F16 KV & recurrent checkpoints |
+| | `rust_backend/src/quant.rs` | 1,058 | Dequantization & dot products for 11 GGUF quant types |
+| | `rust_backend/src/sampler.rs` | 530 | `O(V)` / on-GPU Top-K, stochastic speculative verify, sampler-level `ThinkingGuard` |
+| | `rust_backend/src/tokenizer.rs` | 594 | Exact Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 surrogates, special-token boundaries |
+| | `rust_backend/src/chat.rs` | 1,530 | Single-block Qwen4 XML & Muse Glimmer ATEM chat templates + real-time SSE splitter |
+| **GPU & Hybrid** | `rust_backend/src/rocm_qwen4.rs` | 5,331 | 60-kernel single-stream `qwen4exp` engine (ROCm `sudot4` & CUDA `dp4a`, QSA indexer, MTP) |
+| | `rust_backend/src/backend_cuda.rs` | 1,813 | Dynamic `nvcuda` + `nvrtc`/`nvcc` JIT driver (Windows/Linux/WSL2, zero-copy mapped overflow) |
+| | `rust_backend/src/backend_rocm.rs` | 1,396 | Dynamic `amdhip64` + `hiprtc` wave-per-row GEMV JIT with `.hsaco` disk cache |
+| | `rust_backend/src/backend_vulkan.rs` | 1,025 | Dynamic Vulkan 1.2/1.3 compute backend (zero `glslc`/`shaderc`) |
+| | `rust_backend/src/spirv.rs` | 860 | Runtime in-memory SPIR-V 1.3 bytecode emitter for all 11 quant types |
+| | `rust_backend/src/backend_cpu.rs` | 491 | AVX2+FMA CPU threadpool (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quants, DeltaNet) |
+| | `rust_backend/src/hybrid.rs` | 508 | Simultaneous GPU+CPU row/MoE split & automatic ROCm-vs-Vulkan `IQ4_XS` shootout |
+| **Agent Harness** | `rust_backend/src/agent.rs` | 8,588 | Full loop: ledger, `ThinkRouter`, masking/compaction, auto-BG wakeup, gate, critic, RL/RSI, MCP/A2A |
+| | `rust_backend/src/agent_tools.rs` | 1,636 | Sandboxed FS, SSH, SSRF-guarded HTTP, archives, data query, BM25 memory, Keep-Alive client |
+| | `rust_backend/src/llm_shell.rs` | 2,167 | Stateful cross-platform `lsh` (`ferrum sh`), 18 zero-spawn POSIX built-ins, condenser, spill logs |
+| | `rust_backend/src/fast_index.rs` | 630 | In-memory + disk-cached 2048-bit trigram Bloom filter, literal grep, `repo_map`, `symbol_impact` |
+| | `rust_backend/src/ssh_mux.rs` | 1,254 | Persistent framed SSH multiplexer pool (`0.44 ms` warm RTT, auto-BG, EOF recovery) |
+| | `rust_backend/src/tui.rs` | 3,248 | Full 4-tab, 8-panel `FERRUM · STUDIO` ANSI dashboard (CJK width, log tail, `6.32 MB` WS) |
+| | `rust_backend/src/installer.rs` | 815 | Interactive & CLI installer/uninstaller (`full` vs `backend`, port check, CSPRNG API keys) |
+| | `rust_backend/src/os.rs` | 1,589 | Headless flags, mmap, CSPRNG, UTF-8 console VT, zero-subprocess Windows PDH & Unix `/proc` telemetry |
 | **Companions** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | Optional Python 3.10+ stdlib-only harness, 4-tab SVG Web GUI & ANSI TUI |
 | | `native/qh_fast.c` / `.rs` | 1.1K / 0.8K | On-demand zero-dependency trigram Bloom filter + symbol table accelerator |
 
@@ -247,10 +253,10 @@ flowchart TB
 ## Agent Loop & Built-in Tools
 
 ```text
-  Plan (todo + note) ──▶ Explore (real reads/grep) ──▶ Execute (atomic edit / lsh)
+  Plan (todo + note) ──▶ Explore (real reads/grep) ──▶ Execute (atomic edit / lsh / auto-BG)
           ▲                                                       │
           │            ┌── Quality Gate (head: + verify:) ◀──────┘
-          │            ▼            + false no-exec-tool guard
+          │            ▼         + running-BG & no-exec-tool guards
           └── Revise ──┴── Adversarial Probe (auto) & fact_log Critic
                                     │
                                     ▼
@@ -261,7 +267,7 @@ flowchart TB
 | :--- | :--- |
 | **Ledger & Memory** | `todo`, `note`, `memory_append`, `memory_search` (Okapi BM25 + recency + $Q$-utility) |
 | **Code & Filesystem** | `list_dir`, `find_files`, `read_file`, `grep`, `write_file`, `edit_file`, `multi_edit`, `fs_manage`, `repo_map`, `symbol_impact`, `git`, `git_commit` |
-| **Shell & Execution** | `llm_shell` (`lsh` / `ferrum sh`), `run_command` (auto-bg on timeout), `bg_process` (`start`/`status`/`logs`/`wait`/`wait_any`/`stop`/`list`, local & remote), `system_info`, `ask_user` |
+| **Shell & Async Jobs** | `llm_shell` (`lsh` / `ferrum sh`), `run_command` (auto-bg on soft timeout), `bg_process` (`start`/`status`/`logs`/`wait`/`wait_any`/`stop`/`list`, local & remote), `system_info`, `ask_user` |
 | **Data, Network & Archives** | `data_query` (JSON/JSONL/CSV), `http_request` (SSRF-guarded), `archive_tool` (Zip/Tar-Slip guarded) |
 | **Web (0 MB idle)** | `web_search` (Tavily / DDG / GitHub / SO / HN / Wiki), `web_browse` (`MicroEngine` + lazy CDP) |
 | **Subagents & Federation** | `delegate_subtasks` (slot/KV-aware parallel read/probe), `a2a_send`, `a2a_get`, `a2a_card`, `mcp__<server>__<tool>` |
@@ -344,7 +350,7 @@ answer, summary = harness.run_agent(
 ## Testing
 
 ```bash
-# Pure-Rust unit & GPU/HTTP/agent/installer suite (36 tests, 0 warnings)
+# Pure-Rust unit, GPU, HTTP, agent, SSH mux, async BG, TUI & installer suite (40 tests, 0 warnings)
 cargo test --release --manifest-path rust_backend/Cargo.toml
 
 # Python stdlib-only suite (60 tests: E2E mock server, MCP, A2A, browser, TUI/GUI, leak & dep audits)
