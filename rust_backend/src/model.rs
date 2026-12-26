@@ -3279,13 +3279,17 @@ impl Model {
         let d = self.cfg.n_embd;
         let max_d = df.block_size().saturating_sub(1).min(MAX_LOGIT_B - 1);
         let eff_max_raw = n_draft.min(max_d).min(slot.n_ctx.saturating_sub(pos + 1));
-        let eff_max = if eff_max_raw > 7 && slot.mtp_accept_ema < 0.72 {
-            7
-        } else if eff_max_raw > 3 && slot.tokens.len() >= 16 && slot.mtp_accept_ema > 0.0 && slot.mtp_accept_ema < 0.20 {
-            3
-        } else {
-            eff_max_raw
+        let allow_max15 = {
+            static M15: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *M15.get_or_init(|| std::env::var("FERRUM_DFLASH_MAX15").ok().as_deref() == Some("1"))
         };
+        let mut eff_max = eff_max_raw;
+        if eff_max > 7 && ((self.opts.spec_draft_p_min >= 0.40 && !allow_max15) || slot.mtp_accept_ema < 0.72) {
+            eff_max = 7;
+        }
+        if eff_max > 3 && slot.tokens.len() >= 16 && slot.mtp_accept_ema > 0.0 && slot.mtp_accept_ema < 0.25 {
+            eff_max = 3;
+        }
 
         let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
         let step_guard = if dual_ctx.is_none() {
@@ -3303,7 +3307,7 @@ impl Model {
         self.embed_row(cur_tok, &mut cur_emb);
 
         let rng_seed = params.seed.wrapping_add((pos as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let (mut drafts, q_rows) = if eff_max > 0 {
+        let mut tree_nodes: Vec<crate::gpu_stream::DraftTreeNode> = if eff_max > 0 {
             let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
             df.draft_block(
                 single_ctx,
@@ -3318,29 +3322,65 @@ impl Model {
                 rng_seed,
             )?
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
         let t_after_draft = t0.map(|_| std::time::Instant::now());
 
         let mut used_ngram_fallback = false;
-        if drafts.is_empty() && self.opts.spec_ngram_fallback && eff_max > 0 {
+        if tree_nodes.is_empty() && self.opts.spec_ngram_fallback && eff_max > 0 {
             let tail_start = slot.tokens.len().saturating_sub(8191);
             let mut lookup = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
             lookup.extend_from_slice(&slot.tokens[tail_start..]);
             lookup.push(cur_tok);
             let ng = self.propose_ngram_drafts(&lookup, eff_max.min(6));
             if !ng.is_empty() {
-                drafts = ng;
+                tree_nodes = ng
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, tok)| crate::gpu_stream::DraftTreeNode {
+                        tok,
+                        parent: i,
+                        depth: i + 1,
+                        is_primary_sample: false,
+                        q_dist: Vec::new(),
+                    })
+                    .collect();
                 used_ngram_fallback = true;
             }
         }
 
-        let b_cnt = 1 + drafts.len();
+        let b_cnt = 1 + tree_nodes.len();
         let mut emb_batch = vec![0.0f32; b_cnt * d];
         emb_batch[..d].copy_from_slice(&cur_emb);
-        for (i, &dt) in drafts.iter().enumerate() {
-            self.embed_row(dt, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
+        for (i, nd) in tree_nodes.iter().enumerate() {
+            self.embed_row(nd.tok, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
         }
+
+        let is_linear_tree = tree_nodes.iter().enumerate().all(|(i, n)| n.parent == i && n.depth == i + 1);
+        let (tree_depths_packed, tree_anc_packed) = if is_linear_tree {
+            (0u64, 0u64)
+        } else {
+            let mut depths_p = 0u64;
+            let mut anc_p = 1u64; // byte 0: anchor self bit
+            for (i, nd) in tree_nodes.iter().enumerate() {
+                let b = i + 1;
+                if b >= 8 {
+                    break;
+                }
+                depths_p |= (nd.depth as u64 & 0xff) << (b * 8);
+                let mut mask = 0u64;
+                let mut cur = b;
+                loop {
+                    mask |= 1u64 << cur;
+                    if cur == 0 {
+                        break;
+                    }
+                    cur = tree_nodes[cur - 1].parent;
+                }
+                anc_p |= mask << (b * 8);
+            }
+            (depths_p, anc_p)
+        };
 
         let is_greedy = params.temperature <= 1e-5;
         let logit_mode = if is_greedy {
@@ -3352,16 +3392,18 @@ impl Model {
         };
 
         let trunk_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
-            dual.forward_trunk_batch(
+            dual.forward_trunk_batch_tree(
                 dev0, dev1, slot.id, pos, b_cnt,
                 &emb_batch, &[], -1, -1, false,
                 logit_mode, false, false, true,
+                tree_depths_packed, tree_anc_packed,
             )
         } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
-            sg.forward_trunk_batch(
+            sg.forward_trunk_batch_tree(
                 rocm, &self.cfg, slot.id, pos, b_cnt,
                 &emb_batch, &[], -1, -1, false,
                 logit_mode, false, false, true,
+                tree_depths_packed, tree_anc_packed,
             )
         } else {
             Err("gpu_stream unavailable".to_string())
@@ -3375,50 +3417,61 @@ impl Model {
             }
         };
 
-        let draft_proposed = drafts.len();
+        let draft_proposed = tree_nodes.len();
+        let draft_depth_max = tree_nodes.iter().map(|n| n.depth).max().unwrap_or(0);
         let mut accepted = 0usize;
-        let mut keep_b = 1usize;
-        let mut out_toks = Vec::with_capacity(b_cnt);
-        let use_stochastic_q = !is_greedy && !used_ngram_fallback && q_rows.len() == drafts.len();
+        let mut accepted_b = Vec::with_capacity(draft_depth_max + 1);
+        accepted_b.push(0usize);
+        let mut out_toks = Vec::with_capacity(draft_depth_max + 1);
+        let mut cur_b = 0usize;
 
         if is_greedy {
             let ids = &trunk_out.argmax_ids;
-            let mut all_ok = true;
-            for (i, &dt) in drafts.iter().enumerate() {
-                if ids[i] == dt {
+            loop {
+                let target_tok = ids[cur_b];
+                if let Some((idx, _)) = tree_nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| n.parent == cur_b && n.tok == target_tok)
+                {
+                    let next_b = idx + 1;
+                    out_toks.push(target_tok);
                     accepted += 1;
-                    keep_b += 1;
-                    out_toks.push(dt);
+                    accepted_b.push(next_b);
+                    cur_b = next_b;
                 } else {
-                    out_toks.push(ids[i]);
-                    all_ok = false;
+                    out_toks.push(target_tok);
                     break;
                 }
-            }
-            if all_ok {
-                out_toks.push(ids[drafts.len()]);
             }
         } else if !trunk_out.topk.is_empty() {
             let rows = &trunk_out.topk;
-            let mut all_ok = true;
-            for (i, &dt) in drafts.iter().enumerate() {
-                let (ok, tok) = if use_stochastic_q {
-                    sampler.verify_or_sample_stochastic_from_topk(&rows[i], params, dt, &q_rows[i])
-                } else {
-                    sampler.verify_or_sample_from_topk(&rows[i], params, Some(dt))
-                };
+            let mut ch_buf: Vec<crate::sampler::TreeChildSpec<'_>> = Vec::with_capacity(4);
+            loop {
+                ch_buf.clear();
+                for (idx, nd) in tree_nodes.iter().enumerate() {
+                    if nd.parent == cur_b {
+                        let q_dist = if !used_ngram_fallback && nd.is_primary_sample && !nd.q_dist.is_empty() {
+                            Some(nd.q_dist.as_slice())
+                        } else {
+                            None
+                        };
+                        ch_buf.push(crate::sampler::TreeChildSpec {
+                            batch_idx: idx + 1,
+                            tok: nd.tok,
+                            q_dist,
+                        });
+                    }
+                }
+                let (next_opt, tok) = sampler.verify_tree_children_from_topk(&rows[cur_b], params, &ch_buf);
                 out_toks.push(tok);
-                if ok {
+                if let Some(next_b) = next_opt {
                     accepted += 1;
-                    keep_b += 1;
+                    accepted_b.push(next_b);
+                    cur_b = next_b;
                 } else {
-                    all_ok = false;
                     break;
                 }
-            }
-            if all_ok {
-                let (_, bonus) = sampler.verify_or_sample_from_topk(&rows[drafts.len()], params, None);
-                out_toks.push(bonus);
             }
         } else {
             let logits_all = &trunk_out.logits;
@@ -3434,34 +3487,45 @@ impl Model {
             } else {
                 Vec::new()
             };
-            let mut all_ok = true;
-            for (i, &dt) in drafts.iter().enumerate() {
-                let row = &logits_all[i * vocab..(i + 1) * vocab];
-                let (ok, tok) = if use_stochastic_q {
-                    sampler.verify_or_sample_stochastic_draft(row, &tmp_hist, params, dt, &q_rows[i])
-                } else {
-                    sampler.verify_or_sample_draft(row, &tmp_hist, params, Some(dt))
-                };
+            let mut ch_buf: Vec<crate::sampler::TreeChildSpec<'_>> = Vec::with_capacity(4);
+            loop {
+                ch_buf.clear();
+                for (idx, nd) in tree_nodes.iter().enumerate() {
+                    if nd.parent == cur_b {
+                        let q_dist = if !used_ngram_fallback && nd.is_primary_sample && !nd.q_dist.is_empty() {
+                            Some(nd.q_dist.as_slice())
+                        } else {
+                            None
+                        };
+                        ch_buf.push(crate::sampler::TreeChildSpec {
+                            batch_idx: idx + 1,
+                            tok: nd.tok,
+                            q_dist,
+                        });
+                    }
+                }
+                let row = &logits_all[cur_b * vocab..(cur_b + 1) * vocab];
+                let (next_opt, tok) = sampler.verify_tree_children_draft(row, &tmp_hist, params, &ch_buf);
                 out_toks.push(tok);
-                if ok {
+                if let Some(next_b) = next_opt {
                     if rp_active {
                         tmp_hist.push(tok);
                     }
                     accepted += 1;
-                    keep_b += 1;
+                    accepted_b.push(next_b);
+                    cur_b = next_b;
                 } else {
-                    all_ok = false;
                     break;
                 }
             }
-            if all_ok {
-                let (_, bonus) = sampler.verify_or_sample_draft(
-                    &logits_all[drafts.len() * vocab..(drafts.len() + 1) * vocab],
-                    &tmp_hist,
-                    params,
-                    None,
-                );
-                out_toks.push(bonus);
+        }
+
+        let keep_b = accepted_b.len();
+        if accepted_b.iter().enumerate().any(|(m, &bm)| bm != m) {
+            if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.compact_tree_kv_and_taps(dev0, dev1, slot.id, pos, &accepted_b);
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.compact_tree_kv_and_taps(rocm, slot.id, pos, &accepted_b);
             }
         }
 
@@ -3512,17 +3576,17 @@ impl Model {
         drop(step_guard);
         drop(_dual_guard);
 
-        if draft_proposed > 0 {
-            let step_acc = accepted as f32 / draft_proposed as f32;
+        if draft_depth_max > 0 {
+            let step_acc = accepted as f32 / draft_depth_max as f32;
             slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
         }
         slot.tokens.push(cur_tok);
-        for &dt in drafts.iter().take(keep_b - 1) {
-            slot.tokens.push(dt);
+        for &bm in &accepted_b[1..] {
+            slot.tokens.push(tree_nodes[bm - 1].tok);
         }
         slot.ple_token_hist.push(cur_tok);
-        for &dt in drafts.iter().take(keep_b - 1) {
-            slot.ple_token_hist.push(dt);
+        for &bm in &accepted_b[1..] {
+            slot.ple_token_hist.push(tree_nodes[bm - 1].tok);
         }
         slot.n_past = pos + keep_b;
         Ok((draft_proposed, accepted, out_toks))

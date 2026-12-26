@@ -449,6 +449,7 @@ impl Sampler {
 
     /// Exact lossless Leviathan et al. (2023) speculative verification against a stochastic
     /// draft distribution `q_dist` (e.g. DFlash2).
+    #[allow(dead_code)]
     pub fn verify_or_sample_stochastic_draft(
         &mut self,
         logits: &[f32],
@@ -466,6 +467,7 @@ impl Sampler {
 
     /// Exact lossless Leviathan et al. (2023) speculative verification against a stochastic
     /// draft distribution `q_dist` using pre-reduced GPU Top-K target logits.
+    #[allow(dead_code)]
     pub fn verify_or_sample_stochastic_from_topk(
         &mut self,
         topk: &[(u32, f32)],
@@ -479,6 +481,132 @@ impl Sampler {
         self.cand_buf = cands;
         res
     }
+
+    /// Verify children of a tree node against target logits using Leviathan acceptance for
+    /// a stochastic primary child (`q_dist = Some`) followed by exact Dirac residual checks
+    /// for deterministic runner-up siblings (`q_dist = None`).
+    pub fn verify_tree_children_draft(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        params: &SamplingParams,
+        children: &[TreeChildSpec<'_>],
+    ) -> (Option<usize>, u32) {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution(logits, history, params, &mut cands);
+        let res = self.verify_tree_cands(&cands, children);
+        self.cand_buf = cands;
+        res
+    }
+
+    pub fn verify_tree_children_from_topk(
+        &mut self,
+        topk: &[(u32, f32)],
+        params: &SamplingParams,
+        children: &[TreeChildSpec<'_>],
+    ) -> (Option<usize>, u32) {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution_from_topk(topk, params, &mut cands);
+        let res = self.verify_tree_cands(&cands, children);
+        self.cand_buf = cands;
+        res
+    }
+
+    fn verify_tree_cands(
+        &mut self,
+        cands: &[(usize, f32)],
+        children: &[TreeChildSpec<'_>],
+    ) -> (Option<usize>, u32) {
+        if cands.is_empty() {
+            return (None, 0);
+        }
+        if children.is_empty() {
+            return (None, self.draw_from_cands(cands));
+        }
+        let mut rem: Vec<(u32, f32)> = Vec::with_capacity(cands.len());
+        let mut rem_sum = 0.0f32;
+        let start_idx = if let Some(q_dist) = children[0].q_dist {
+            let draft_tok = children[0].tok;
+            let p_d = cands
+                .iter()
+                .find(|&&(id, _)| id as u32 == draft_tok)
+                .map(|&(_, p)| p)
+                .unwrap_or(0.0);
+            let q_d = q_dist
+                .iter()
+                .find(|&&(id, _)| id == draft_tok)
+                .map(|&(_, q)| q)
+                .unwrap_or(0.0);
+            if q_d > 0.0 && (p_d >= q_d || self.next_f32() < (p_d / q_d)) {
+                return (Some(children[0].batch_idx), draft_tok);
+            }
+            if q_d <= 0.0 {
+                for &(id, p) in cands {
+                    if p > 0.0 {
+                        rem.push((id as u32, p));
+                        rem_sum += p;
+                    }
+                }
+            } else {
+                for &(id, p) in cands {
+                    let q = q_dist
+                        .iter()
+                        .find(|&&(qid, _)| qid == id as u32)
+                        .map(|&(_, qv)| qv)
+                        .unwrap_or(0.0);
+                    let w = p - q;
+                    if w > 0.0 {
+                        rem.push((id as u32, w));
+                        rem_sum += w;
+                    }
+                }
+                if rem_sum <= 1e-9 {
+                    return (None, self.draw_from_cands(cands));
+                }
+            }
+            1usize
+        } else {
+            for &(id, p) in cands {
+                if p > 0.0 {
+                    rem.push((id as u32, p));
+                    rem_sum += p;
+                }
+            }
+            0usize
+        };
+        for ch in &children[start_idx..] {
+            if let Some(pos) = rem.iter().position(|&(id, w)| id == ch.tok && w > 0.0) {
+                let w_c = rem[pos].1;
+                let acc_p = (w_c / rem_sum).min(1.0);
+                if self.next_f32() < acc_p {
+                    return (Some(ch.batch_idx), ch.tok);
+                }
+                rem[pos].1 = 0.0;
+                rem_sum -= w_c;
+                if rem_sum <= 1e-9 {
+                    return (None, ch.tok);
+                }
+            }
+        }
+        let mut r = self.next_f32() * rem_sum;
+        let mut pick = cands[0].0 as u32;
+        for &(id, w) in &rem {
+            if w > 0.0 {
+                pick = id;
+                r -= w;
+                if r <= 0.0 {
+                    break;
+                }
+            }
+        }
+        (None, pick)
+    }
+}
+
+pub struct TreeChildSpec<'a> {
+    pub batch_idx: usize,
+    pub tok: u32,
+    pub q_dist: Option<&'a [(u32, f32)]>,
 }
 
 /// KV-invariant sampler-level thinking budget controller.
@@ -696,5 +824,60 @@ mod tests {
         assert_eq!(*counts.get(&99).unwrap_or(&0), 0, "token outside target support must never be emitted");
         tv *= 0.5;
         assert!(tv < 0.015, "total variation distance too high: {:.4}", tv);
+    }
+
+    #[test]
+    fn tree_stochastic_dirac_residual_matches_exact_target_distribution() {
+        let topk: Vec<(u32, f32)> = vec![(10, 2.2), (11, 1.8), (12, 1.1), (13, 0.4), (14, -0.3)];
+        let q_dist: Vec<(u32, f32)> = vec![(10, 0.15), (11, 0.50), (12, 0.25), (13, 0.05), (99, 0.05)];
+        let mut sp = SamplingParams::default();
+        sp.temperature = 0.9;
+        sp.top_k = 5;
+        sp.top_p = 1.0;
+
+        let mut target = Vec::new();
+        Sampler::build_distribution_from_topk(&topk, &sp, &mut target);
+        let mut exp_p = std::collections::HashMap::new();
+        for (id, p) in target {
+            exp_p.insert(id as u32, p as f64);
+        }
+
+        let n = 40_000usize;
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let mut s = Sampler::new(0x1234_abcd);
+        for _ in 0..n {
+            let mut u = s.next_f32();
+            let mut dtok = q_dist[0].0;
+            for &(id, q) in &q_dist {
+                u -= q;
+                if u <= 0.0 {
+                    dtok = id;
+                    break;
+                }
+            }
+            let r1 = if dtok == 10 { 12 } else { 10 };
+            let r2 = if dtok == 11 { 13 } else { 11 };
+            let children = [
+                TreeChildSpec { batch_idx: 1, tok: dtok, q_dist: Some(&q_dist) },
+                TreeChildSpec { batch_idx: 2, tok: r1, q_dist: None },
+                TreeChildSpec { batch_idx: 3, tok: r2, q_dist: None },
+            ];
+            let (matched, emitted) = s.verify_tree_children_from_topk(&topk, &sp, &children);
+            if let Some(bi) = matched {
+                let exp_tok = children[bi - 1].tok;
+                assert_eq!(emitted, exp_tok);
+            }
+            *counts.entry(emitted).or_insert(0) += 1;
+        }
+        assert_eq!(*counts.get(&99).unwrap_or(&0), 0, "out-of-support token must never be emitted");
+        let mut max_err = 0.0f64;
+        for (&id, &p) in &exp_p {
+            let emp = *counts.get(&id).unwrap_or(&0) as f64 / n as f64;
+            let err = (emp - p).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(max_err < 0.015, "max abs prob error too high: {:.4}", max_err);
     }
 }
