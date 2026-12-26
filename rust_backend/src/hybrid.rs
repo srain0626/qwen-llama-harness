@@ -11,7 +11,7 @@ use crate::backend_cuda::{enumerate_cuda_devices, CudaBackend, CudaBuffer};
 use crate::backend_rocm::{enumerate_rocm_devices, RocmBackend, RocmBuffer};
 use crate::backend_vulkan::{enumerate_vulkan_devices, VulkanBackend, VulkanBuffer};
 use crate::quant::{quantize_f32_to_q8_0, GgmlType};
-use crate::rocm_qwen4::StreamGpuDevice;
+use crate::gpu_stream::StreamGpuDevice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendChoice {

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 
 use crate::os::{cache_dir, DynLib};
 use crate::quant::GgmlType;
-use crate::rocm_qwen4::{StreamGpuDevice, StreamWeightBuf};
+use crate::gpu_stream::{StreamGpuDevice, StreamWeightBuf};
 
 #[derive(Clone, Debug)]
 pub struct RocmDeviceInfo {
@@ -930,7 +930,7 @@ impl RocmBackend {
         }
     }
 
-    // ---- Low-level raw helpers used by single-stream `rocm_qwen4` engine ----
+    // ---- Low-level raw helpers used by shared `gpu_stream` engine ----
 
     pub fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String> {
         let code = compile_or_load_hsaco_src(&self.info.arch, src, name)?;
@@ -1532,6 +1532,14 @@ impl StreamGpuDevice for RocmBackend {
     }
     fn raw_event_destroy(&self, ev: *mut core::ffi::c_void) {
         RocmBackend::raw_event_destroy(self, ev);
+    }
+    fn raw_event_sync(&self, ev: *mut core::ffi::c_void) {
+        if !ev.is_null() {
+            if let Some(sync) = self.api.event_sync {
+                self.set_device_active();
+                unsafe { let _ = sync(ev); }
+            }
+        }
     }
 }
 

@@ -798,7 +798,7 @@ struct GenResult {
     finish_reason: &'static str,
     draft_accepted: usize,
     draft_proposed: usize,
-    use_rocm_fast: bool,
+    use_gpu_stream: bool,
     slot_id: usize,
     slot_n_ctx: usize,
     n_past_end: usize,
@@ -833,8 +833,8 @@ fn calc_pp_tps(prompt_n: usize, reuse_n: usize, prompt_ms: f64) -> f64 {
     }
 }
 
-fn calc_ev_tps(eval_n: usize, eval_ms: f64, use_rocm_fast: bool) -> f64 {
-    if use_rocm_fast {
+fn calc_ev_tps(eval_n: usize, eval_ms: f64, use_gpu_stream: bool) -> f64 {
+    if use_gpu_stream {
         if eval_n >= 2 && eval_ms >= 0.5 {
             ((eval_n - 1) as f64) / (eval_ms / 1000.0)
         } else {
@@ -855,7 +855,7 @@ fn build_timings_json(g: &GenResult) -> json::Val {
     timings.insert("prompt_per_second".to_string(), json::Val::Num(calc_pp_tps(g.prompt_n, g.reuse_n, g.prompt_ms)));
     timings.insert("predicted_n".to_string(), json::Val::Num(g.eval_n as f64));
     timings.insert("predicted_ms".to_string(), json::Val::Num(g.eval_ms));
-    timings.insert("predicted_per_second".to_string(), json::Val::Num(calc_ev_tps(g.eval_n, g.eval_ms, g.use_rocm_fast)));
+    timings.insert("predicted_per_second".to_string(), json::Val::Num(calc_ev_tps(g.eval_n, g.eval_ms, g.use_gpu_stream)));
     timings.insert("draft_n".to_string(), json::Val::Num(g.draft_proposed as f64));
     timings.insert("draft_n_accepted".to_string(), json::Val::Num(g.draft_accepted as f64));
     json::Val::Obj(timings)
@@ -923,10 +923,10 @@ fn generate_for_prompt(
         live.busy.store(true, Ordering::Relaxed);
         taken
     };
-    let use_rocm_fast = state.model.has_rocm_qwen4();
+    let use_gpu_stream = state.model.has_gpu_stream();
     let mut res = (|| {
         state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
-        state.model.rocm_qwen4_reset_prof();
+        state.model.gpu_stream_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
         let want_mtp = state.model.opts.spec_type == SpecType::DraftMtp
             && state.model.cfg.n_nextn_layers > 0
@@ -940,8 +940,8 @@ fn generate_for_prompt(
             &mut slot,
             eval_slice,
             Some(params),
-            !is_greedy || !use_rocm_fast,
-            use_rocm_fast && want_mtp,
+            !is_greedy || !use_gpu_stream,
+            use_gpu_stream && want_mtp,
         );
         let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
         let pp_tps_done = calc_pp_tps(prompt_n, reuse_n, prompt_ms);
@@ -1030,7 +1030,7 @@ fn generate_for_prompt(
         let mut draft_accepted = 0usize;
 
         let max_gen = params.max_tokens;
-        if use_rocm_fast {
+        if use_gpu_stream {
             let mut cur_tok = if let Some(forced) = guard.next_forced() {
                 forced
             } else if is_greedy {
@@ -1083,7 +1083,7 @@ fn generate_for_prompt(
                             continue;
                         }
                         let step = if want_mtp {
-                            state.model.rocm_mtp_step_with_sampler(
+                            state.model.gpu_mtp_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
                                 state.model.opts.spec_draft_n_max,
@@ -1092,7 +1092,7 @@ fn generate_for_prompt(
                                 params,
                             )
                         } else if want_ngram {
-                            state.model.rocm_ngram_step_with_sampler(
+                            state.model.gpu_ngram_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
                                 state.model.opts.spec_draft_n_max,
@@ -1122,14 +1122,14 @@ fn generate_for_prompt(
                                 }
                             }
                             Err(e) => {
-                                eprintln!("ferrum-rocm-qwen4 step error: {}", e);
+                                eprintln!("ferrum-gpu-stream step error: {}", e);
                                 break;
                             }
                         }
                     }
                 }
             }
-            state.model.rocm_qwen4_print_prof(&format!("task={} gen={}", task_id, gen_ids.len()));
+            state.model.gpu_stream_print_prof(&format!("task={} gen={}", task_id, gen_ids.len()));
             let eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
             // Save both prompt-end (N-1) and post-gen recurrent checkpoints outside timing windows.
             state.model.save_prefill_checkpoint_from_mapped(&mut slot);
@@ -1144,7 +1144,7 @@ fn generate_for_prompt(
                 finish_reason,
                 draft_accepted,
                 draft_proposed,
-                use_rocm_fast: true,
+                use_gpu_stream: true,
                 slot_id,
                 slot_n_ctx: slot.n_ctx,
                 n_past_end: slot.n_past,
@@ -1231,7 +1231,7 @@ fn generate_for_prompt(
                                 finish_reason,
                                 draft_accepted,
                                 draft_proposed,
-                                use_rocm_fast: false,
+                                use_gpu_stream: false,
                                 slot_id,
                                 slot_n_ctx: slot.n_ctx,
                                 n_past_end: slot.n_past,
@@ -1268,7 +1268,7 @@ fn generate_for_prompt(
             finish_reason,
             draft_accepted,
             draft_proposed,
-            use_rocm_fast: false,
+            use_gpu_stream: false,
             slot_id,
             slot_n_ctx: slot.n_ctx,
             n_past_end: slot.n_past,
@@ -1289,7 +1289,7 @@ fn generate_for_prompt(
         state.total_gen_tokens.fetch_add(g.eval_n as u64, Ordering::Relaxed);
         let p_eval = g.prompt_n.saturating_sub(g.reuse_n);
         let pps = calc_pp_tps(g.prompt_n, g.reuse_n, g.prompt_ms);
-        let eps = calc_ev_tps(g.eval_n, g.eval_ms, g.use_rocm_fast);
+        let eps = calc_ev_tps(g.eval_n, g.eval_ms, g.use_gpu_stream);
         live.n_prompt_tokens_processed.store(g.prompt_n as u64, Ordering::Relaxed);
         live.n_past.store(n_past_final as u64, Ordering::Relaxed);
         live.n_decoded.store(g.eval_n as u64, Ordering::Relaxed);

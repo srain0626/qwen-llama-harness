@@ -225,7 +225,7 @@ flowchart TB
 | | `rust_backend/src/sampler.rs` | 530 | `O(V)` / on-GPU Top-K, stochastic speculative verify, sampler-level `ThinkingGuard` |
 | | `rust_backend/src/tokenizer.rs` | 594 | Exact Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 surrogates, special-token boundaries |
 | | `rust_backend/src/chat.rs` | 1,530 | Single-block Qwen4 XML & Muse Glimmer ATEM chat templates + real-time SSE splitter |
-| **GPU & Hybrid** | `rust_backend/src/rocm_qwen4.rs` | 5,331 | 60-kernel single-stream `qwen4exp` engine (ROCm `sudot4` & CUDA `dp4a`, QSA indexer, MTP) |
+| **GPU & Hybrid** | `rust_backend/src/gpu_stream.rs` | 9,705 | Shared single/dual-GPU (`TP=2`/`PP=2`) stream engine for `qwen4exp` & `muse-glimmer` (CUDA `dp4a`/LDS `Q4_K`, ROCm `sudot4`, QSA, SWA ring KV, MTP & N-gram) |
 | | `rust_backend/src/backend_cuda.rs` | 1,813 | Dynamic `nvcuda` + `nvrtc`/`nvcc` JIT driver (Windows/Linux/WSL2, zero-copy mapped overflow) |
 | | `rust_backend/src/backend_rocm.rs` | 1,396 | Dynamic `amdhip64` + `hiprtc` wave-per-row GEMV JIT with `.hsaco` disk cache |
 | | `rust_backend/src/backend_vulkan.rs` | 1,025 | Dynamic Vulkan 1.2/1.3 compute backend (zero `glslc`/`shaderc`) |

@@ -225,7 +225,7 @@ flowchart TB
 | | `rust_backend/src/sampler.rs` | 530 | `O(V)` / GPU Top-K, 확률적 추측 검증, 샘플러 레벨 `ThinkingGuard` |
 | | `rust_backend/src/tokenizer.rs` | 594 | Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 서로게이트, 특수 토큰 경계 |
 | | `rust_backend/src/chat.rs` | 1,530 | 단일 블록 Qwen4 XML & Muse Glimmer ATEM 채팅 템플릿 + 실시간 SSE 분리기 |
-| **GPU & 하이브리드** | `rust_backend/src/rocm_qwen4.rs` | 5,331 | 60커널 단일 스트림 `qwen4exp` 엔진 (ROCm `sudot4`·CUDA `dp4a`, QSA 인덱서, MTP) |
+| **GPU & 하이브리드** | `rust_backend/src/gpu_stream.rs` | 9,705 | `qwen4exp`·`muse-glimmer` 공용 단일/듀얼 GPU(`TP=2`/`PP=2`) 스트림 엔진 (CUDA `dp4a`·LDS `Q4_K`, ROCm `sudot4`, QSA, SWA 링 KV, MTP·N-gram) |
 | | `rust_backend/src/backend_cuda.rs` | 1,813 | 동적 `nvcuda` + `nvrtc`/`nvcc` JIT 드라이버 (Windows/Linux/WSL2, 제로카피 오버플로) |
 | | `rust_backend/src/backend_rocm.rs` | 1,396 | 동적 `amdhip64` + `hiprtc` 웨이브-행 GEMV JIT 및 `.hsaco` 디스크 캐시 |
 | | `rust_backend/src/backend_vulkan.rs` | 1,025 | 동적 Vulkan 1.2/1.3 컴퓨트 백엔드 (`glslc`/`shaderc` 불필요) |

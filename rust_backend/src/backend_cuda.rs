@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use crate::agent_tools::headless_command;
 use crate::os::{cache_dir, DynLib};
 use crate::quant::GgmlType;
-use crate::rocm_qwen4::{StreamGpuDevice, StreamWeightBuf};
+use crate::gpu_stream::{StreamGpuDevice, StreamWeightBuf};
 
 #[derive(Clone, Debug)]
 pub struct CudaDeviceInfo {
@@ -594,7 +594,11 @@ typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef signed char int8_t;
+#ifdef __SIZE_TYPE__
+typedef __SIZE_TYPE__ size_t;
+#else
 typedef unsigned long long size_t;
+#endif
 
 __device__ __forceinline__ float ferrum_f16(uint16_t bits) {
     uint32_t s = ((uint32_t)(bits >> 15)) << 31;
@@ -1796,6 +1800,15 @@ impl StreamGpuDevice for CudaBackend {
     fn raw_event_record(&self, ev: *mut core::ffi::c_void) {
         if let Some(f) = self.api.event_record {
             unsafe { let _ = f(ev, self.stream); }
+        }
+    }
+
+    fn raw_event_sync(&self, ev: *mut core::ffi::c_void) {
+        if !ev.is_null() {
+            if let Some(sync) = self.api.event_sync {
+                self.ensure_ctx();
+                unsafe { let _ = sync(ev); }
+            }
         }
     }
 

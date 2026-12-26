@@ -17,7 +17,7 @@ mod llm_shell;
 mod model;
 mod os;
 mod quant;
-mod rocm_qwen4;
+mod gpu_stream;
 mod sampler;
 mod server;
 mod spirv;
@@ -451,8 +451,8 @@ fn main() {
             let want_mtp = model.opts.spec_type == SpecType::DraftMtp
                 && model.cfg.n_nextn_layers > 0
                 && model.opts.spec_draft_n_max > 0;
-            if model.has_rocm_qwen4() {
-                model.rocm_qwen4_reset_prof();
+            if model.has_gpu_stream() {
+                model.gpu_stream_reset_prof();
                 let t0 = Instant::now();
                 let (first_opt, _) = model.eval_tokens_prefill(&mut pool.slots[sid], &ids[reuse_n..], false, want_mtp);
                 let pp_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -466,7 +466,7 @@ fn main() {
                         gen += 1;
                         while gen < max_tokens && pool.slots[sid].n_past < pool.slots[sid].n_ctx {
                             let step = if want_mtp {
-                                model.rocm_mtp_step(&mut pool.slots[sid], cur_tok, model.opts.spec_draft_n_max)
+                                model.gpu_mtp_step(&mut pool.slots[sid], cur_tok, model.opts.spec_draft_n_max)
                             } else {
                                 let (no, _) = model.eval_single_argmax(&mut pool.slots[sid], cur_tok);
                                 Ok((0, 0, no.into_iter().collect()))
@@ -503,7 +503,7 @@ fn main() {
                     gen, tg_ms, gen as f64 / (tg_ms / 1000.0).max(1e-6),
                     da_tot, dp_tot
                 );
-                model.rocm_qwen4_print_prof("cli-run");
+                model.gpu_stream_print_prof("cli-run");
             } else {
                 let mut logits = model.eval_tokens(&mut pool.slots[sid], &ids);
                 let mut sampler = Sampler::new(42);

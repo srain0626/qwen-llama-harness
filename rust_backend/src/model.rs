@@ -17,7 +17,7 @@ use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::hybrid::{GpuTensorBuf, HybridEngine, MultiGpuMode};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
 use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
-use crate::rocm_qwen4::{DualQwen4Plan, LogitMode, RocmQwen4Plan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK, MAX_LOGIT_B};
+use crate::gpu_stream::{DualStreamPlan, LogitMode, GpuStreamPlan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK, MAX_LOGIT_B};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +168,12 @@ pub struct ModelConfig {
     pub head_dim: usize,
     pub rope_dim: usize,
     pub rope_freq_base: f32,
+    pub rope_freq_base_swa: f32,
     pub rms_eps: f32,
+    pub post_norm_eps: f32,
+    pub embd_norm: bool,
+    pub logit_scale: f32,
+    pub final_logit_softcap: f32,
     pub n_ff: usize,
     pub n_experts: usize,
     pub n_experts_used: usize,
@@ -233,7 +238,12 @@ impl ModelConfig {
         } else {
             10_000.0
         });
+        let rope_freq_base_swa = get_f("rope.freq_base_swa").unwrap_or(rope_freq_base);
         let rms_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
+        let post_norm_eps = if arch.is_muse_glimmer() { 1e-8 } else { rms_eps };
+        let embd_norm = arch.is_muse_glimmer();
+        let logit_scale = get_f("logit_scale").unwrap_or(1.0);
+        let final_logit_softcap = get_f("final_logit_softcapping").unwrap_or(0.0);
         let n_ff = get_u("feed_forward_length").unwrap_or(n_embd * 4);
         let n_experts = get_u("expert_count").unwrap_or(0);
         let n_experts_used = get_u("expert_used_count").unwrap_or(if n_experts > 0 { 2.min(n_experts) } else { 0 });
@@ -306,6 +316,7 @@ impl ModelConfig {
         let sliding_window_layers = gguf
             .metadata
             .get(&format!("{}.attention.sliding_window_layers", p))
+            .or_else(|| gguf.metadata.get(&format!("{}.attention.sliding_window_pattern", p)))
             .and_then(|v| v.as_bool_array())
             .or_else(|| {
                 gguf.metadata
@@ -368,7 +379,12 @@ impl ModelConfig {
             head_dim,
             rope_dim,
             rope_freq_base,
+            rope_freq_base_swa,
             rms_eps,
+            post_norm_eps,
+            embd_norm,
+            logit_scale,
+            final_logit_softcap,
             n_ff,
             n_experts,
             n_experts_used,
@@ -460,6 +476,14 @@ impl ModelConfig {
 
     pub fn layer_uses_rope(&self, l: usize) -> bool {
         !self.no_rope_layers.get(l).copied().unwrap_or(false)
+    }
+
+    pub fn layer_rope_freq_base(&self, l: usize) -> f32 {
+        if self.layer_sliding_window(l) > 0 {
+            self.rope_freq_base_swa
+        } else {
+            self.rope_freq_base
+        }
     }
 
     pub fn layer_qsa_kpool(&self, l: usize) -> usize {
@@ -634,8 +658,8 @@ pub struct Model {
     gpu_bufs: HashMap<String, GpuTensorBuf>,
     f32_cache: HashMap<String, Vec<f32>>,
     ple_cache: Option<PleRowCache>,
-    rocm_qwen4: Option<RocmQwen4Plan>,
-    dual_qwen4: Option<DualQwen4Plan>,
+    gpu_stream: Option<GpuStreamPlan>,
+    dual_stream: Option<DualStreamPlan>,
     dual_step_mu: std::sync::Mutex<()>,
     pub gpu_bytes_uploaded: u64,
     pub cpu_bytes_resident: u64,
@@ -647,10 +671,10 @@ impl Drop for Model {
     fn drop(&mut self) {
         let dev0_opt = self.engine.gpu.as_ref().and_then(|g| g.as_stream_device());
         let dev1_opt = self.engine.gpu_peer.as_ref().and_then(|g| g.as_stream_device());
-        if let (Some(mut dual), Some(dev0), Some(dev1)) = (self.dual_qwen4.take(), dev0_opt, dev1_opt) {
+        if let (Some(mut dual), Some(dev0), Some(dev1)) = (self.dual_stream.take(), dev0_opt, dev1_opt) {
             dual.free_all(dev0, dev1);
         }
-        if let (Some(mut plan), Some(dev)) = (self.rocm_qwen4.take(), dev0_opt) {
+        if let (Some(mut plan), Some(dev)) = (self.gpu_stream.take(), dev0_opt) {
             plan.free_all(dev);
         }
     }
@@ -751,8 +775,8 @@ impl Model {
             .tensors
             .get("per_layer_token_embd.weight")
             .and_then(|ti| PleRowCache::new(ti.cols(), ple_cache_mb.saturating_mul(1024 * 1024)));
-        let mut rocm_qwen4: Option<RocmQwen4Plan> = None;
-        let mut dual_qwen4: Option<DualQwen4Plan> = None;
+        let mut gpu_stream: Option<GpuStreamPlan> = None;
+        let mut dual_stream: Option<DualStreamPlan> = None;
 
         // Fast path: 100% GPU-resident single- or dual-stream CUDA / ROCm engine for `qwen4exp` & `muse-glimmer`.
         let stream_dev0 = engine.gpu.as_ref().and_then(|g| g.as_stream_device());
@@ -760,7 +784,8 @@ impl Model {
         let use_stream_fast = stream_dev0.is_some()
             && (cfg.arch.is_qwen4() || cfg.arch.is_muse_glimmer())
             && std::env::var("FERRUM_ROCM_LEGACY").ok().as_deref() != Some("1")
-            && std::env::var("FERRUM_CUDA_LEGACY").ok().as_deref() != Some("1");
+            && std::env::var("FERRUM_CUDA_LEGACY").ok().as_deref() != Some("1")
+            && std::env::var("FERRUM_STREAM_LEGACY").ok().as_deref() != Some("1");
         let has_ple_table = gguf.tensors.contains_key("per_layer_token_embd.weight");
         let cpu_ple_count = usize::from(has_ple_table);
         if use_stream_fast {
@@ -771,7 +796,7 @@ impl Model {
             };
             if let (Some(dev0), Some(dev1)) = (stream_dev0, stream_dev1) {
                 if engine.multi_gpu_mode != MultiGpuMode::Off {
-                    match DualQwen4Plan::try_build(
+                    match DualStreamPlan::try_build(
                         dev0,
                         dev1,
                         &gguf,
@@ -799,7 +824,7 @@ impl Model {
                             cpu_bytes_resident = plan.mapped_used_bytes();
                             n_gpu_tensors = gguf.tensors.len().saturating_sub(cpu_ple_count);
                             n_cpu_tensors = cpu_ple_count;
-                            dual_qwen4 = Some(plan);
+                            dual_stream = Some(plan);
                         }
                         Err(e) => {
                             eprintln!(
@@ -812,9 +837,9 @@ impl Model {
                     }
                 }
             }
-            if dual_qwen4.is_none() {
+            if dual_stream.is_none() {
                 if let Some(dev) = stream_dev0 {
-                    match RocmQwen4Plan::try_build(
+                    match GpuStreamPlan::try_build(
                         dev,
                         &gguf,
                         &cfg,
@@ -832,7 +857,7 @@ impl Model {
                             cpu_bytes_resident = plan.mapped_used_bytes;
                             n_gpu_tensors = gguf.tensors.len().saturating_sub(cpu_ple_count);
                             n_cpu_tensors = cpu_ple_count;
-                            rocm_qwen4 = Some(plan);
+                            gpu_stream = Some(plan);
                         }
                         Err(e) => {
                             eprintln!(
@@ -847,7 +872,7 @@ impl Model {
             }
         }
 
-        if rocm_qwen4.is_none() && dual_qwen4.is_none() {
+        if gpu_stream.is_none() && dual_stream.is_none() {
             let vram_budget = engine.total_gpu_vram_free(reserve);
 
             let mut names: Vec<(u8, usize, String)> = gguf
@@ -910,8 +935,8 @@ impl Model {
             gpu_bufs,
             f32_cache,
             ple_cache,
-            rocm_qwen4,
-            dual_qwen4,
+            gpu_stream,
+            dual_stream,
             dual_step_mu: std::sync::Mutex::new(()),
             gpu_bytes_uploaded,
             cpu_bytes_resident,
@@ -923,7 +948,7 @@ impl Model {
     pub fn new_kv_pool(&self) -> KvPool {
         let ctx = self.opts.n_ctx.min(self.cfg.context_length.max(self.opts.n_ctx));
         let total_layers = self.cfg.n_layers + self.cfg.n_nextn_layers;
-        let gpu_owns_kv = self.has_rocm_qwen4();
+        let gpu_owns_kv = self.has_gpu_stream();
         let mut specs = Vec::with_capacity(total_layers);
         for l in 0..total_layers {
             if self.cfg.arch.is_qwen4() {
@@ -1022,7 +1047,7 @@ impl Model {
     }
 
     pub fn multi_gpu_mode_tag(&self) -> &'static str {
-        if let Some(dual) = &self.dual_qwen4 {
+        if let Some(dual) = &self.dual_stream {
             dual.mode_tag()
         } else if self.engine.gpu_peer.is_some() {
             "hybrid_sharded2"
@@ -1031,16 +1056,16 @@ impl Model {
         }
     }
 
-    pub fn has_rocm_qwen4(&self) -> bool {
-        self.rocm_qwen4.is_some() || self.dual_qwen4.is_some()
+    pub fn has_gpu_stream(&self) -> bool {
+        self.gpu_stream.is_some() || self.dual_stream.is_some()
     }
 
-    pub fn rocm_qwen4_reset_prof(&self) {
-        if let Some(p) = &self.rocm_qwen4 { p.reset_profiler(); }
+    pub fn gpu_stream_reset_prof(&self) {
+        if let Some(p) = &self.gpu_stream { p.reset_profiler(); }
     }
 
-    pub fn rocm_qwen4_print_prof(&self, tag: &str) {
-        if let Some(p) = &self.rocm_qwen4 { p.print_profiler(tag); }
+    pub fn gpu_stream_print_prof(&self, tag: &str) {
+        if let Some(p) = &self.gpu_stream { p.print_profiler(tag); }
     }
 
     /// Gather Engram PLE embedding row (`[ple_n_heads * ple_head_dim]`) for the last token in `hist`.
@@ -1147,11 +1172,11 @@ impl Model {
     }
 
     pub fn sync_kv_pool_before_acquire(&self, pool: &mut KvPool) {
-        if let Some(dual) = &self.dual_qwen4 {
+        if let Some(dual) = &self.dual_stream {
             for (sid, cap) in dual.take_evicted_caps() {
                 pool.apply_token_cap(sid, cap);
             }
-        } else if let Some(plan) = &self.rocm_qwen4 {
+        } else if let Some(plan) = &self.gpu_stream {
             for (sid, cap) in plan.take_evicted_caps() {
                 pool.apply_token_cap(sid, cap);
             }
@@ -1159,30 +1184,30 @@ impl Model {
     }
 
     pub fn notify_slot_acquired(&self, slot_id: usize, reuse_n: usize) {
-        if let Some(dual) = &self.dual_qwen4 {
+        if let Some(dual) = &self.dual_stream {
             dual.on_slot_acquired(slot_id, reuse_n);
-        } else if let Some(plan) = &self.rocm_qwen4 {
+        } else if let Some(plan) = &self.gpu_stream {
             plan.on_slot_acquired(slot_id, reuse_n);
         }
     }
 
     pub fn notify_slot_released(&self, slot_id: usize) {
-        if let Some(dual) = &self.dual_qwen4 {
+        if let Some(dual) = &self.dual_stream {
             dual.on_slot_released(slot_id);
-        } else if let Some(plan) = &self.rocm_qwen4 {
+        } else if let Some(plan) = &self.gpu_stream {
             plan.on_slot_released(slot_id);
         }
     }
 
     pub fn sync_gpu_slot_after_acquire(&self, slot: &Slot, reuse_n: usize) {
-        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_qwen4, self.stream_gpu_pair()) {
+        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             if reuse_n == 0 {
                 dual.reset_slot_state(dev0, dev1, slot.id);
                 dual.on_slot_acquired(slot.id, 0);
             } else if slot.has_recurrent {
                 dual.restore_slot_recurrent_from_host(dev0, dev1, slot);
             }
-        } else if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
             if reuse_n == 0 {
                 plan.reset_slot_state(rocm, slot.id);
                 plan.on_slot_acquired(slot.id, 0);
@@ -1193,18 +1218,18 @@ impl Model {
     }
 
     pub fn save_slot_checkpoint_gpu(&self, slot: &mut Slot) {
-        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_qwen4, self.stream_gpu_pair()) {
+        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             dual.save_slot_recurrent_to_host(dev0, dev1, slot);
-        } else if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
             plan.save_slot_recurrent_to_host(rocm, slot);
         }
         slot.save_checkpoint();
     }
 
     pub fn save_prefill_checkpoint_from_mapped(&self, slot: &mut Slot) {
-        if let Some(dual) = &self.dual_qwen4 {
+        if let Some(dual) = &self.dual_stream {
             dual.take_prefill_snap_to_slot(slot);
-        } else if let Some(plan) = &self.rocm_qwen4 {
+        } else if let Some(plan) = &self.gpu_stream {
             plan.take_prefill_snap_to_slot(slot);
         }
     }
@@ -1235,20 +1260,20 @@ impl Model {
         if tokens.is_empty() {
             return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
         }
-        let has_dual = self.dual_qwen4.is_some() && self.stream_gpu_pair().is_some();
-        let has_single = self.rocm_qwen4.is_some() && self.stream_gpu().is_some();
+        let has_dual = self.dual_stream.is_some() && self.stream_gpu_pair().is_some();
+        let has_single = self.gpu_stream.is_some() && self.stream_gpu().is_some();
         if has_dual || has_single {
-            if let Some(dual) = &self.dual_qwen4 {
+            if let Some(dual) = &self.dual_stream {
                 dual.clear_prefill_snap(slot.id);
-            } else if let Some(plan) = &self.rocm_qwen4 {
+            } else if let Some(plan) = &self.gpu_stream {
                 plan.clear_prefill_snap(slot.id);
             }
             let d = self.cfg.n_embd;
             let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
             let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
-            let swa_lim = if let Some(dual) = &self.dual_qwen4 {
+            let swa_lim = if let Some(dual) = &self.dual_stream {
                 dual.min_swa_chunk_limit()
-            } else if let Some(plan) = &self.rocm_qwen4 {
+            } else if let Some(plan) = &self.gpu_stream {
                 plan.min_swa_chunk_limit()
             } else {
                 MAX_BATCH
@@ -1264,9 +1289,9 @@ impl Model {
             let mut offset = 0usize;
             while offset < tokens.len() && slot.n_past < slot.n_ctx {
                 if offset > 0 {
-                    if let Some(dual) = &self.dual_qwen4 {
+                    if let Some(dual) = &self.dual_stream {
                         dual.yield_to_decode_waiters();
-                    } else if let Some(plan) = &self.rocm_qwen4 {
+                    } else if let Some(plan) = &self.gpu_stream {
                         plan.yield_to_decode_waiters();
                     }
                 }
@@ -1362,7 +1387,7 @@ impl Model {
                 let t1 = std::time::Instant::now();
                 let trunk_ms: f64;
                 let mtp_kv_ms: f64;
-                let trunk_out = if let (Some(dual), Some((dev0, dev1))) = (&self.dual_qwen4, self.stream_gpu_pair()) {
+                let trunk_out = if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
                     let _dg = if snap0_b >= 0 {
                         Some(self.dual_step_mu.lock().unwrap())
                     } else {
@@ -1379,7 +1404,7 @@ impl Model {
                             drop(_dg);
                             slot.ple_token_hist.truncate(hist_base);
                             slot.tokens.truncate(tok_base);
-                            eprintln!("ferrum-dual-qwen4 prefill error: {}", e);
+                            eprintln!("ferrum-dual-stream prefill error: {}", e);
                             return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
                         }
                     };
@@ -1404,7 +1429,7 @@ impl Model {
                     }
                     mtp_kv_ms = t2.elapsed().as_secs_f64() * 1000.0;
                     out
-                } else if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
+                } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
                     let prefill_guard = plan.lock_prefill_chunk();
                     let res = prefill_guard.forward_trunk_batch(
                         rocm, &self.cfg, slot.id, pos0, chunk,
@@ -1417,7 +1442,7 @@ impl Model {
                             drop(prefill_guard);
                             slot.ple_token_hist.truncate(hist_base);
                             slot.tokens.truncate(tok_base);
-                            eprintln!("ferrum-rocm-qwen4 prefill error: {}", e);
+                            eprintln!("ferrum-gpu-stream prefill error: {}", e);
                             return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
                         }
                     };
@@ -1483,12 +1508,12 @@ impl Model {
         (argmax, Vec::new(), logits)
     }
 
-    /// True draft-then-verify batched MTP decode cycle on `RocmQwen4Plan`!
+    /// True draft-then-verify batched MTP decode cycle on `GpuStreamPlan`!
     /// Returns `(drafts_proposed, accepted_tokens)` where `accepted_tokens` has length `1..=1+n_draft`:
     /// - For greedy (`need_logits == false`): 20-byte on-GPU argmax fast path (zero logit D2H!).
     /// - Returns `Ok((draft_proposed, draft_accepted, emitted_ids))` where the caller should emit
     ///   all `emitted_ids` except keeping the last one as next cycle's `cur_tok` (or stop at EOS).
-    pub fn rocm_mtp_step(
+    pub fn gpu_mtp_step(
         &self,
         slot: &mut Slot,
         cur_tok: u32,
@@ -1497,14 +1522,14 @@ impl Model {
         let mut greedy = crate::sampler::SamplingParams::default();
         greedy.temperature = 0.0;
         let mut sampler = crate::sampler::Sampler::new(1);
-        self.rocm_mtp_step_with_sampler(slot, cur_tok, n_draft, &mut sampler, &[], &greedy)
+        self.gpu_mtp_step_with_sampler(slot, cur_tok, n_draft, &mut sampler, &[], &greedy)
     }
 
-    /// True draft-then-verify batched MTP decode cycle on `RocmQwen4Plan` supporting BOTH:
+    /// True draft-then-verify batched MTP decode cycle on `GpuStreamPlan` supporting BOTH:
     /// - greedy (`params.temperature <= 1e-5`): 12-byte on-GPU argmax fast path (zero logit D2H)
     /// - stochastic (`params.temperature > 1e-5`): exact lossless Leviathan et al. (2023)
     ///   speculative verification against the target `top_k`/`top_p`/`min_p`/`temp` distribution.
-    pub fn rocm_mtp_step_with_sampler(
+    pub fn gpu_mtp_step_with_sampler(
         &self,
         slot: &mut Slot,
         cur_tok: u32,
@@ -1513,10 +1538,10 @@ impl Model {
         history: &[u32],
         params: &crate::sampler::SamplingParams,
     ) -> Result<(usize, usize, Vec<u32>), String> {
-        let dual_ctx = self.dual_qwen4.as_ref().zip(self.stream_gpu_pair());
-        let single_ctx = self.rocm_qwen4.as_ref().zip(self.stream_gpu());
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
         if dual_ctx.is_none() && single_ctx.is_none() {
-            return Err("rocm_qwen4 unavailable".to_string());
+            return Err("gpu_stream unavailable".to_string());
         }
         let d = self.cfg.n_embd;
         let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
@@ -1666,7 +1691,7 @@ impl Model {
                 logit_mode, false, b_cnt >= 2, true,
             )
         } else {
-            Err("rocm_qwen4 unavailable".to_string())
+            Err("gpu_stream unavailable".to_string())
         };
         let trunk_out = match trunk_res {
             Ok(o) => o,
@@ -1848,7 +1873,7 @@ impl Model {
             return None;
         }
         if params.can_use_gpu_topk(MAX_GPU_TOPK) {
-            if let (Some(dual), Some((dev0, dev1))) = (&self.dual_qwen4, self.stream_gpu_pair()) {
+            if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
                 let d = self.cfg.n_embd;
                 let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
                 let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
@@ -1872,7 +1897,7 @@ impl Model {
                     slot.ple_token_hist.pop();
                     return None;
                 }
-            } else if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
+            } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
                 let d = self.cfg.n_embd;
                 let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
                 let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
@@ -1907,7 +1932,7 @@ impl Model {
     /// Evaluate a single token at `pos` inside `slot`, returning logits `[vocab_size]`.
     pub fn forward_token(&self, slot: &mut Slot, token: u32, pos: usize) -> Vec<f32> {
         let c = &self.cfg;
-        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_qwen4, self.stream_gpu_pair()) {
+        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             let d = c.n_embd;
             let ple_in_dim = c.ple_n_heads * c.ple_head_dim;
             let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
@@ -1926,7 +1951,7 @@ impl Model {
                 Err(_) => vec![0.0f32; c.vocab_size],
             };
         }
-        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
+        if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
             let d = c.n_embd;
             let ple_in_dim = c.ple_n_heads * c.ple_head_dim;
             let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
@@ -1948,6 +1973,11 @@ impl Model {
         let mut x = vec![0.0f32; c.n_embd];
         self.embed_row(token, &mut x);
         slot.ple_token_hist.push(token);
+        if c.embd_norm {
+            let mut xn = vec![0.0f32; c.n_embd];
+            rms_norm_unit(&x, c.rms_eps, &mut xn);
+            x = xn;
+        }
 
         if c.arch.is_qwen4() {
             self.forward_qwen4(slot, &mut x, pos)
@@ -1958,7 +1988,7 @@ impl Model {
 
     /// Evaluate a single token at `pos` and return greedy `argmax` token id (fast path).
     pub fn eval_single_argmax(&self, slot: &mut Slot, token: u32) -> (Option<u32>, Vec<f32>) {
-        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_qwen4, self.stream_gpu_pair()) {
+        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             let pos = slot.n_past;
             if pos >= slot.n_ctx {
                 return (None, Vec::new());
@@ -1988,7 +2018,7 @@ impl Model {
                 }
             };
         }
-        if let (Some(plan), Some(rocm)) = (&self.rocm_qwen4, self.stream_gpu()) {
+        if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
             let pos = slot.n_past;
             if pos >= slot.n_ctx {
                 return (None, Vec::new());
@@ -2094,18 +2124,28 @@ impl Model {
                     }
                 }
                 if c.layer_uses_rope(l) {
+                    let fb = c.layer_rope_freq_base(l);
                     if c.rope_is_norm {
-                        apply_rope_norm(&mut q, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
-                        apply_rope_norm(&mut k, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
+                        apply_rope_norm(&mut q, c.head_dim, c.rope_dim, pos, fb);
+                        apply_rope_norm(&mut k, c.head_dim, c.rope_dim, pos, fb);
                     } else {
-                        apply_rope_neox(&mut q, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
-                        apply_rope_neox(&mut k, c.head_dim, c.rope_dim, pos, c.rope_freq_base);
+                        apply_rope_neox(&mut q, c.head_dim, c.rope_dim, pos, fb);
+                        apply_rope_neox(&mut k, c.head_dim, c.rope_dim, pos, fb);
                     }
                 }
 
                 let kv = &mut slot.layers[l];
                 kv.write_pos(pos, &k, &v);
                 self.attend_gqa(&q, kv, pos, c.n_heads, c.n_kv_heads, c.head_dim, &mut attn_out);
+
+                if self.tinfo(&format!("{}.attn_gate.weight", pre)).is_some() {
+                    let mut gate = vec![0.0f32; attn_out.len()];
+                    if self.linear(&format!("{}.attn_gate.weight", pre), &xn, &mut gate) {
+                        for (a, &gv) in attn_out.iter_mut().zip(gate.iter()) {
+                            *a *= sigmoid(gv);
+                        }
+                    }
+                }
 
                 proj.fill(0.0);
                 if !self.linear(&format!("{}.attn_output.weight", pre), &attn_out, &mut proj) {
@@ -2125,7 +2165,7 @@ impl Model {
                     });
                 if let Some(paw) = post_attn_w {
                     let mut p_norm = vec![0.0f32; c.n_embd];
-                    rms_norm(&proj, paw, c.rms_eps, &mut p_norm);
+                    rms_norm(&proj, paw, c.post_norm_eps, &mut p_norm);
                     for (xi, &pi) in x.iter_mut().zip(p_norm.iter()) {
                         *xi += pi;
                     }
@@ -2155,7 +2195,7 @@ impl Model {
                 .or_else(|| self.f32_vec(&format!("{}.post_ffw_norm.weight", pre)))
             {
                 let mut p_norm = vec![0.0f32; c.n_embd];
-                rms_norm(&proj, fpw, c.rms_eps, &mut p_norm);
+                rms_norm(&proj, fpw, c.post_norm_eps, &mut p_norm);
                 for (xi, &pi) in x.iter_mut().zip(p_norm.iter()) {
                     *xi += pi;
                 }
@@ -3069,6 +3109,18 @@ impl Model {
         if !self.linear("output.weight", xn, &mut logits) {
             self.linear("token_embd.weight", xn, &mut logits);
         }
+        let scale = self.cfg.logit_scale;
+        let cap = self.cfg.final_logit_softcap;
+        if (scale - 1.0).abs() > 1e-7 || cap > 0.0 {
+            let inv_cap = if cap > 0.0 { 1.0 / cap } else { 0.0 };
+            for v in &mut logits {
+                let mut x = *v * scale;
+                if cap > 0.0 {
+                    x = cap * (x * inv_cap).tanh();
+                }
+                *v = x;
+            }
+        }
         logits
     }
 
@@ -3086,7 +3138,7 @@ impl Model {
     /// GPU-batched lossless Prompt-Lookup N-gram speculative decode cycle (`b_cnt = 1..=MAX_LOGIT_B`).
     /// Accelerates `muse-glimmer` (and any non-MTP stream model) with zero draft-model VRAM overhead
     /// and exact greedy / Leviathan Top-K / full-vocab verification!
-    pub fn rocm_ngram_step_with_sampler(
+    pub fn gpu_ngram_step_with_sampler(
         &self,
         slot: &mut Slot,
         cur_tok: u32,
@@ -3095,8 +3147,8 @@ impl Model {
         history: &[u32],
         params: &crate::sampler::SamplingParams,
     ) -> Result<(usize, usize, Vec<u32>), String> {
-        let dual_ctx = self.dual_qwen4.as_ref().zip(self.stream_gpu_pair());
-        let single_ctx = self.rocm_qwen4.as_ref().zip(self.stream_gpu());
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
         if dual_ctx.is_none() && single_ctx.is_none() {
             return Err("stream engine unavailable".to_string());
         }
@@ -3766,7 +3818,7 @@ pub mod tests {
         let diff_long = l_q21.iter().zip(l_d21.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(diff_long > 1e-5, "above idx_top_k QSA sparse top-2 blocks must differ from dense: diff={}", diff_long);
 
-        // If ROCm GPU is present on this machine, verify RocmQwen4Plan paged KV + QSA + Top-K parity!
+        // If ROCm GPU is present on this machine, verify GpuStreamPlan paged KV + QSA + Top-K parity!
         let eng_rocm = HybridEngine::init(BackendChoice::Rocm, None, 2, None);
         if eng_rocm.gpu.is_some() {
             let mut opts = LoadOptions::default();
@@ -3774,9 +3826,9 @@ pub mod tests {
             opts.unified_kv = true;
             opts.n_ctx = 512;
             let m_gpu = Model::load(&p_qsa, eng_rocm, opts, None).unwrap();
-            assert!(m_gpu.has_rocm_qwen4());
+            assert!(m_gpu.has_gpu_stream());
             let mut pool_g = m_gpu.new_kv_pool();
-            // Verify CPU KvVec was NOT allocated when rocm_qwen4 owns KV!
+            // Verify CPU KvVec was NOT allocated when gpu_stream owns KV!
             assert_eq!(pool_g.slots[0].layers[0].kv_dim, 0);
             let (sg, r0, _) = pool_g.acquire_slot(&seq).unwrap();
             m_gpu.notify_slot_acquired(sg, r0);

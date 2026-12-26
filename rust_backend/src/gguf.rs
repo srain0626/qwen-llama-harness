@@ -107,6 +107,10 @@ impl GgufValue {
                     Self::I32(v) => Some(*v != 0),
                     Self::U8(v) => Some(*v != 0),
                     Self::I8(v) => Some(*v != 0),
+                    Self::U16(v) => Some(*v != 0),
+                    Self::I16(v) => Some(*v != 0),
+                    Self::U64(v) => Some(*v != 0),
+                    Self::I64(v) => Some(*v != 0),
                     _ => None,
                 })
                 .collect(),

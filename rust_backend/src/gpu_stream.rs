@@ -1,19 +1,17 @@
-//! 100% GPU-resident single-stream ROCm/HIP engine for `qwen4exp` (`Qwen4-35B-A3B`).
+//! Shared 100% GPU-resident single- & dual-GPU stream engine for `qwen4exp` (`Qwen4-35B-A3B`)
+//! and `muse-glimmer` (`Muse-Glimmer-1.5-30B`).
 //!
-//! Zero external crates: freestanding headerless HIP C++17 kernels JIT-compiled via
-//! `hiprtc` (cached as `.hsaco`), using:
-//! - Hardware `sudot4` (`__builtin_amdgcn_sudot4`) on RDNA3/4 (`gfx11*`/`gfx12*`)
-//!   with portable 4-byte shift-multiply `dp4a` fallback
-//! - On-GPU `Q8_1` activation quantization + `uint2` coalesced loads (`rd_u32_align2`
-//!   for 2-byte-aligned `Q8_0`/`Q6_K`)
-//! - Dedicated VRAM for dense/output/PLE/head MoE layers + zero-copy pinned
-//!   `HIP_HOST_MALLOC_MAPPED` host memory for overflow MoE experts so ALL 40 trunk
-//!   layers + `blk.40` MTP execute inside one uninterrupted HIP stream (1 sync/cycle!)
-//! - Fused GPU MoE (`topk_softmax` -> `gate_up_swiglu` -> `q8_1` -> `down` -> `combine_shexp`)
-//! - Register-resident VGPR Gated DeltaNet (`float4` per lane, 1 wave/row)
-//! - GPU `Q8_0`/`F16` KV cache + split-K online-softmax Flash-Decoding
-//! - On-GPU rollback snapshots (`snap_0`, `snap_1`) for batched MTP verification (`B=2..3`)
-//! - Optional `FERRUM_PROFILE=1` stage timer via `hipEventElapsedTime`
+//! Zero external crates: freestanding headerless CUDA/HIP C++17 kernels JIT-compiled via
+//! `nvrtc` / `hiprtc` (cached as `.cubin` / `.hsaco`), using:
+//! - Hardware `dp4a` (CUDA) / `sudot4` (`__builtin_amdgcn_sudot4`, RDNA3/4)
+//!   with portable 4-byte shift-multiply fallback
+//! - On-GPU `Q8_1` activation quantization, LDS-cached `Q4_K`/`Q6_K` decode kernels,
+//!   fused `Q4_K` gate+up+SwiGLU, and `uint2` coalesced loads
+//! - Dedicated VRAM for priority tiers + zero-copy pinned mapped host memory for overflow
+//! - Compact GPU Ring-Buffer SWA KV + Paged KV + split-K online-softmax Flash-Decoding
+//! - `TP=2` (with `EP=2` fallback) and `PP=2` homogeneous dual-GPU sharding
+//! - On-GPU rollback snapshots for batched MTP (`qwen4exp`) and N-gram (`muse-glimmer`) speculative decoding
+//! - Optional `FERRUM_PROFILE=1` stage timer via device events
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,12 +82,14 @@ pub trait StreamGpuDevice: Send + Sync {
     ) -> i32;
     fn raw_event_create(&self) -> Option<*mut core::ffi::c_void>;
     fn raw_event_record(&self, ev: *mut core::ffi::c_void);
+    fn raw_event_sync(&self, ev: *mut core::ffi::c_void);
     fn raw_event_elapsed_ms(&self, start: *mut core::ffi::c_void, end: *mut core::ffi::c_void) -> f32;
     fn raw_event_destroy(&self, ev: *mut core::ffi::c_void);
 }
 
 pub const MAX_BATCH: usize = 256;
 pub const MAX_LOGIT_B: usize = 4;
+const IN_RING_SLOTS: usize = 4;
 pub const MAX_SPLIT_K: usize = 16;
 pub const PREFILL_SPLIT_K: usize = 4;
 pub const KV_PAGE_SIZE: usize = 256;
@@ -112,14 +112,18 @@ pub struct TrunkBatchOut {
     pub logits: Vec<f32>,
 }
 
-const HIP_QWEN4_SRC: &str = r#"
+const GPU_STREAM_SRC: &str = r#"
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 typedef signed char int8_t;
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+#ifdef __SIZE_TYPE__
+typedef __SIZE_TYPE__ size_t;
+#else
 typedef unsigned long long size_t;
+#endif
 #define FERRUM_ALIGN(n) __align__(n)
 #define FERRUM_SHFL_DOWN(v, off) __shfl_down_sync(0xffffffffu, (v), (off))
 #define FERRUM_SHFL_XOR(v, off)  __shfl_xor_sync(0xffffffffu, (v), (off))
@@ -552,6 +556,122 @@ DEFINE_GEMM_SB256_B8(q4_gemm_q4_k_b8,   144, dot_q4_k_one)
 DEFINE_GEMM_SB256_B8(q4_gemm_q5_k_b8,   176, dot_q5_k_one)
 DEFINE_GEMM_SB256_B8(q4_gemm_q6_k_b8,   210, dot_q6_k_one)
 DEFINE_GEMM_SB256_B8(q4_gemm_iq4_xs_b8, 136, dot_iq4_xs_one)
+
+// Decode-optimized LDS-cached Q4_K GEMV (`b_cnt == 1`, `cols <= 10240`, `rows >= 512`):
+// Loads `nb32` Q8_1 input blocks ONCE per 8 output rows into 12.5 KB shared memory.
+extern "C" __global__ void q4_gemm_q4_k_b1_lds(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    (void)b_cnt;
+    __shared__ block_q8_1 sxq[320];
+    int nb32 = cols / 32;
+    int* dst_i = (int*)sxq;
+    const int* src_i = (const int*)xq;
+    for (int i = threadIdx.x; i < nb32 * 10; i += blockDim.x) dst_i[i] = src_i[i];
+    __syncthreads();
+
+    int r = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
+    if (r >= rows) return;
+    int lane = threadIdx.x & 31;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    const uint8_t* row = w + (size_t)r * nb256 * 144;
+    float s = 0.0f;
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
+        s += dot_q4_k_one(row + bi * 144, sub, sxq + bi * 8);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[r] = s;
+}
+
+// High-occupancy 4-warp/row Q4_K GEMM for small-row matrices (`attn_k`/`attn_v`: 128..256 rows).
+extern "C" __global__ void q4_gemm_q4_k_row1(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    int r = (int)blockIdx.x;
+    int b0 = (int)blockIdx.y * 4;
+    if (r >= rows || b0 >= b_cnt) return;
+    int bn = b_cnt - b0; if (bn > 4) bn = 4;
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    int nb32 = cols / 32;
+    const uint8_t* row = w + (size_t)r * nb256 * 144;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int bi = wid * 2 + (lane >> 4); bi < nb256; bi += 8) {
+        const uint8_t* blk = row + bi * 144;
+        s0 += dot_q4_k_one(blk, sub, xq + (size_t)(b0 + 0) * nb32 + bi * 8);
+        if (bn > 1) s1 += dot_q4_k_one(blk, sub, xq + (size_t)(b0 + 1) * nb32 + bi * 8);
+        if (bn > 2) s2 += dot_q4_k_one(blk, sub, xq + (size_t)(b0 + 2) * nb32 + bi * 8);
+        if (bn > 3) s3 += dot_q4_k_one(blk, sub, xq + (size_t)(b0 + 3) * nb32 + bi * 8);
+    }
+    __shared__ float sm[4][4];
+    s0 = warp_sum(s0); if (lane == 0) sm[0][wid] = s0;
+    if (bn > 1) { s1 = warp_sum(s1); if (lane == 0) sm[1][wid] = s1; }
+    if (bn > 2) { s2 = warp_sum(s2); if (lane == 0) sm[2][wid] = s2; }
+    if (bn > 3) { s3 = warp_sum(s3); if (lane == 0) sm[3][wid] = s3; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        y[(size_t)(b0 + 0) * out_stride + r] = sm[0][0] + sm[0][1] + sm[0][2] + sm[0][3];
+        if (bn > 1) y[(size_t)(b0 + 1) * out_stride + r] = sm[1][0] + sm[1][1] + sm[1][2] + sm[1][3];
+        if (bn > 2) y[(size_t)(b0 + 2) * out_stride + r] = sm[2][0] + sm[2][1] + sm[2][2] + sm[2][3];
+        if (bn > 3) y[(size_t)(b0 + 3) * out_stride + r] = sm[3][0] + sm[3][1] + sm[3][2] + sm[3][3];
+    }
+}
+
+// Fused dense Q4_K FFN gate+up+SwiGLU for decode (`b_cnt == 1`, `cols <= 10240`):
+// Loads `block_in_q` ONCE into LDS and eliminates intermediate global `sh_g`/`sh_u` writes!
+extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b1_lds(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    int cols, int ff
+) {
+    __shared__ block_q8_1 sxq[320];
+    int nb32 = cols / 32;
+    int* dst_i = (int*)sxq;
+    const int* src_i = (const int*)xq;
+    for (int i = threadIdx.x; i < nb32 * 10; i += blockDim.x) dst_i[i] = src_i[i];
+    __syncthreads();
+
+    int r = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
+    if (r >= ff) return;
+    int lane = threadIdx.x & 31;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    const uint8_t* rg = wg + (size_t)r * nb256 * 144;
+    const uint8_t* ru = wu + (size_t)r * nb256 * 144;
+    float sg = 0.0f, su = 0.0f;
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
+        const block_q8_1* xsb = sxq + bi * 8;
+        sg += dot_q4_k_one(rg + bi * 144, sub, xsb);
+        su += dot_q4_k_one(ru + bi * 144, sub, xsb);
+    }
+    sg = warp_sum(sg);
+    su = warp_sum(su);
+    if (lane == 0) h_out[r] = silu_f(sg) * su;
+}
+
+extern "C" __global__ void logit_scale_softcap_k(
+    float* __restrict__ logits,
+    int n, float scale, float softcap
+) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float v = logits[i] * scale;
+    if (softcap > 0.0f) {
+        v = softcap * tanhf(v / softcap);
+    }
+    logits[i] = v;
+}
 
 // Dedicated LDS-cached LM head for Q6_K (`output.weight`: cols=2048 -> 64 blocks * 4 tokens = 10 KB LDS!)
 extern "C" __global__ void q4_lm_head_q6_k_lds(
@@ -1898,7 +2018,7 @@ extern "C" __global__ void qkv_prep_std_kv_k(
                 sbuf[i] = sbuf[i] * inv * q_norm_w[i];
             }
         }
-        __syncwarp();
+        __syncthreads();
         int half = rope_dim / 2;
         if (rope_mode == 1) {
             for (int i = lane; i < half; i += 32) {
@@ -1921,7 +2041,7 @@ extern "C" __global__ void qkv_prep_std_kv_k(
                 sbuf[2 * i + 1] = x0 * sn + x1 * cs;
             }
         }
-        __syncwarp();
+        __syncthreads();
         for (int i = lane; i < hd; i += 32) qo[i] = sbuf[i];
     } else if (h < n_heads + n_kv_heads) {
         int kvh = h - n_heads;
@@ -1940,7 +2060,7 @@ extern "C" __global__ void qkv_prep_std_kv_k(
                 sbuf[i] = sbuf[i] * inv * k_norm_w[i];
             }
         }
-        __syncwarp();
+        __syncthreads();
         int half = rope_dim / 2;
         if (rope_mode == 1) {
             for (int i = lane; i < half; i += 32) {
@@ -1963,7 +2083,7 @@ extern "C" __global__ void qkv_prep_std_kv_k(
                 sbuf[2 * i + 1] = x0 * sn + x1 * cs;
             }
         }
-        __syncwarp();
+        __syncthreads();
         if (kv_is_q8) {
             int nb_h = hd / 32;
             size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
@@ -3171,7 +3291,11 @@ struct Kernels {
     gemm_iq4_xs: *mut core::ffi::c_void,
     gemm_iq4_xs_b8: *mut core::ffi::c_void,
     gemm_q4_k: *mut core::ffi::c_void,
+    gemm_q4_k_b1_lds: *mut core::ffi::c_void,
+    gemm_q4_k_row1: *mut core::ffi::c_void,
     gemm_q4_k_b8: *mut core::ffi::c_void,
+    ffn_gu_swiglu_q4_k_b1_lds: *mut core::ffi::c_void,
+    logit_scale_softcap: *mut core::ffi::c_void,
     gemm_q5_k: *mut core::ffi::c_void,
     gemm_q5_k_b8: *mut core::ffi::c_void,
     gemm_q6_k: *mut core::ffi::c_void,
@@ -3244,8 +3368,10 @@ unsafe impl Sync for Kernels {}
 struct ScratchBufs {
     emb: *mut core::ffi::c_void,
     emb_host: *mut core::ffi::c_void,
+    emb_slot_bytes: usize,
     ple_emb_host: *mut core::ffi::c_void,
     ple_emb_mapped_dev: *mut core::ffi::c_void,
+    ple_slot_bytes: usize,
     res_hc: *mut core::ffi::c_void,
     xn: *mut core::ffi::c_void,
     xq: *mut core::ffi::c_void,
@@ -3363,7 +3489,7 @@ enum ShardSpec {
     },
 }
 
-pub struct RocmQwen4Plan {
+pub struct GpuStreamPlan {
     module: *mut core::ffi::c_void,
     k: Kernels,
     weights: HashMap<String, GpuWeight>,
@@ -3378,6 +3504,8 @@ pub struct RocmQwen4Plan {
     sc: ScratchBufs,
     ev_a: Option<*mut core::ffi::c_void>,
     ev_b: Option<*mut core::ffi::c_void>,
+    ev_in_done: [*mut core::ffi::c_void; IN_RING_SLOTS],
+    in_ring_seq: AtomicUsize,
     kv_is_q8: bool,
     slot_ctx: usize,
     hc_dim: usize,
@@ -3397,19 +3525,19 @@ pub struct RocmQwen4Plan {
 }
 
 pub struct DecodeStepGuard<'a> {
-    plan: &'a RocmQwen4Plan,
+    plan: &'a GpuStreamPlan,
     _guard: MutexGuard<'a, ()>,
 }
 
 pub struct PrefillChunkGuard<'a> {
-    plan: &'a RocmQwen4Plan,
+    plan: &'a GpuStreamPlan,
     _guard: MutexGuard<'a, ()>,
 }
 
-unsafe impl Send for RocmQwen4Plan {}
-unsafe impl Sync for RocmQwen4Plan {}
+unsafe impl Send for GpuStreamPlan {}
+unsafe impl Sync for GpuStreamPlan {}
 
-impl RocmQwen4Plan {
+impl GpuStreamPlan {
     #[allow(clippy::too_many_arguments)]
     pub fn try_build(
         rocm: &dyn StreamGpuDevice,
@@ -3476,7 +3604,7 @@ impl RocmQwen4Plan {
             }
         };
         let cfg = &lcfg_owned;
-        let module = rocm.compile_module_from_src(HIP_QWEN4_SRC, "ferrum_qwen4")?;
+        let module = rocm.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream")?;
         let get_k = |nm: &str| rocm.module_get_fn(module, nm);
         let k = Kernels {
             quantize_q8_1: get_k("quantize_q8_1")?,
@@ -3485,7 +3613,11 @@ impl RocmQwen4Plan {
             gemm_iq4_xs: get_k("q4_gemm_iq4_xs")?,
             gemm_iq4_xs_b8: get_k("q4_gemm_iq4_xs_b8")?,
             gemm_q4_k: get_k("q4_gemm_q4_k")?,
+            gemm_q4_k_b1_lds: get_k("q4_gemm_q4_k_b1_lds")?,
+            gemm_q4_k_row1: get_k("q4_gemm_q4_k_row1")?,
             gemm_q4_k_b8: get_k("q4_gemm_q4_k_b8")?,
+            ffn_gu_swiglu_q4_k_b1_lds: get_k("q4_ffn_gate_up_swiglu_q4_k_b1_lds")?,
+            logit_scale_softcap: get_k("logit_scale_softcap_k")?,
             gemm_q5_k: get_k("q4_gemm_q5_k")?,
             gemm_q5_k_b8: get_k("q4_gemm_q5_k_b8")?,
             gemm_q6_k: get_k("q4_gemm_q6_k")?,
@@ -3814,8 +3946,10 @@ impl RocmQwen4Plan {
         let q_arena = alloc_dev_tracked(q_arena_bytes)?;
         let at = |base: *mut core::ffi::c_void, off: usize| unsafe { (base as *mut u8).add(off) as *mut core::ffi::c_void };
 
-        let (emb_host, _emb_mapped_dev) = alloc_mapped_tracked(mb * d * 4)?;
-        let (ple_emb_host, ple_emb_mapped_dev) = alloc_mapped_tracked(mb * ple_in_dim.max(16) * 4)?;
+        let emb_slot_bytes = align256(mb * d * 4);
+        let ple_slot_bytes = align256(mb * ple_in_dim.max(16) * 4);
+        let (emb_host, _emb_mapped_dev) = alloc_mapped_tracked(IN_RING_SLOTS * emb_slot_bytes)?;
+        let (ple_emb_host, ple_emb_mapped_dev) = alloc_mapped_tracked(IN_RING_SLOTS * ple_slot_bytes)?;
         let (logits_host, _) = alloc_mapped_tracked(MAX_LOGIT_B * cfg.vocab_size * 4)?;
         let (argmax_out_host, argmax_out_dev) = alloc_mapped_tracked(mb * 4)?;
         let (topk_out_host, topk_out_dev) = alloc_mapped_tracked(MAX_LOGIT_B * MAX_GPU_TOPK * std::mem::size_of::<TopKPair>())?;
@@ -3823,7 +3957,9 @@ impl RocmQwen4Plan {
         let sc = ScratchBufs {
             emb: alloc_f(mb * d)?,
             emb_host,
+            emb_slot_bytes,
             ple_emb_host, ple_emb_mapped_dev,
+            ple_slot_bytes,
             res_hc: alloc_f(mb * hc_dim)?,
             xn: at(arena, 0),
             xq: alloc_dev_tracked(max_q8_blocks * q8_blk_bytes)?,
@@ -3930,7 +4066,7 @@ impl RocmQwen4Plan {
         let mut names: Vec<(u8, usize, String)> = gguf
             .tensors
             .keys()
-            .filter(|nm| !nm.contains("per_layer_token_embd") && tensor_needed_for_shard(nm, full_cfg.n_layers, shard, tied_output))
+            .filter(|nm| !nm.contains("per_layer_token_embd") && tensor_needed_for_shard(nm, full_cfg.n_layers, full_cfg.n_nextn_layers, shard, tied_output))
             .map(|nm| (crate::model::priority_tier_with_tied(nm, tied_output), crate::model::layer_index_of(nm), nm.clone()))
             .collect();
         names.sort();
@@ -3984,6 +4120,12 @@ impl RocmQwen4Plan {
 
         let ev_a = rocm.raw_event_create();
         let ev_b = rocm.raw_event_create();
+        let ev_in_done = [
+            rocm.raw_event_create_fast().unwrap_or(std::ptr::null_mut()),
+            rocm.raw_event_create_fast().unwrap_or(std::ptr::null_mut()),
+            rocm.raw_event_create_fast().unwrap_or(std::ptr::null_mut()),
+            rocm.raw_event_create_fast().unwrap_or(std::ptr::null_mut()),
+        ];
         let qsa_layers = shared_layers.iter().filter(|lp| lp.qsa_kpool > 0).count();
         let mtp_p_min = std::env::var("FERRUM_MTP_PMIN")
             .ok()
@@ -3996,7 +4138,7 @@ impl RocmQwen4Plan {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.45);
         eprintln!(
-            "ferrum-{}-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, reserve_mib={:.1}, ext_wddm_mib={:.1}, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
+            "ferrum-{}-stream: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, reserve_mib={:.1}, ext_wddm_mib={:.1}, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
             rocm.backend_tag(),
             vram_used_bytes as f64 / (1024.0 * 1024.0),
             mapped_used_bytes as f64 / (1024.0 * 1024.0),
@@ -4015,7 +4157,9 @@ impl RocmQwen4Plan {
             page_alloc: Mutex::new(PageAllocState::new(ns, total_pages, max_pages_per_slot)),
             snap_bufs, snap_prefill_host,
             prefill_snap: Mutex::new(None),
-            snap_total_bytes: shared_snap_total, sc, ev_a, ev_b, kv_is_q8,
+            snap_total_bytes: shared_snap_total, sc, ev_a, ev_b, ev_in_done,
+            in_ring_seq: AtomicUsize::new(0),
+            kv_is_q8,
             slot_ctx, hc_dim, mtp_p_min, mtp_d2_margin,
             local_cfg: lcfg_owned,
             layer_start,
@@ -4105,6 +4249,51 @@ impl RocmQwen4Plan {
             let _ = rocm.raw_h2d_async(sl.pt_dev, sl.pt_host, pages.len() * 4);
         }
         Ok(())
+    }
+
+    unsafe fn stage_chunk_inputs(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        b_cnt: usize,
+        d: usize,
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+    ) -> (usize, *mut core::ffi::c_void) {
+        let rslot = self.in_ring_seq.fetch_add(1, Ordering::Relaxed) % IN_RING_SLOTS;
+        let ev = self.ev_in_done[rslot];
+        if !ev.is_null() {
+            dev.raw_event_sync(ev);
+        } else {
+            let _ = dev.raw_stream_sync();
+        }
+        let emb_dst_host = (self.sc.emb_host as *mut u8).add(rslot * self.sc.emb_slot_bytes);
+        let ple_dst_host = (self.sc.ple_emb_host as *mut u8).add(rslot * self.sc.ple_slot_bytes);
+        let ple_dst_dev = (self.sc.ple_emb_mapped_dev as *mut u8).add(rslot * self.sc.ple_slot_bytes) as *mut core::ffi::c_void;
+        if !emb_batch.is_empty() {
+            let n_el = (b_cnt * d).min(emb_batch.len());
+            std::ptr::copy_nonoverlapping(emb_batch.as_ptr(), emb_dst_host as *mut f32, n_el);
+        }
+        if !ple_batch.is_empty() {
+            std::ptr::copy_nonoverlapping(ple_batch.as_ptr(), ple_dst_host as *mut f32, ple_batch.len());
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if !emb_batch.is_empty() {
+            let n_el = (b_cnt * d).min(emb_batch.len());
+            let _ = dev.raw_h2d_async(self.sc.emb, emb_dst_host as *const _, n_el * 4);
+        }
+        if ple_batch.is_empty() && !ev.is_null() {
+            dev.raw_event_record(ev);
+        }
+        (rslot, ple_dst_dev)
+    }
+
+    unsafe fn finish_chunk_inputs(&self, dev: &dyn StreamGpuDevice, rslot: usize, ple_used: bool) {
+        if ple_used {
+            let ev = self.ev_in_done[rslot];
+            if !ev.is_null() {
+                dev.raw_event_record(ev);
+            }
+        }
     }
 
     pub fn reset_slot_state(&self, rocm: &dyn StreamGpuDevice, sid: usize) {
@@ -4347,8 +4536,15 @@ impl RocmQwen4Plan {
                 else { (self.k.gemm_iq4_xs, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32) }
             }
             GgmlType::Q4K => {
-                if use_b8 { (self.k.gemm_q4_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32) }
-                else { (self.k.gemm_q4_k, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32) }
+                if b_cnt == 1 && w.cols <= 10240 && w.cols % 256 == 0 && w.rows >= 512 {
+                    (self.k.gemm_q4_k_b1_lds, true, ((w.rows + 7) / 8) as u32, 1u32, 256u32)
+                } else if !use_b8 && w.rows < 512 && w.cols >= 512 && w.cols % 256 == 0 {
+                    (self.k.gemm_q4_k_row1, true, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                } else if use_b8 {
+                    (self.k.gemm_q4_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                } else {
+                    (self.k.gemm_q4_k, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                }
             }
             GgmlType::Q5K => {
                 if use_b8 { (self.k.gemm_q5_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32) }
@@ -4610,7 +4806,7 @@ impl RocmQwen4Plan {
             let mut nkv = cfg.n_kv_heads as i32;
             let mut hd = cfg.head_dim as i32;
             let mut rd = cfg.rope_dim as i32;
-            let mut fb = cfg.rope_freq_base;
+            let mut fb = cfg.layer_rope_freq_base(layer_idx);
             let mut ep = cfg.rms_eps;
             let mut p0 = pos0 as i32;
             let mut bc = b_cnt as i32;
@@ -4932,6 +5128,13 @@ impl RocmQwen4Plan {
         self.launch_gemm(rocm, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, b_cnt, kv_dim);
         self.launch_gemm(rocm, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, b_cnt, kv_dim);
 
+        let gate_ptr = if let Some(&wg) = self.weights.get(&format!("{}.attn_gate.weight", pre)) {
+            self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.fa_gate, b_cnt, q_dim);
+            self.sc.fa_gate
+        } else {
+            std::ptr::null_mut()
+        };
+
         let qb = self.weights.get(&format!("{}.attn_q.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let kb = self.weights.get(&format!("{}.attn_k.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let vb = self.weights.get(&format!("{}.attn_v.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
@@ -4963,7 +5166,7 @@ impl RocmQwen4Plan {
             let mut nkv = cfg.n_kv_heads as i32;
             let mut hd = cfg.head_dim as i32;
             let mut rd = cfg.rope_dim as i32;
-            let mut fb = cfg.rope_freq_base;
+            let mut fb = cfg.layer_rope_freq_base(layer_idx);
             let mut ep = cfg.rms_eps;
             let mut p0 = pos0 as i32;
             let mut bc = b_cnt as i32;
@@ -5007,7 +5210,7 @@ impl RocmQwen4Plan {
             let mut qp = self.sc.fa_q;
             let mut kc = slp.k_pool_ptr;
             let mut vc = slp.v_pool_ptr;
-            let mut gp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut gp: *mut core::ffi::c_void = gate_ptr;
             let mut ptp = pt_dev;
             let mut spp: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut slen: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -5052,7 +5255,7 @@ impl RocmQwen4Plan {
             let mut pm = self.sc.fa_pm;
             let mut pl = self.sc.fa_pl;
             let mut pa = self.sc.fa_pa;
-            let mut gp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut gp: *mut core::ffi::c_void = gate_ptr;
             let mut od = self.sc.fa_out;
             let mut nh = cfg.n_heads as i32;
             let mut hd = cfg.head_dim as i32;
@@ -5086,7 +5289,7 @@ impl RocmQwen4Plan {
         let mut pp = self.sc.block_out;
         let mut wp = paw;
         let mut di = cfg.n_embd as i32;
-        let mut ep = cfg.rms_eps;
+        let mut ep = cfg.post_norm_eps;
         let mut bc = b_cnt as i32;
         let mut ps: [*mut core::ffi::c_void; 6] = [
             &mut rp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
@@ -5113,6 +5316,40 @@ impl RocmQwen4Plan {
             self.weights.get(&format!("{}.ffn_up.weight", pre)),
         ) {
             let ff = wg.rows;
+            if b_cnt == 1
+                && wg.qtype == GgmlType::Q4K
+                && wu.qtype == GgmlType::Q4K
+                && wg.cols == wu.cols
+                && wg.cols <= 10240
+                && wg.cols % 256 == 0
+                && ff >= 256
+            {
+                let mut wgp = wg.ptr;
+                let mut wup = wu.ptr;
+                let mut xp = self.sc.block_in_q;
+                let mut hp = self.sc.sh_h;
+                let mut ci = wg.cols as i32;
+                let mut ffi = ff as i32;
+                let mut ps: [*mut core::ffi::c_void; 6] = [
+                    &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                    &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                    &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(
+                    self.k.ffn_gu_swiglu_q4_k_b1_lds,
+                    ((ff + 7) / 8) as u32,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    &mut ps,
+                );
+                self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, ff);
+                self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, 1, cfg.n_embd);
+                return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
+            }
             self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, ff);
             self.launch_gemm(rocm, wu, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, ff);
             (self.sc.sh_g, self.sc.sh_u, ff, wg.is_mapped || wu.is_mapped || wdn.is_mapped)
@@ -5166,7 +5403,7 @@ impl RocmQwen4Plan {
         let mut pp = self.sc.block_out;
         let mut wp = fpw;
         let mut di = cfg.n_embd as i32;
-        let mut ep = cfg.rms_eps;
+        let mut ep = cfg.post_norm_eps;
         let mut bc = b_cnt as i32;
         let mut ps: [*mut core::ffi::c_void; 6] = [
             &mut rp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
@@ -5196,6 +5433,20 @@ impl RocmQwen4Plan {
             if let Some(&wout) = self.weights.get("output.weight").or_else(|| self.weights.get("token_embd.weight")) {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
             }
+        }
+        if (cfg.logit_scale - 1.0).abs() > 1e-7 || cfg.final_logit_softcap > 0.0 {
+            let n = head_b * cfg.vocab_size;
+            let mut lp = self.sc.logits;
+            let mut ni = n as i32;
+            let mut sc = cfg.logit_scale;
+            let mut cap = cfg.final_logit_softcap;
+            let mut ps: [*mut core::ffi::c_void; 4] = [
+                &mut lp as *mut _ as *mut _,
+                &mut ni as *mut _ as *mut _,
+                &mut sc as *mut _ as *mut _,
+                &mut cap as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.logit_scale_softcap, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
         }
     }
 
@@ -5726,12 +5977,7 @@ impl RocmQwen4Plan {
 
         unsafe {
             self.ensure_and_sync_slot_pt(rocm, slot_id, pos0 + b_cnt)?;
-            std::ptr::copy_nonoverlapping(emb_batch.as_ptr(), self.sc.emb_host as *mut f32, b_cnt * d);
-            if !ple_batch.is_empty() {
-                std::ptr::copy_nonoverlapping(ple_batch.as_ptr(), self.sc.ple_emb_host as *mut f32, ple_batch.len());
-            }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, b_cnt * d * 4);
+            let (in_rslot, ple_dev) = self.stage_chunk_inputs(rocm, b_cnt, d, emb_batch, ple_batch);
             {
                 let mut ep = self.sc.emb;
                 let mut rp = self.sc.res_hc;
@@ -5743,6 +5989,9 @@ impl RocmQwen4Plan {
                     &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                 ];
                 let _ = rocm.raw_launch(self.k.hc_broadcast_emb, ((d as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+            }
+            if cfg.embd_norm {
+                self.launch_grouped_norm(rocm, self.sc.res_hc, std::ptr::null_mut(), self.sc.res_hc, d, 1, cfg.rms_eps, b_cnt);
             }
 
             let snap0 = if snap0_b >= 0 { self.snap_bufs[0] } else { std::ptr::null_mut() };
@@ -5776,7 +6025,6 @@ impl RocmQwen4Plan {
                     ) {
                         let ps_t = self.prof_start(rocm);
                         let ple_in_dim = wk.cols;
-                        let ple_dev = self.sc.ple_emb_mapped_dev;
                         self.launch_gemm(rocm, wk, ple_dev, std::ptr::null_mut(), self.sc.ple_key, b_cnt, hc_dim);
                         self.launch_gemm(rocm, wv, ple_dev, std::ptr::null_mut(), self.sc.ple_val, b_cnt, d);
                         let knw = self.weights.get(&format!("{}.ple_norm_key.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
@@ -5874,6 +6122,7 @@ impl RocmQwen4Plan {
                 self.launch_hc_combine(rocm, cfg, self.sc.res_hc, self.sc.block_out, b_cnt);
                 self.prof_end(rocm, p_hc3, 0);
             }
+            self.finish_chunk_inputs(rocm, in_rslot, !ple_batch.is_empty());
 
             // Save hidden states for MTP (per-slot `h_verify_ptr` for decode verification so concurrent
             // slots never overwrite each other's pending MTP refresh states, plus `h_batch_dev` for prefill!)
@@ -5892,7 +6141,13 @@ impl RocmQwen4Plan {
             }
 
             // Output head (only if requested)
-            if !sync_now || logit_mode == LogitMode::None {
+            if logit_mode == LogitMode::None {
+                if sync_now {
+                    rocm.raw_stream_sync()?;
+                }
+                return Ok(TrunkBatchOut::default());
+            }
+            if !sync_now {
                 return Ok(TrunkBatchOut::default());
             }
             let p_lm = self.prof_start(rocm);
@@ -6014,9 +6269,7 @@ impl RocmQwen4Plan {
 
             // Optional KV refresh for previously accepted tokens (reads per-slot `sl.h_verify_ptr`!)
             if r_cnt > 0 && refresh_embs.len() == r_cnt * d && refresh_pos0 + r_cnt <= self.slot_ctx {
-                std::ptr::copy_nonoverlapping(refresh_embs.as_ptr(), self.sc.emb_host as *mut f32, r_cnt * d);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, r_cnt * d * 4);
+                let _ = self.stage_chunk_inputs(rocm, r_cnt, d, refresh_embs, &[]);
                 let h_src_base = if !sl.h_verify_ptr.is_null() {
                     sl.h_verify_ptr as *const u8
                 } else {
@@ -6031,9 +6284,7 @@ impl RocmQwen4Plan {
             }
 
             // Draft 1 using `cur_emb` and `sl.h_trunk_ptr` + zero-sync Draft-1 logit margin at `draft_out_dev + 8`!
-            std::ptr::copy_nonoverlapping(cur_emb.as_ptr(), self.sc.emb_host as *mut f32, d);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, d * 4);
+            let _ = self.stage_chunk_inputs(rocm, 1, d, cur_emb, &[]);
             let gate_d2 = self.mtp_p_min > 0.0 && n_draft >= 2 && cur_pos + 2 < self.slot_ctx;
             let d1_margin_dev = (self.sc.draft_out_dev as *mut u8).add(8) as *mut _;
             self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, sl.h_trunk_ptr, cur_pos, 1, true, self.sc.draft_out_dev, d1_margin_dev);
@@ -6131,9 +6382,7 @@ impl RocmQwen4Plan {
         let d = cfg.n_embd;
         unsafe {
             self.ensure_and_sync_slot_pt(rocm, slot_id, pos0 + b_cnt)?;
-            std::ptr::copy_nonoverlapping(embs.as_ptr(), self.sc.emb_host as *mut f32, b_cnt * d);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, b_cnt * d * 4);
+            let _ = self.stage_chunk_inputs(rocm, b_cnt, d, embs, &[]);
             self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.h_batch_dev, pos0, b_cnt, false, std::ptr::null_mut(), std::ptr::null_mut());
         }
         Ok(())
@@ -6265,6 +6514,9 @@ impl RocmQwen4Plan {
         }
         if let Some(a) = self.ev_a { rocm.raw_event_destroy(a); }
         if let Some(b) = self.ev_b { rocm.raw_event_destroy(b); }
+        for ev in self.ev_in_done {
+            if !ev.is_null() { rocm.raw_event_destroy(ev); }
+        }
         rocm.module_unload(self.module);
         self.module = std::ptr::null_mut();
     }
@@ -6364,8 +6616,8 @@ impl<'a> PrefillChunkGuard<'a> {
 }
 
 // ===========================================================================
-// Dual-GPU Homogeneous Engine: `Tp2Qwen4Plan` (Intra-Layer TP=2 / EP=2) +
-// `Pp2Qwen4Plan` (Balanced 2-Stage Pipeline) + `Auto` Interconnect Micro-Probe
+// Dual-GPU Homogeneous Engine: `Tp2StreamPlan` (Intra-Layer TP=2 / EP=2) +
+// `Pp2StreamPlan` (Balanced 2-Stage Pipeline) + `Auto` Interconnect Micro-Probe
 // ===========================================================================
 
 fn gcd_usize(mut a: usize, mut b: usize) -> usize {
@@ -6508,7 +6760,10 @@ fn merge_deltanet_conv_state(
     }
 }
 
-fn tensor_needed_for_shard(name: &str, n_layers: usize, shard: ShardSpec, tied_output: bool) -> bool {
+fn tensor_needed_for_shard(name: &str, n_layers: usize, n_nextn_layers: usize, shard: ShardSpec, tied_output: bool) -> bool {
+    if name == "token_embd.weight" && n_nextn_layers == 0 && !tied_output {
+        return false;
+    }
     match shard {
         ShardSpec::Full => true,
         ShardSpec::TpRank { shared_enabled, .. } => {
@@ -6583,7 +6838,7 @@ fn shard_tensor_bytes(
     let conv_dim = 2 * qk_dim + v_dim;
 
     match suffix {
-        "attn_q.weight" => {
+        "attn_q.weight" | "attn_gate.weight" => {
             let half = rows / 2;
             let out = slice_row_ranges(raw, qt, cols, &[(rank * half, half)]);
             (Some(out), cols, half, qt)
@@ -6767,8 +7022,8 @@ fn shard_tensor_bytes(
 const TP_RING_SLOTS: usize = 16;
 const TP_EV_RING: usize = 192;
 
-pub struct Tp2Qwen4Plan {
-    ranks: [RocmQwen4Plan; 2],
+pub struct Tp2StreamPlan {
+    ranks: [GpuStreamPlan; 2],
     full_cfg: ModelConfig,
     p2p_ok: bool,
     ring_bytes: usize,
@@ -6801,12 +7056,12 @@ pub struct Tp2Qwen4Plan {
     mu: Mutex<()>,
 }
 
-unsafe impl Send for Tp2Qwen4Plan {}
-unsafe impl Sync for Tp2Qwen4Plan {}
+unsafe impl Send for Tp2StreamPlan {}
+unsafe impl Sync for Tp2StreamPlan {}
 
-pub struct Pp2Qwen4Plan {
-    stage0: RocmQwen4Plan,
-    stage1: RocmQwen4Plan,
+pub struct Pp2StreamPlan {
+    stage0: GpuStreamPlan,
+    stage1: GpuStreamPlan,
     p2p_ok: bool,
     handoff_bytes: usize,
     handoff_host: *mut core::ffi::c_void,
@@ -6819,15 +7074,15 @@ pub struct Pp2Qwen4Plan {
     pub mapped_used_bytes: u64,
 }
 
-unsafe impl Send for Pp2Qwen4Plan {}
-unsafe impl Sync for Pp2Qwen4Plan {}
+unsafe impl Send for Pp2StreamPlan {}
+unsafe impl Sync for Pp2StreamPlan {}
 
-pub enum DualQwen4Plan {
-    Tp2(Box<Tp2Qwen4Plan>),
-    Pp2(Box<Pp2Qwen4Plan>),
+pub enum DualStreamPlan {
+    Tp2(Box<Tp2StreamPlan>),
+    Pp2(Box<Pp2StreamPlan>),
 }
 
-impl DualQwen4Plan {
+impl DualStreamPlan {
     pub fn mode_tag(&self) -> &'static str {
         match self {
             Self::Tp2(_) => "tp2",
@@ -6894,19 +7149,21 @@ impl DualQwen4Plan {
                     false
                 } else {
                     let ar80_ms = probe_dual_allreduce_ms(dev0, dev1, p2p_ok, cfg.n_embd);
+                    let est_token_ar_ms = ar80_ms * ((cfg.n_layers * 2) as f64 / 80.0).max(0.5);
                     eprintln!(
-                        "ferrum-multi-gpu: auto interconnect probe p2p={} ar80({}x24KB)={:.2}ms",
+                        "ferrum-multi-gpu: auto interconnect probe p2p={} ar80={:.2}ms est_token_ar({}x)={:.2}ms",
                         p2p_ok,
+                        ar80_ms,
                         cfg.n_layers * 2,
-                        ar80_ms
+                        est_token_ar_ms
                     );
-                    ar80_ms < 8.0
+                    est_token_ar_ms < 12.0
                 }
             }
         };
 
         if chosen_tp {
-            match Tp2Qwen4Plan::try_build(
+            match Tp2StreamPlan::try_build(
                 dev0, dev1, gguf, cfg, n_slots, slot_ctx, total_ctx, unified_kv, ctk, ctv,
                 vram_reserve_mb, n_cpu_moe, p2p_ok,
             ) {
@@ -6918,7 +7175,7 @@ impl DualQwen4Plan {
                 }
             }
         }
-        let pp = Pp2Qwen4Plan::try_build(
+        let pp = Pp2StreamPlan::try_build(
             dev0, dev1, gguf, cfg, n_slots, slot_ctx, total_ctx, unified_kv, ctk, ctv,
             vram_reserve_mb, n_cpu_moe, p2p_ok,
         )?;
@@ -7305,7 +7562,7 @@ fn probe_dual_allreduce_ms(
     res
 }
 
-impl Tp2Qwen4Plan {
+impl Tp2StreamPlan {
     #[allow(clippy::too_many_arguments)]
     fn try_build(
         dev0: &dyn StreamGpuDevice,
@@ -7420,11 +7677,11 @@ impl Tp2Qwen4Plan {
             vocab_local: v1_count,
         };
 
-        let r0 = RocmQwen4Plan::try_build_sharded(
+        let r0 = GpuStreamPlan::try_build_sharded(
             dev0, gguf, cfg, n_slots, slot_ctx, total_ctx, unified_kv, ctk, ctv,
             vram_reserve_mb, n_cpu_moe, s0,
         )?;
-        let r1 = RocmQwen4Plan::try_build_sharded(
+        let r1 = GpuStreamPlan::try_build_sharded(
             dev1, gguf, cfg, n_slots, slot_ctx, total_ctx, unified_kv, ctk, ctv,
             vram_reserve_mb, n_cpu_moe, s1_adj,
         )?;
@@ -7594,11 +7851,12 @@ impl Tp2Qwen4Plan {
 
     unsafe fn run_ple_on_rank(
         &self,
-        r: &RocmQwen4Plan,
+        r: &GpuStreamPlan,
         dev: &dyn StreamGpuDevice,
         l: usize,
         pre: &str,
         lkv: &LayerKvGpu,
+        ple_dev: *mut core::ffi::c_void,
         snap0: *mut core::ffi::c_void,
         snap1: *mut core::ffi::c_void,
         b_cnt: usize,
@@ -7613,7 +7871,6 @@ impl Tp2Qwen4Plan {
             r.weights.get(&format!("{}.ple_key.weight", pre)),
             r.weights.get(&format!("{}.ple_value.weight", pre)),
         ) {
-            let ple_dev = r.sc.ple_emb_mapped_dev;
             r.launch_gemm(dev, wk, ple_dev, std::ptr::null_mut(), r.sc.ple_key, b_cnt, hc_dim);
             r.launch_gemm(dev, wv, ple_dev, std::ptr::null_mut(), r.sc.ple_val, b_cnt, d);
             let knw = r.weights.get(&format!("{}.ple_norm_key.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
@@ -7747,16 +8004,15 @@ impl Tp2Qwen4Plan {
         }
 
         unsafe {
+            let mut in_rslots = [0usize; 2];
+            let mut ple_devs = [std::ptr::null_mut(); 2];
             for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                 dev.set_device_active();
                 let r = &self.ranks[idx];
                 r.ensure_and_sync_slot_pt(dev, slot_id, pos0 + b_cnt)?;
-                std::ptr::copy_nonoverlapping(emb_batch.as_ptr(), r.sc.emb_host as *mut f32, b_cnt * d);
-                if !ple_batch.is_empty() {
-                    std::ptr::copy_nonoverlapping(ple_batch.as_ptr(), r.sc.ple_emb_host as *mut f32, ple_batch.len());
-                }
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                let _ = dev.raw_h2d_async(r.sc.emb, r.sc.emb_host, b_cnt * d * 4);
+                let (rs, pd) = r.stage_chunk_inputs(dev, b_cnt, d, emb_batch, ple_batch);
+                in_rslots[idx] = rs;
+                ple_devs[idx] = pd;
                 let mut ep = r.sc.emb;
                 let mut rp = r.sc.res_hc;
                 let mut di = d as i32;
@@ -7767,6 +8023,9 @@ impl Tp2Qwen4Plan {
                     &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                 ];
                 let _ = dev.raw_launch(r.k.hc_broadcast_emb, ((d as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+                if cfg.embd_norm {
+                    r.launch_grouped_norm(dev, r.sc.res_hc, std::ptr::null_mut(), r.sc.res_hc, d, 1, cfg.rms_eps, b_cnt);
+                }
             }
 
             let snap0_0 = if snap0_b >= 0 { self.ranks[0].snap_bufs[0] } else { std::ptr::null_mut() };
@@ -7812,7 +8071,7 @@ impl Tp2Qwen4Plan {
                     let r = &self.ranks[idx];
                     let lkv = &r.slots[slot_id].layers[l];
                     if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
-                        self.run_ple_on_rank(r, dev, l, &pre, lkv, sn0, sn1, b_cnt, snap0_b, snap1_b);
+                        self.run_ple_on_rank(r, dev, l, &pre, lkv, ple_devs[idx], sn0, sn1, b_cnt, snap0_b, snap1_b);
                     }
                     r.launch_hc_mix(
                         dev, &r.local_cfg,
@@ -7854,6 +8113,7 @@ impl Tp2Qwen4Plan {
             for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                 dev.set_device_active();
                 let r = &self.ranks[idx];
+                r.finish_chunk_inputs(dev, in_rslots[idx], !ple_batch.is_empty());
                 let sl = &r.slots[slot_id];
                 if record_h_batch {
                     if b_cnt <= MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
@@ -7870,7 +8130,16 @@ impl Tp2Qwen4Plan {
                 }
             }
 
-            if !sync_now || logit_mode == LogitMode::None {
+            if logit_mode == LogitMode::None {
+                if sync_now {
+                    dev0.set_device_active();
+                    dev0.raw_stream_sync()?;
+                    dev1.set_device_active();
+                    dev1.raw_stream_sync()?;
+                }
+                return Ok(TrunkBatchOut::default());
+            }
+            if !sync_now {
                 return Ok(TrunkBatchOut::default());
             }
 
@@ -8093,9 +8362,7 @@ impl Tp2Qwen4Plan {
                     dev.set_device_active();
                     let r = &self.ranks[idx];
                     let sl = &r.slots[slot_id];
-                    std::ptr::copy_nonoverlapping(refresh_embs.as_ptr(), r.sc.emb_host as *mut f32, r_cnt * d);
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                    let _ = dev.raw_h2d_async(r.sc.emb, r.sc.emb_host, r_cnt * d * 4);
+                    let _ = r.stage_chunk_inputs(dev, r_cnt, d, refresh_embs, &[]);
                     let h_src_base = if !sl.h_verify_ptr.is_null() { sl.h_verify_ptr as *const u8 } else { r.sc.h_batch_dev as *const u8 };
                     for (bi, &hi) in refresh_h_idx.iter().enumerate() {
                         let dst = (r.sc.mtp_h_in as *mut u8).add(bi * hc_dim * 4) as *mut _;
@@ -8115,9 +8382,7 @@ impl Tp2Qwen4Plan {
             for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                 dev.set_device_active();
                 let r = &self.ranks[idx];
-                std::ptr::copy_nonoverlapping(cur_emb.as_ptr(), r.sc.emb_host as *mut f32, d);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                let _ = dev.raw_h2d_async(r.sc.emb, r.sc.emb_host, d * 4);
+                let _ = r.stage_chunk_inputs(dev, 1, d, cur_emb, &[]);
             }
             let d1_margin_dev = (self.ranks[0].sc.draft_out_dev as *mut u8).add(8) as *mut _;
             self.launch_dual_mtp_block(
@@ -8205,9 +8470,7 @@ impl Tp2Qwen4Plan {
                 dev.set_device_active();
                 let r = &self.ranks[idx];
                 r.ensure_and_sync_slot_pt(dev, slot_id, pos0 + b_cnt)?;
-                std::ptr::copy_nonoverlapping(embs.as_ptr(), r.sc.emb_host as *mut f32, b_cnt * d);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                let _ = dev.raw_h2d_async(r.sc.emb, r.sc.emb_host, b_cnt * d * 4);
+                let _ = r.stage_chunk_inputs(dev, b_cnt, d, embs, &[]);
             }
             self.launch_dual_mtp_block(
                 dev0, dev1, mtp_l, &pre, slot_id,
@@ -8369,7 +8632,7 @@ impl Tp2Qwen4Plan {
     }
 }
 
-impl Pp2Qwen4Plan {
+impl Pp2StreamPlan {
     #[allow(clippy::too_many_arguments)]
     fn try_build(
         dev0: &dyn StreamGpuDevice,
@@ -8392,8 +8655,10 @@ impl Pp2Qwen4Plan {
         // Balance VRAM bytes across Stage 0 (`0..mid`) and Stage 1 (`mid..N + MTP + output`)
         let mut layer_bytes = vec![0u64; cfg.n_layers];
         let mut tail_bytes = 0u64;
+        let tied_output = !gguf.tensors.contains_key("output.weight");
         for (nm, ti) in &gguf.tensors {
             if nm.contains("per_layer_token_embd") { continue; }
+            if nm == "token_embd.weight" && cfg.n_nextn_layers == 0 && !tied_output { continue; }
             if let Some(rest) = nm.strip_prefix("blk.") {
                 if let Some(dot) = rest.find('.') {
                     if let Ok(idx) = rest[..dot].parse::<usize>() {
@@ -8423,12 +8688,12 @@ impl Pp2Qwen4Plan {
         }
         let mid_layer = best_mid.clamp(1, cfg.n_layers - 1);
 
-        let stage0 = RocmQwen4Plan::try_build_sharded(
+        let stage0 = GpuStreamPlan::try_build_sharded(
             dev0, gguf, cfg, n_slots, slot_ctx, total_ctx, unified_kv, ctk, ctv,
             vram_reserve_mb, n_cpu_moe,
             ShardSpec::PpStage { layer_start: 0, layer_end: mid_layer, has_mtp: false, has_head: false },
         )?;
-        let stage1 = RocmQwen4Plan::try_build_sharded(
+        let stage1 = GpuStreamPlan::try_build_sharded(
             dev1, gguf, cfg, n_slots, slot_ctx, total_ctx, unified_kv, ctk, ctv,
             vram_reserve_mb, n_cpu_moe,
             ShardSpec::PpStage { layer_start: mid_layer, layer_end: cfg.n_layers, has_mtp: cfg.n_nextn_layers > 0, has_head: true },
@@ -8497,12 +8762,7 @@ impl Pp2Qwen4Plan {
             dev0.set_device_active();
             unsafe {
                 s0.ensure_and_sync_slot_pt(dev0, slot_id, pos0 + b_cnt)?;
-                std::ptr::copy_nonoverlapping(emb_batch.as_ptr(), s0.sc.emb_host as *mut f32, b_cnt * d);
-                if !ple_batch.is_empty() {
-                    std::ptr::copy_nonoverlapping(ple_batch.as_ptr(), s0.sc.ple_emb_host as *mut f32, ple_batch.len());
-                }
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                let _ = dev0.raw_h2d_async(s0.sc.emb, s0.sc.emb_host, b_cnt * d * 4);
+                let (in_rslot0, ple_dev0) = s0.stage_chunk_inputs(dev0, b_cnt, d, emb_batch, ple_batch);
                 let mut ep = s0.sc.emb;
                 let mut rp = s0.sc.res_hc;
                 let mut di = d as i32;
@@ -8513,6 +8773,9 @@ impl Pp2Qwen4Plan {
                     &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                 ];
                 let _ = dev0.raw_launch(s0.k.hc_broadcast_emb, ((d as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+                if cfg.embd_norm {
+                    s0.launch_grouped_norm(dev0, s0.sc.res_hc, std::ptr::null_mut(), s0.sc.res_hc, d, 1, cfg.rms_eps, b_cnt);
+                }
 
                 let snap0 = if snap0_b >= 0 { s0.snap_bufs[0] } else { std::ptr::null_mut() };
                 let snap1 = if snap1_b >= 0 { s0.snap_bufs[1] } else { std::ptr::null_mut() };
@@ -8532,7 +8795,7 @@ impl Pp2Qwen4Plan {
                     }
                     let lkv = &sl.layers[l];
                     if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
-                        run_ple_helper(s0, dev0, &pre, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b);
+                        run_ple_helper(s0, dev0, &pre, lkv, ple_dev0, snap0, snap1, b_cnt, snap0_b, snap1_b);
                     }
                     s0.launch_hc_mix(
                         dev0, &s0.local_cfg,
@@ -8557,6 +8820,7 @@ impl Pp2Qwen4Plan {
                     let _ = s0.launch_moe_layer(dev0, &s0.local_cfg, &pre, b_cnt);
                     s0.launch_hc_combine(dev0, &s0.local_cfg, s0.sc.res_hc, s0.sc.block_out, b_cnt);
                 }
+                s0.finish_chunk_inputs(dev0, in_rslot0, !ple_batch.is_empty());
                 if copy_snap0_to_host && snap0_b >= 0 && !s0.snap_prefill_host.is_null() && s0.snap_total_bytes > 0 {
                     let _ = dev0.raw_d2h_async(s0.snap_prefill_host, s0.snap_bufs[0], s0.snap_total_bytes);
                     *s0.prefill_snap.lock().unwrap() = Some((slot_id, pos0 + snap0_b as usize + 1));
@@ -8572,10 +8836,11 @@ impl Pp2Qwen4Plan {
         dev1.set_device_active();
         unsafe {
             s1.ensure_and_sync_slot_pt(dev1, slot_id, pos0 + b_cnt)?;
-            if !ple_batch.is_empty() {
-                std::ptr::copy_nonoverlapping(ple_batch.as_ptr(), s1.sc.ple_emb_host as *mut f32, ple_batch.len());
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            }
+            let (in_rslot1, ple_dev1) = if !ple_batch.is_empty() {
+                s1.stage_chunk_inputs(dev1, b_cnt, d, &[], ple_batch)
+            } else {
+                (0usize, s1.sc.ple_emb_mapped_dev)
+            };
             let _ = dev1.raw_stream_wait_event(self.ev_handoff);
             if self.p2p_ok && dev0.device_index() != dev1.device_index() {
                 let _ = dev1.raw_peer_copy_async(s1.sc.res_hc, dev0, self.handoff_d0, xfer_bytes);
@@ -8601,7 +8866,7 @@ impl Pp2Qwen4Plan {
                 }
                 let lkv = &sl.layers[l];
                 if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
-                    run_ple_helper(s1, dev1, &pre, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b);
+                    run_ple_helper(s1, dev1, &pre, lkv, ple_dev1, snap0, snap1, b_cnt, snap0_b, snap1_b);
                 }
                 s1.launch_hc_mix(
                     dev1, &s1.local_cfg,
@@ -8626,6 +8891,7 @@ impl Pp2Qwen4Plan {
                 let _ = s1.launch_moe_layer(dev1, &s1.local_cfg, &pre, b_cnt);
                 s1.launch_hc_combine(dev1, &s1.local_cfg, s1.sc.res_hc, s1.sc.block_out, b_cnt);
             }
+            s1.finish_chunk_inputs(dev1, in_rslot1, !ple_batch.is_empty());
             if record_h_batch {
                 if b_cnt <= MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
                     let _ = dev1.raw_d2d_async(sl.h_verify_ptr, s1.sc.res_hc, b_cnt * hc_dim * 4);
@@ -8639,7 +8905,13 @@ impl Pp2Qwen4Plan {
                 let _ = dev1.raw_d2h_async(s1.snap_prefill_host, s1.snap_bufs[0], s1.snap_total_bytes);
                 *s1.prefill_snap.lock().unwrap() = Some((slot_id, pos0 + snap0_b as usize + 1));
             }
-            if !sync_now || logit_mode == LogitMode::None {
+            if logit_mode == LogitMode::None {
+                if sync_now {
+                    dev1.raw_stream_sync()?;
+                }
+                return Ok(TrunkBatchOut::default());
+            }
+            if !sync_now {
                 return Ok(TrunkBatchOut::default());
             }
             let res_head_src = if last_logit_only && b_cnt > 1 {
@@ -8710,10 +8982,11 @@ impl Pp2Qwen4Plan {
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_ple_helper(
-    r: &RocmQwen4Plan,
+    r: &GpuStreamPlan,
     dev: &dyn StreamGpuDevice,
     pre: &str,
     lkv: &LayerKvGpu,
+    ple_dev: *mut core::ffi::c_void,
     snap0: *mut core::ffi::c_void,
     snap1: *mut core::ffi::c_void,
     b_cnt: usize,
@@ -8728,7 +9001,6 @@ unsafe fn run_ple_helper(
         r.weights.get(&format!("{}.ple_key.weight", pre)),
         r.weights.get(&format!("{}.ple_value.weight", pre)),
     ) {
-        let ple_dev = r.sc.ple_emb_mapped_dev;
         r.launch_gemm(dev, wk, ple_dev, std::ptr::null_mut(), r.sc.ple_key, b_cnt, hc_dim);
         r.launch_gemm(dev, wv, ple_dev, std::ptr::null_mut(), r.sc.ple_val, b_cnt, d);
         let knw = r.weights.get(&format!("{}.ple_norm_key.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
@@ -8815,19 +9087,20 @@ mod tests {
     }
 
     #[test]
-    fn gpu_qwen4_full_60_kernel_suite_compiles_and_runs_dp4a_on_cuda_or_rocm() {
+    fn gpu_stream_full_kernel_suite_compiles_and_runs_dp4a_on_cuda_or_rocm() {
         let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
         let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
             return;
         };
         dev.set_device_active();
         let module = dev
-            .compile_module_from_src(HIP_QWEN4_SRC, "ferrum_qwen4")
+            .compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream")
             .expect("compile full 60-kernel Qwen4 GPU suite");
 
         for kname in [
             "quantize_q8_1", "embed_tok_q5_k", "embed_tok_f32",
-            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b8",
+            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_b8",
+            "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "logit_scale_softcap_k",
             "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
             "q4_lm_head_q6_k_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
             "q4_gemm_bf16", "q4_gemm_bf16_b8", "q4_gemm_f16", "q4_gemm_f32", "q4_gemm_f32_row1",
@@ -9107,11 +9380,11 @@ mod tests {
         };
         let seq: Vec<u32> = (0..18).map(|i| ((i * 7 + 3) % 64) as u32).collect();
 
-        // Reference: single-GPU RocmQwen4Plan
+        // Reference: single-GPU GpuStreamPlan
         let eng_s = HybridEngine::init(BackendChoice::Auto, None, 2, None);
         let m_s = Model::load(&path, eng_s, make_opts(), None).unwrap();
         assert_eq!(m_s.multi_gpu_mode_tag(), "single");
-        assert!(m_s.has_rocm_qwen4());
+        assert!(m_s.has_gpu_stream());
         let mut pool_s = m_s.new_kv_pool();
         let (ss, r0, _) = pool_s.acquire_slot(&seq[..16]).unwrap();
         m_s.notify_slot_acquired(ss, r0);
@@ -9122,7 +9395,7 @@ mod tests {
         pool_s.slots[ss].tokens.push(seq[16]);
         pool_s.slots[ss].n_past = 17;
         m_s.save_slot_checkpoint_gpu(&mut pool_s.slots[ss]);
-        let (dp_s, da_s, mtp_s) = m_s.rocm_mtp_step(&mut pool_s.slots[ss], seq[17], 2).unwrap();
+        let (dp_s, da_s, mtp_s) = m_s.gpu_mtp_step(&mut pool_s.slots[ss], seq[17], 2).unwrap();
         assert_eq!(dp_s, 2, "single-gpu expected 2 proposed MTP drafts");
         let _ = da_s;
 
@@ -9139,7 +9412,7 @@ mod tests {
             let m_d = Model::load(&path, eng_d, make_opts(), None).unwrap();
             let expected_tag = if mode == MultiGpuMode::Tp { "tp2" } else { "pp2" };
             assert_eq!(m_d.multi_gpu_mode_tag(), expected_tag);
-            assert!(m_d.has_rocm_qwen4());
+            assert!(m_d.has_gpu_stream());
 
             let mut pool_d = m_d.new_kv_pool();
             assert_eq!(pool_d.slots[0].layers[0].kv_dim, 0);
@@ -9163,7 +9436,7 @@ mod tests {
 
             m_d.save_slot_checkpoint_gpu(&mut pool_d.slots[sd]);
             let saved_cp = pool_d.slots[sd].checkpoints.last().unwrap().clone();
-            let (dp_d, da_d, mtp_d) = m_d.rocm_mtp_step(&mut pool_d.slots[sd], seq[17], 2).unwrap();
+            let (dp_d, da_d, mtp_d) = m_d.gpu_mtp_step(&mut pool_d.slots[sd], seq[17], 2).unwrap();
             assert_eq!(dp_d, 2, "mode={} expected 2 proposed MTP drafts, got {} (s={})", expected_tag, dp_d, dp_s);
             assert!(!mtp_d.is_empty() && mtp_d[0] == mtp_s[0], "mode={} mtp_d={:?} mtp_s={:?}", expected_tag, mtp_d, mtp_s);
             let _ = da_d;
@@ -9195,7 +9468,7 @@ mod tests {
         let (ses, res0, _) = p_es.acquire_slot(&seq[..16]).unwrap();
         m_es.notify_slot_acquired(ses, res0);
         let (_, _, l_es) = m_es.eval_tokens_prefill_with_params(&mut p_es.slots[ses], &seq[..16], None, true, true);
-        let (dp_es, _, mtp_es) = m_es.rocm_mtp_step(&mut p_es.slots[ses], seq[16], 2).unwrap();
+        let (dp_es, _, mtp_es) = m_es.gpu_mtp_step(&mut p_es.slots[ses], seq[16], 2).unwrap();
         assert_eq!(dp_es, 2, "EP single-gpu expected 2 proposed MTP drafts");
 
         let eng_ep = HybridEngine::init_multi(
@@ -9214,7 +9487,7 @@ mod tests {
         let (_, _, l_ed) = m_ed.eval_tokens_prefill_with_params(&mut p_ed.slots[sed], &seq[..16], None, true, true);
         let ep_diff = l_es.iter().zip(l_ed.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(ep_diff < 5e-3, "EP=2 prefill logits diff={}", ep_diff);
-        let (dp_ed, _, mtp_ed) = m_ed.rocm_mtp_step(&mut p_ed.slots[sed], seq[16], 2).unwrap();
+        let (dp_ed, _, mtp_ed) = m_ed.gpu_mtp_step(&mut p_ed.slots[sed], seq[16], 2).unwrap();
         assert_eq!(dp_ed, 2, "EP=2 expected 2 proposed MTP drafts, got {} (s={})", dp_ed, dp_es);
         assert!(!mtp_ed.is_empty() && mtp_ed[0] == mtp_es[0], "EP=2 mtp_ed={:?} mtp_es={:?}", mtp_ed, mtp_es);
         drop(m_ed);
@@ -9254,8 +9527,14 @@ mod tests {
             .kv_str("general.name", "mini-muse-glimmer-dual-gpu")
             .kv_u32("muse-glimmer.embedding_length", embd as u32)
             .kv_u32("muse-glimmer.block_count", 4)
-            .kv_u32("muse-glimmer.full_attention_interval", 4) // 0,1,2=SWA NORM RoPE, 3=Global NoPE
+            .kv_u32("muse-glimmer.full_attention_interval", 4)
+            .kv_arr(
+                "muse-glimmer.attention.sliding_window_pattern",
+                vec![true, true, true, false].into_iter().map(GgufValue::Bool).collect(),
+            )
             .kv_u32("muse-glimmer.attention.sliding_window", 8)
+            .kv_f32("muse-glimmer.logit_scale", 0.25)
+            .kv_f32("muse-glimmer.final_logit_softcapping", 20.0)
             .kv_u32("muse-glimmer.attention.head_count", n_heads as u32)
             .kv_u32("muse-glimmer.attention.head_count_kv", n_kv as u32)
             .kv_u32("muse-glimmer.attention.key_length", head_dim as u32)
@@ -9273,22 +9552,25 @@ mod tests {
             b = b
                 .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
                 .tensor_f32(&format!("{}.attn_q.weight", p), vec![embd, q_dim], &rv(embd * q_dim))
+                .tensor_f32(&format!("{}.attn_gate.weight", p), vec![embd, q_dim], &rv(embd * q_dim))
                 .tensor_f32(&format!("{}.attn_k.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim))
                 .tensor_f32(&format!("{}.attn_v.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim))
                 .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
                 .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
-                .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
                 .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
-                .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &rv(ff * embd))
-                .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones);
+                .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &rv(ff * embd));
             if l < 2 {
-                // Fused `ffn_gate_up` + `.attn_out.weight`
+                // Fused `ffn_gate_up` + `.attn_out.weight` + `attn_post_norm`/`ffn_post_norm`
                 b = b
+                    .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
+                    .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones)
                     .tensor_f32(&format!("{}.attn_out.weight", p), vec![q_dim, embd], &rv(q_dim * embd))
                     .tensor_f32(&format!("{}.ffn_gate_up.weight", p), vec![embd, ff * 2], &rv(embd * ff * 2));
             } else {
-                // Separate `ffn_gate`/`ffn_up` + `.attn_output.weight` + QKV biases
+                // Separate `ffn_gate`/`ffn_up` + `.attn_output.weight` + QKV biases + `post_attention_norm`/`post_ffw_norm`
                 b = b
+                    .tensor_f32(&format!("{}.post_attention_norm.weight", p), vec![embd], &ones)
+                    .tensor_f32(&format!("{}.post_ffw_norm.weight", p), vec![embd], &ones)
                     .tensor_f32(&format!("{}.attn_q.bias", p), vec![q_dim], &rv(q_dim))
                     .tensor_f32(&format!("{}.attn_k.bias", p), vec![kv_dim], &rv(kv_dim))
                     .tensor_f32(&format!("{}.attn_v.bias", p), vec![kv_dim], &rv(kv_dim))
@@ -9365,7 +9647,7 @@ mod tests {
                 ),
             };
             let m = Model::load(&path, eng, make_opts(), None).unwrap();
-            assert!(m.has_rocm_qwen4(), "expected stream engine for muse-glimmer mode={}", expected_tag);
+            assert!(m.has_gpu_stream(), "expected stream engine for muse-glimmer mode={}", expected_tag);
             assert_eq!(m.multi_gpu_mode_tag(), expected_tag);
             let mut pool = m.new_kv_pool();
             assert_eq!(pool.slots[0].layers[0].kv_dim, 0, "GPU must own KV (zero CPU KvVec)");
@@ -9380,7 +9662,7 @@ mod tests {
 
             // Check GPU-batched N-gram step (`cur_tok=8` proposes `[9, 10, 11]` -> `b_cnt=4`)
             let (dp, da, toks_ng) = m
-                .rocm_ngram_step_with_sampler(&mut pool.slots[sd], seq24[22], 3, &mut sampler, &seq24[..22], &greedy)
+                .gpu_ngram_step_with_sampler(&mut pool.slots[sd], seq24[22], 3, &mut sampler, &seq24[..22], &greedy)
                 .unwrap();
             assert_eq!(dp, 3, "muse {} expected 3 N-gram drafts", expected_tag);
             assert!(!toks_ng.is_empty() && toks_ng[0] == greedy_step0, "muse {} ngram tok0={:?} expected {}", expected_tag, toks_ng, greedy_step0);
