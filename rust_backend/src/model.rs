@@ -17,7 +17,7 @@ use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::hybrid::{GpuTensorBuf, HybridEngine, MultiGpuMode};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
 use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
-use crate::rocm_qwen4::{DualQwen4Plan, LogitMode, RocmQwen4Plan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK};
+use crate::rocm_qwen4::{DualQwen4Plan, LogitMode, RocmQwen4Plan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK, MAX_LOGIT_B};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,12 +675,12 @@ pub fn layer_index_of(name: &str) -> usize {
 /// - Tier 3: MTP `nextn` MoE experts (`blk.40.*_exps.weight` — executed 2..3x per decode step at B=1!)
 /// - Tier 4: trunk MoE experts (`blk.{0..39}.*_exps.weight` — executed 1x per decode step)
 /// - Tier 5: `token_embd.weight` (lookup on CPU / mapped zero-copy)
-pub fn priority_tier(name: &str) -> u8 {
+pub fn priority_tier_with_tied(name: &str, tied_output: bool) -> u8 {
     if name.starts_with("output") || name.starts_with("hc_out") {
         return 0;
     }
     if name == "token_embd.weight" {
-        return 5;
+        return if tied_output { 0 } else { 5 };
     }
     let is_exps = name.contains("_exps");
     let is_nextn = name.contains("nextn") || name.starts_with("blk.40.");
@@ -691,6 +691,10 @@ pub fn priority_tier(name: &str) -> u8 {
         return 4;
     }
     1
+}
+
+pub fn priority_tier(name: &str) -> u8 {
+    priority_tier_with_tied(name, false)
 }
 
 impl Model {
@@ -750,13 +754,15 @@ impl Model {
         let mut rocm_qwen4: Option<RocmQwen4Plan> = None;
         let mut dual_qwen4: Option<DualQwen4Plan> = None;
 
-        // Fast path: 100% GPU-resident single- or dual-stream CUDA / ROCm engine for `qwen4exp`.
+        // Fast path: 100% GPU-resident single- or dual-stream CUDA / ROCm engine for `qwen4exp` & `muse-glimmer`.
         let stream_dev0 = engine.gpu.as_ref().and_then(|g| g.as_stream_device());
         let stream_dev1 = engine.gpu_peer.as_ref().and_then(|g| g.as_stream_device());
         let use_stream_fast = stream_dev0.is_some()
-            && cfg.arch.is_qwen4()
+            && (cfg.arch.is_qwen4() || cfg.arch.is_muse_glimmer())
             && std::env::var("FERRUM_ROCM_LEGACY").ok().as_deref() != Some("1")
             && std::env::var("FERRUM_CUDA_LEGACY").ok().as_deref() != Some("1");
+        let has_ple_table = gguf.tensors.contains_key("per_layer_token_embd.weight");
+        let cpu_ple_count = usize::from(has_ple_table);
         if use_stream_fast {
             let slot_ctx = if opts.unified_kv {
                 opts.n_ctx
@@ -782,22 +788,24 @@ impl Model {
                     ) {
                         Ok(plan) => {
                             eprintln!(
-                                "ferrum-multi-gpu: loaded {} qwen4 mode={} vram={:.1} MiB mapped={:.1} MiB",
+                                "ferrum-multi-gpu: loaded {} {} mode={} vram={:.1} MiB mapped={:.1} MiB",
                                 dev0.backend_tag().to_ascii_uppercase(),
+                                cfg.arch_str,
                                 plan.mode_tag(),
                                 plan.vram_used_bytes() as f64 / (1024.0 * 1024.0),
                                 plan.mapped_used_bytes() as f64 / (1024.0 * 1024.0),
                             );
                             gpu_bytes_uploaded = plan.vram_used_bytes();
                             cpu_bytes_resident = plan.mapped_used_bytes();
-                            n_gpu_tensors = gguf.tensors.len().saturating_sub(1);
-                            n_cpu_tensors = 1; // Shard 2 PLE table stays on CPU mmap
+                            n_gpu_tensors = gguf.tensors.len().saturating_sub(cpu_ple_count);
+                            n_cpu_tensors = cpu_ple_count;
                             dual_qwen4 = Some(plan);
                         }
                         Err(e) => {
                             eprintln!(
-                                "ferrum-multi-gpu: {} dual qwen4 plan skipped ({}), falling back to single GPU",
+                                "ferrum-multi-gpu: {} dual {} plan skipped ({}), falling back to single GPU",
                                 dev0.backend_tag().to_ascii_uppercase(),
+                                cfg.arch_str,
                                 e
                             );
                         }
@@ -822,14 +830,15 @@ impl Model {
                         Ok(plan) => {
                             gpu_bytes_uploaded = plan.vram_used_bytes;
                             cpu_bytes_resident = plan.mapped_used_bytes;
-                            n_gpu_tensors = gguf.tensors.len().saturating_sub(1);
-                            n_cpu_tensors = 1; // Shard 2 PLE table stays on CPU mmap
+                            n_gpu_tensors = gguf.tensors.len().saturating_sub(cpu_ple_count);
+                            n_cpu_tensors = cpu_ple_count;
                             rocm_qwen4 = Some(plan);
                         }
                         Err(e) => {
                             eprintln!(
-                                "ferrum: {} qwen4 single-stream plan skipped ({}), falling back",
+                                "ferrum: {} {} single-stream plan skipped ({}), falling back",
                                 dev.backend_tag().to_ascii_uppercase(),
+                                cfg.arch_str,
                                 e
                             );
                         }
@@ -930,7 +939,7 @@ impl Model {
                 });
             } else {
                 specs.push(crate::kv_cache::LayerSpec {
-                    has_kv: true,
+                    has_kv: !gpu_owns_kv,
                     sliding_window: self.cfg.layer_sliding_window(l),
                     ssm_state_len: 0,
                     conv_state_len: 0,
@@ -1237,11 +1246,19 @@ impl Model {
             let d = self.cfg.n_embd;
             let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
             let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+            let swa_lim = if let Some(dual) = &self.dual_qwen4 {
+                dual.min_swa_chunk_limit()
+            } else if let Some(plan) = &self.rocm_qwen4 {
+                plan.min_swa_chunk_limit()
+            } else {
+                MAX_BATCH
+            };
             let max_chunk = std::env::var("FERRUM_PREFILL_CHUNK")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&c| (1..=MAX_BATCH).contains(&c))
-                .unwrap_or(MAX_BATCH);
+                .unwrap_or(MAX_BATCH)
+                .min(swa_lim);
             let prof_on = std::env::var("FERRUM_PROFILE").map(|v| v == "1").unwrap_or(false);
             let t_prefill0 = std::time::Instant::now();
             let mut offset = 0usize;
@@ -3066,21 +3083,240 @@ impl Model {
         self.project_logits_raw(&xn)
     }
 
-    /// Prompt-lookup N-gram speculative drafter (100% lossless when verified against logits).
+    /// GPU-batched lossless Prompt-Lookup N-gram speculative decode cycle (`b_cnt = 1..=MAX_LOGIT_B`).
+    /// Accelerates `muse-glimmer` (and any non-MTP stream model) with zero draft-model VRAM overhead
+    /// and exact greedy / Leviathan Top-K / full-vocab verification!
+    pub fn rocm_ngram_step_with_sampler(
+        &self,
+        slot: &mut Slot,
+        cur_tok: u32,
+        n_draft: usize,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        params: &crate::sampler::SamplingParams,
+    ) -> Result<(usize, usize, Vec<u32>), String> {
+        let dual_ctx = self.dual_qwen4.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.rocm_qwen4.as_ref().zip(self.stream_gpu());
+        if dual_ctx.is_none() && single_ctx.is_none() {
+            return Err("stream engine unavailable".to_string());
+        }
+        let pos = slot.n_past;
+        if pos >= slot.n_ctx {
+            return Err("invalid slot pos for ngram step".to_string());
+        }
+        let max_d_cap = if slot.has_recurrent { 2 } else { MAX_LOGIT_B - 1 };
+        let eff_max = n_draft.min(max_d_cap).min(slot.n_ctx.saturating_sub(pos + 1));
+        let drafts = if eff_max > 0 {
+            let tail_start = slot.tokens.len().saturating_sub(8191);
+            let mut lookup = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
+            lookup.extend_from_slice(&slot.tokens[tail_start..]);
+            lookup.push(cur_tok);
+            self.propose_ngram_drafts(&lookup, eff_max)
+        } else {
+            Vec::new()
+        };
+        if drafts.is_empty() {
+            let no = self.eval_single_sampled(slot, cur_tok, sampler, history, params);
+            return Ok((0, 0, no.into_iter().collect()));
+        }
+
+        let d = self.cfg.n_embd;
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+        let b_cnt = 1 + drafts.len();
+        let base_hist_len = slot.ple_token_hist.len();
+        let mut emb_batch = vec![0.0f32; b_cnt * d];
+        self.embed_row(cur_tok, &mut emb_batch[..d]);
+        slot.ple_token_hist.push(cur_tok);
+        let mut ple_batch = if has_ple { vec![0.0f32; b_cnt * ple_in_dim] } else { Vec::new() };
+        if has_ple {
+            self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[..ple_in_dim]);
+        }
+        for (i, &dt) in drafts.iter().enumerate() {
+            self.embed_row(dt, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
+            slot.ple_token_hist.push(dt);
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[(i + 1) * ple_in_dim..(i + 2) * ple_in_dim]);
+            }
+        }
+        let snap0_b = if slot.has_recurrent && b_cnt >= 2 { 0 } else { -1 };
+        let snap1_b = if slot.has_recurrent && b_cnt >= 3 { 1 } else { -1 };
+        let is_greedy = params.temperature <= 1e-5;
+        let logit_mode = if is_greedy {
+            LogitMode::Argmax
+        } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
+            LogitMode::TopK(params.top_k)
+        } else {
+            LogitMode::Full
+        };
+
+        let _dual_guard = if snap0_b >= 0 {
+            dual_ctx.map(|_| self.dual_step_mu.lock().unwrap())
+        } else {
+            None
+        };
+        let step_guard = if dual_ctx.is_none() && snap0_b >= 0 {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+        let trunk_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_trunk_batch(
+                dev0, dev1, slot.id, pos, b_cnt,
+                &emb_batch, &ple_batch, snap0_b, snap1_b, false,
+                logit_mode, false, false, true,
+            )
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_trunk_batch(
+                rocm, &self.cfg, slot.id, pos, b_cnt,
+                &emb_batch, &ple_batch, snap0_b, snap1_b, false,
+                logit_mode, false, false, true,
+            )
+        } else if let Some((plan, rocm)) = single_ctx {
+            plan.forward_trunk_batch(
+                rocm, &self.cfg, slot.id, pos, b_cnt,
+                &emb_batch, &ple_batch, snap0_b, snap1_b, false,
+                logit_mode, false, false, true,
+            )
+        } else {
+            Err("stream engine unavailable".to_string())
+        };
+        let trunk_out = match trunk_res {
+            Ok(o) => o,
+            Err(e) => {
+                drop(step_guard);
+                drop(_dual_guard);
+                slot.ple_token_hist.truncate(base_hist_len);
+                return Err(e);
+            }
+        };
+
+        let draft_proposed = drafts.len();
+        let mut accepted = 0usize;
+        let mut keep_b = 1usize;
+        let mut out_toks = Vec::with_capacity(b_cnt);
+        if is_greedy {
+            let ids = &trunk_out.argmax_ids;
+            let mut all_ok = true;
+            for (i, &dt) in drafts.iter().enumerate() {
+                if ids[i] == dt {
+                    accepted += 1;
+                    keep_b += 1;
+                    out_toks.push(dt);
+                } else {
+                    out_toks.push(ids[i]);
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                out_toks.push(ids[drafts.len()]);
+            }
+        } else if !trunk_out.topk.is_empty() {
+            let rows = &trunk_out.topk;
+            let mut all_ok = true;
+            for (i, &dt) in drafts.iter().enumerate() {
+                let (ok, tok) = sampler.verify_or_sample_from_topk(&rows[i], params, Some(dt));
+                out_toks.push(tok);
+                if ok {
+                    accepted += 1;
+                    keep_b += 1;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let (_, bonus) = sampler.verify_or_sample_from_topk(&rows[drafts.len()], params, None);
+                out_toks.push(bonus);
+            }
+        } else {
+            let logits_all = &trunk_out.logits;
+            let vocab = self.cfg.vocab_size;
+            let rp_active = (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0;
+            let mut tmp_hist = if rp_active {
+                let start = history.len().saturating_sub(params.repeat_last_n + b_cnt + 2);
+                let mut v = history[start..].to_vec();
+                if v.last().copied() != Some(cur_tok) {
+                    v.push(cur_tok);
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let mut all_ok = true;
+            for (i, &dt) in drafts.iter().enumerate() {
+                let (ok, tok) = sampler.verify_or_sample_draft(
+                    &logits_all[i * vocab..(i + 1) * vocab],
+                    &tmp_hist,
+                    params,
+                    Some(dt),
+                );
+                out_toks.push(tok);
+                if ok {
+                    if rp_active {
+                        tmp_hist.push(tok);
+                    }
+                    accepted += 1;
+                    keep_b += 1;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let (_, bonus) = sampler.verify_or_sample_draft(
+                    &logits_all[drafts.len() * vocab..(drafts.len() + 1) * vocab],
+                    &tmp_hist,
+                    params,
+                    None,
+                );
+                out_toks.push(bonus);
+            }
+        }
+
+        if slot.has_recurrent && keep_b < b_cnt {
+            let snap_idx = keep_b - 1;
+            if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.restore_gpu_snap(dev0, dev1, slot.id, snap_idx);
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.restore_gpu_snap(rocm, slot.id, snap_idx);
+            }
+        }
+        drop(step_guard);
+        drop(_dual_guard);
+
+        slot.tokens.push(cur_tok);
+        for &dt in drafts.iter().take(keep_b - 1) {
+            slot.tokens.push(dt);
+        }
+        slot.ple_token_hist.truncate(base_hist_len + keep_b);
+        slot.n_past = pos + keep_b;
+        Ok((draft_proposed, accepted, out_toks))
+    }
+
+    /// Adaptive prompt-lookup N-gram speculative drafter (`n = 4 -> 3 -> 2`, recent 8192-token window).
+    /// 100% lossless when verified against target logits.
     pub fn propose_ngram_drafts(&self, history: &[u32], max_draft: usize) -> Vec<u32> {
         if max_draft == 0 || history.len() < 4 {
             return Vec::new();
         }
-        let n = 2usize.min(history.len() - 1);
-        let needle = &history[history.len() - n..];
-        let mut i = history.len().saturating_sub(n + 1);
-        while i > 0 {
-            i -= 1;
-            if &history[i..i + n] == needle {
-                let start = i + n;
-                let end = (start + max_draft).min(history.len() - n);
-                if end > start {
-                    return history[start..end].to_vec();
+        let win_start = history.len().saturating_sub(8192);
+        let win = &history[win_start..];
+        for n in [4usize, 3, 2] {
+            if win.len() < n + 2 {
+                continue;
+            }
+            let needle = &win[win.len() - n..];
+            let mut i = win.len() - n;
+            while i > 0 {
+                i -= 1;
+                if &win[i..i + n] == needle {
+                    let start = i + n;
+                    let end = (start + max_draft).min(win.len() - n);
+                    if end > start {
+                        return win[start..end].to_vec();
+                    }
                 }
             }
         }
@@ -3364,6 +3600,14 @@ pub mod tests {
         }
         let mut muse_opts = LoadOptions::default();
         muse_opts.n_ctx = 32;
+        let m_muse_cpu = Model::load(&p_muse, HybridEngine::init(BackendChoice::Cpu, None, 2, None), muse_opts.clone(), None).unwrap();
+        let mut pool_mc = m_muse_cpu.new_kv_pool();
+        let seq12: Vec<u32> = vec![5, 6, 7, 8, 9, 10, 11, 12, 5, 6, 7, 8];
+        let (smc, _, _) = pool_mc.acquire_slot(&seq12).unwrap();
+        let logits_m_cpu = m_muse_cpu.eval_tokens(&mut pool_mc.slots[smc], &seq12);
+        assert_eq!(logits_m_cpu.len(), 16);
+        assert!(logits_m_cpu.iter().all(|v| v.is_finite()));
+
         let m_muse = Model::load(&p_muse, HybridEngine::init(BackendChoice::Auto, None, 2, None), muse_opts, None).unwrap();
         assert!(m_muse.cfg.arch.is_muse_glimmer());
         // `<|eom|>` (id 3) must NEVER be a stop token; `<|eot|>` (id 4) MUST be a stop token!
@@ -3374,12 +3618,17 @@ pub mod tests {
         assert_eq!(pool_m.slots[0].layers[0].sliding_window, 4);
         assert_eq!(pool_m.slots[0].layers[0].ring_cap, 8);
         assert_eq!(pool_m.slots[0].layers[1].sliding_window, 0);
-        // Evaluate 12 tokens (wraps the 8-slot SWA ring buffer!) and verify finite logits + rewind guard
-        let seq12: Vec<u32> = vec![5, 6, 7, 8, 9, 10, 11, 12, 5, 6, 7, 8];
+        // Evaluate 12 tokens (wraps the 8-slot SWA ring buffer!) and verify GPU parity + rewind guard
         let (sm, _, _) = pool_m.acquire_slot(&seq12).unwrap();
         let logits_m = m_muse.eval_tokens(&mut pool_m.slots[sm], &seq12);
         assert_eq!(logits_m.len(), 16);
         assert!(logits_m.iter().all(|v| v.is_finite()));
+        let muse_diff = logits_m_cpu
+            .iter()
+            .zip(logits_m.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(muse_diff < 3e-3, "muse-glimmer GPU vs CPU logits diff={}", muse_diff);
         pool_m.release_slot(sm);
         // Small rewind within slack (`12 -> 10`, rewind 2 <= `8 - 4 = 4`) reuses LCP=10!
         let mut seq_small_rew = seq12[..10].to_vec();

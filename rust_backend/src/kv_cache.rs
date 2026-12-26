@@ -332,15 +332,16 @@ impl Slot {
     ) -> Self {
         let mut layers = Vec::with_capacity(specs.len());
         for sp in specs {
-            let (l_ctx, l_dim, sw, rcap) = if sp.has_kv {
-                if sp.sliding_window > 0 && sp.sliding_window < n_ctx {
-                    let cap = sp.sliding_window.saturating_mul(2).min(n_ctx);
-                    (cap, kv_dim, sp.sliding_window, cap)
-                } else {
-                    (n_ctx, kv_dim, sp.sliding_window, 0)
-                }
+            let (sw, rcap) = if sp.sliding_window > 0 && sp.sliding_window < n_ctx {
+                let cap = sp.sliding_window.saturating_mul(2).min(n_ctx);
+                (sp.sliding_window, cap)
             } else {
-                (0, 0, 0, 0)
+                (sp.sliding_window, 0)
+            };
+            let (l_ctx, l_dim) = if sp.has_kv {
+                (if rcap > 0 { rcap } else { n_ctx }, kv_dim)
+            } else {
+                (0, 0)
             };
             layers.push(LayerKvCache {
                 k: KvVec::new(ctk, l_ctx, l_dim),

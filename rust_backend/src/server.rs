@@ -931,6 +931,9 @@ fn generate_for_prompt(
         let want_mtp = state.model.opts.spec_type == SpecType::DraftMtp
             && state.model.cfg.n_nextn_layers > 0
             && state.model.opts.spec_draft_n_max > 0;
+        let want_ngram = !want_mtp
+            && state.model.opts.spec_draft_n_max > 0
+            && matches!(state.model.opts.spec_type, SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash);
         let is_greedy = params.temperature <= 1e-5;
 
         let (first_id_opt, first_topk, mut logits) = state.model.eval_tokens_prefill_with_params(
@@ -1081,6 +1084,15 @@ fn generate_for_prompt(
                         }
                         let step = if want_mtp {
                             state.model.rocm_mtp_step_with_sampler(
+                                &mut slot,
+                                cur_tok,
+                                state.model.opts.spec_draft_n_max,
+                                &mut sampler,
+                                &history,
+                                params,
+                            )
+                        } else if want_ngram {
+                            state.model.rocm_ngram_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
                                 state.model.opts.spec_draft_n_max,

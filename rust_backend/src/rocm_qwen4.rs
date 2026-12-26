@@ -1853,6 +1853,271 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
     }
 }
 
+// ---- Standard / Muse Glimmer QKV Prep (optional QKV biases, optional QK-norm, NoPE/NeoX/NORM RoPE, Ring-Buffer SWA or Paged KV) ----
+extern "C" __global__ void qkv_prep_std_kv_k(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_bias,
+    const float* __restrict__ k_bias,
+    const float* __restrict__ v_bias,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    const int* __restrict__ page_table,
+    float* __restrict__ q_out,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
+    int n_heads, int n_kv_heads, int hd, int rope_dim, float freq_base, float eps,
+    int pos0, int b_cnt, int kv_is_q8, int rope_mode, int ring_cap, int ring_base
+) {
+    int h = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    int total_h = n_heads + 2 * n_kv_heads;
+    if (h >= total_h || b >= b_cnt) return;
+    int lane = threadIdx.x;
+    int pos = pos0 + b;
+    int phys_pos = (ring_cap > 0)
+        ? (ring_base + (pos % ring_cap))
+        : ((page_table[pos >> 8] << 8) | (pos & 255));
+    __shared__ float sbuf[256];
+
+    if (h < n_heads) {
+        int q_dim = n_heads * hd;
+        const float* src = q_in + (size_t)b * q_dim + h * hd;
+        float* qo = q_out + ((size_t)b * n_heads + h) * hd;
+        float ss = 0.0f;
+        for (int i = lane; i < hd; i += 32) {
+            float v = src[i] + (q_bias ? q_bias[h * hd + i] : 0.0f);
+            sbuf[i] = v;
+            ss += v * v;
+        }
+        if (q_norm_w) {
+            ss = warp_sum_all(ss);
+            float inv = rsqrtf((ss / (float)hd) + eps);
+            for (int i = lane; i < hd; i += 32) {
+                sbuf[i] = sbuf[i] * inv * q_norm_w[i];
+            }
+        }
+        __syncwarp();
+        int half = rope_dim / 2;
+        if (rope_mode == 1) {
+            for (int i = lane; i < half; i += 32) {
+                float theta = (float)pos * powf(freq_base, -2.0f * (float)i / (float)rope_dim);
+                float sn, cs;
+                __sincosf(theta, &sn, &cs);
+                float x0 = sbuf[i];
+                float x1 = sbuf[i + half];
+                sbuf[i]        = x0 * cs - x1 * sn;
+                sbuf[i + half] = x0 * sn + x1 * cs;
+            }
+        } else if (rope_mode == 2) {
+            for (int i = lane; i < half; i += 32) {
+                float theta = (float)pos * powf(freq_base, -2.0f * (float)i / (float)rope_dim);
+                float sn, cs;
+                __sincosf(theta, &sn, &cs);
+                float x0 = sbuf[2 * i];
+                float x1 = sbuf[2 * i + 1];
+                sbuf[2 * i]     = x0 * cs - x1 * sn;
+                sbuf[2 * i + 1] = x0 * sn + x1 * cs;
+            }
+        }
+        __syncwarp();
+        for (int i = lane; i < hd; i += 32) qo[i] = sbuf[i];
+    } else if (h < n_heads + n_kv_heads) {
+        int kvh = h - n_heads;
+        int kv_dim = n_kv_heads * hd;
+        const float* src = k_in + (size_t)b * kv_dim + kvh * hd;
+        float ss = 0.0f;
+        for (int i = lane; i < hd; i += 32) {
+            float v = src[i] + (k_bias ? k_bias[kvh * hd + i] : 0.0f);
+            sbuf[i] = v;
+            ss += v * v;
+        }
+        if (k_norm_w) {
+            ss = warp_sum_all(ss);
+            float inv = rsqrtf((ss / (float)hd) + eps);
+            for (int i = lane; i < hd; i += 32) {
+                sbuf[i] = sbuf[i] * inv * k_norm_w[i];
+            }
+        }
+        __syncwarp();
+        int half = rope_dim / 2;
+        if (rope_mode == 1) {
+            for (int i = lane; i < half; i += 32) {
+                float theta = (float)pos * powf(freq_base, -2.0f * (float)i / (float)rope_dim);
+                float sn, cs;
+                __sincosf(theta, &sn, &cs);
+                float x0 = sbuf[i];
+                float x1 = sbuf[i + half];
+                sbuf[i]        = x0 * cs - x1 * sn;
+                sbuf[i + half] = x0 * sn + x1 * cs;
+            }
+        } else if (rope_mode == 2) {
+            for (int i = lane; i < half; i += 32) {
+                float theta = (float)pos * powf(freq_base, -2.0f * (float)i / (float)rope_dim);
+                float sn, cs;
+                __sincosf(theta, &sn, &cs);
+                float x0 = sbuf[2 * i];
+                float x1 = sbuf[2 * i + 1];
+                sbuf[2 * i]     = x0 * cs - x1 * sn;
+                sbuf[2 * i + 1] = x0 * sn + x1 * cs;
+            }
+        }
+        __syncwarp();
+        if (kv_is_q8) {
+            int nb_h = hd / 32;
+            size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
+            uint8_t* dst = k_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
+            for (int bi = 0; bi < nb_h; ++bi) {
+                float v = sbuf[bi * 32 + lane];
+                float amax = warp_max_all(v < 0.0f ? -v : v);
+                float d = amax * (1.0f / 127.0f);
+                float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(v * id);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                uint8_t* blk = dst + bi * 34;
+                if (lane == 0) *(uint16_t*)blk = f32_to_f16(d);
+                ((int8_t*)(blk + 2))[lane] = (int8_t)q;
+            }
+        } else {
+            uint16_t* dst = ((uint16_t*)k_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+            for (int i = lane; i < hd; i += 32) dst[i] = f32_to_f16(sbuf[i]);
+        }
+    } else {
+        int kvh = h - n_heads - n_kv_heads;
+        int kv_dim = n_kv_heads * hd;
+        const float* src = v_in + (size_t)b * kv_dim + kvh * hd;
+        if (kv_is_q8) {
+            int nb_h = hd / 32;
+            size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
+            uint8_t* dst = v_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
+            for (int bi = 0; bi < nb_h; ++bi) {
+                float v = src[bi * 32 + lane] + (v_bias ? v_bias[kvh * hd + bi * 32 + lane] : 0.0f);
+                float amax = warp_max_all(v < 0.0f ? -v : v);
+                float d = amax * (1.0f / 127.0f);
+                float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(v * id);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                uint8_t* blk = dst + bi * 34;
+                if (lane == 0) *(uint16_t*)blk = f32_to_f16(d);
+                ((int8_t*)(blk + 2))[lane] = (int8_t)q;
+            }
+        } else {
+            uint16_t* dst = ((uint16_t*)v_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+            for (int i = lane; i < hd; i += 32) {
+                float v = src[i] + (v_bias ? v_bias[kvh * hd + i] : 0.0f);
+                dst[i] = f32_to_f16(v);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void rms_norm_residual_add_k(
+    float* __restrict__ res,
+    const float* __restrict__ proj,
+    const float* __restrict__ norm_w,
+    int d, float eps, int b_cnt
+) {
+    int b = (int)blockIdx.x;
+    if (b >= b_cnt) return;
+    int off = b * d;
+    if (!norm_w) {
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            res[off + i] += proj[off + i];
+        }
+        return;
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float v = proj[off + i];
+        ss += v * v;
+    }
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    ss = warp_sum(ss);
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = blockDim.x >> 5;
+        float t = (lane < nw) ? sm[lane] : 0.0f;
+        t = warp_sum_all(t);
+        if (lane == 0) sm[0] = rsqrtf((t / (float)d) + eps);
+    }
+    __syncthreads();
+    float sc = sm[0];
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        res[off + i] += proj[off + i] * sc * norm_w[i];
+    }
+}
+
+extern "C" __global__ void swiglu_dense_f32_k(
+    const float* __restrict__ g_or_gu,
+    const float* __restrict__ up_opt,
+    float* __restrict__ h_out,
+    int ff, int b_cnt
+) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int b = (int)blockIdx.y;
+    if (i >= ff || b >= b_cnt) return;
+    float g, u;
+    if (up_opt) {
+        g = g_or_gu[(size_t)b * ff + i];
+        u = up_opt[(size_t)b * ff + i];
+    } else {
+        g = g_or_gu[(size_t)b * 2 * ff + i];
+        u = g_or_gu[(size_t)b * 2 * ff + ff + i];
+    }
+    h_out[(size_t)b * ff + i] = silu_f(g) * u;
+}
+
+extern "C" __global__ void swiglu_dense_q8_1_k(
+    const float* __restrict__ g_or_gu,
+    const float* __restrict__ up_opt,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int ff, int b_cnt
+) {
+    int bi = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    int nb_ff = ff / 32;
+    if (bi >= nb_ff || b >= b_cnt) return;
+    int lane = threadIdx.x;
+    int i = bi * 32 + lane;
+    float g, u;
+    if (up_opt) {
+        g = g_or_gu[(size_t)b * ff + i];
+        u = up_opt[(size_t)b * ff + i];
+    } else {
+        g = g_or_gu[(size_t)b * 2 * ff + i];
+        u = g_or_gu[(size_t)b * 2 * ff + ff + i];
+    }
+    float v = silu_f(g) * u;
+    h_out[(size_t)b * ff + i] = v;
+    float amax = warp_max_all(v < 0.0f ? -v : v);
+    float d = amax * (1.0f / 127.0f);
+    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    int qsum = warp_sum_i_all(q);
+    int g0 = (lane & ~3);
+    int q0 = FERRUM_SHFL(q, g0 + 0);
+    int q1 = FERRUM_SHFL(q, g0 + 1);
+    int q2 = FERRUM_SHFL(q, g0 + 2);
+    int q3 = FERRUM_SHFL(q, g0 + 3);
+    int qb = b * nb_ff + bi;
+    if ((lane & 3) == 0) {
+        hq_out[qb].qs[lane >> 2] =
+            (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+    }
+    if (lane == 0) {
+        hq_out[qb].d = d;
+        hq_out[qb].s = d * (float)qsum;
+    }
+}
+
 // ---- Qwen4 QSA Lightning Indexer Kernels (kpool=4, top_k=2048 -> O(1) 64K attention!) ----
 extern "C" __global__ void qsa_write_raw_k(
     const float* __restrict__ k_raw,
@@ -2159,7 +2424,8 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     float* __restrict__ part_l,
     float* __restrict__ part_acc,
     float* __restrict__ out_direct,
-    int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_is_q8, int sel_stride
+    int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_is_q8, int sel_stride,
+    int swa_win, int ring_cap, int ring_base
 ) {
     __shared__ float sk_lds[2][256];
     __shared__ float sv_lds[2][256];
@@ -2179,7 +2445,8 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
 
     int sel_n = (sel_pos_all && sel_len_all) ? sel_len_all[b] : -1;
     bool use_sel = (sel_n >= 0);
-    int n_attend = use_sel ? sel_n : (pos0 + b + 1);
+    int start_t = (!use_sel && swa_win > 0 && (pos0 + b + 1) > swa_win) ? (pos0 + b + 1 - swa_win) : 0;
+    int n_attend = use_sel ? sel_n : ((pos0 + b + 1) - start_t);
     const int* sel_b = use_sel ? (sel_pos_all + (size_t)b * sel_stride) : nullptr;
 
     int chunk = (n_attend + split_k - 1) / split_k;
@@ -2206,8 +2473,10 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
 
     for (int idx = i0; idx < i1; ++idx) {
         int buf = (idx - i0) & 1;
-        int t = use_sel ? sel_b[idx] : idx;
-        int phys_pos = (page_table[t >> 8] << 8) | (t & 255);
+        int t = use_sel ? sel_b[idx] : (start_t + idx);
+        int phys_pos = (ring_cap > 0)
+            ? (ring_base + (t % ring_cap))
+            : ((page_table[t >> 8] << 8) | (t & 255));
         if (kv_is_q8) {
             const uint8_t* kp = k_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
             const uint8_t* vp = v_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
@@ -2254,11 +2523,14 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     if (split_k == 1) {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         float* od = out_direct + ((size_t)b * n_heads + h) * hd;
-        const float* gd = gate_all + ((size_t)b * n_heads + h) * hd;
+        const float* gd = gate_all ? (gate_all + ((size_t)b * n_heads + h) * hd) : nullptr;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             int d = k * 32 + lane;
-            if (k < per_lane && d < hd) od[d] = acc[k] * inv_l * sigmoid_f(gd[d]);
+            if (k < per_lane && d < hd) {
+                float gm = gd ? sigmoid_f(gd[d]) : 1.0f;
+                od[d] = acc[k] * inv_l * gm;
+            }
         }
     } else {
         size_t oidx = ((size_t)b * n_heads + h) * split_k + sk;
@@ -2306,11 +2578,14 @@ extern "C" __global__ void gqa_splitk_reduce_gate_k(
     }
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     float* od = out + ((size_t)b * n_heads + h) * hd;
-    const float* gd = gate_all + ((size_t)b * n_heads + h) * hd;
+    const float* gd = gate_all ? (gate_all + ((size_t)b * n_heads + h) * hd) : nullptr;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         int d = k * 32 + lane;
-        if (k < per_lane && d < hd) od[d] = acc[k] * inv_l * sigmoid_f(gd[d]);
+        if (k < per_lane && d < hd) {
+            float gm = gd ? sigmoid_f(gd[d]) : 1.0f;
+            od[d] = acc[k] * inv_l * gm;
+        }
     }
 }
 
@@ -2704,6 +2979,8 @@ struct SharedLayerPool {
     idx_raw_host: *mut core::ffi::c_void,
     idx_raw_dev: *mut core::ffi::c_void,
     qsa_kpool: usize,
+    swa_win: usize,
+    ring_cap: usize,
 }
 
 unsafe impl Send for SharedLayerPool {}
@@ -2940,6 +3217,10 @@ struct Kernels {
     deltanet_step: *mut core::ffi::c_void,
     ssm_norm_gate: *mut core::ffi::c_void,
     qkv_prep_imrope_kv: *mut core::ffi::c_void,
+    qkv_prep_std_kv: *mut core::ffi::c_void,
+    rms_norm_residual_add: *mut core::ffi::c_void,
+    swiglu_dense_f32: *mut core::ffi::c_void,
+    swiglu_dense_q8_1: *mut core::ffi::c_void,
     qsa_write_raw: *mut core::ffi::c_void,
     qsa_pool_blocks: *mut core::ffi::c_void,
     qsa_q_norm_rope: *mut core::ffi::c_void,
@@ -3165,8 +3446,11 @@ impl RocmQwen4Plan {
         shard: ShardSpec,
     ) -> Result<Self, String> {
         rocm.set_device_active();
-        if !full_cfg.arch.is_qwen4() {
-            return Err("not qwen4exp".to_string());
+        if !full_cfg.arch.is_qwen4() && !full_cfg.arch.is_muse_glimmer() {
+            return Err("unsupported stream arch".to_string());
+        }
+        if full_cfg.head_dim > 256 {
+            return Err("head_dim > 256".to_string());
         }
         let mut lcfg_owned = full_cfg.clone();
         let (layer_start, layer_end, has_mtp, ep_exp_base, ep_exp_count, shared_exp_enabled) = match shard {
@@ -3181,6 +3465,9 @@ impl RocmQwen4Plan {
                 lcfg_owned.ssm_time_step_rank = nv_local;
                 lcfg_owned.ssm_inner_size = nv_local * full_cfg.ssm_state_size;
                 lcfg_owned.vocab_size = vocab_local;
+                if full_cfg.n_ff >= 2 && full_cfg.n_ff % 2 == 0 {
+                    lcfg_owned.n_ff = full_cfg.n_ff / 2;
+                }
                 let ep_b = if moe_ep { Some(ep_base) } else { None };
                 (0, full_cfg.n_layers, full_cfg.n_nextn_layers > 0, ep_b, ep_count, shared_enabled)
             }
@@ -3244,6 +3531,10 @@ impl RocmQwen4Plan {
             deltanet_step: get_k("gated_deltanet_step_vgpr")?,
             ssm_norm_gate: get_k("ssm_norm_gate_k")?,
             qkv_prep_imrope_kv: get_k("qkv_prep_imrope_kv_k")?,
+            qkv_prep_std_kv: get_k("qkv_prep_std_kv_k")?,
+            rms_norm_residual_add: get_k("rms_norm_residual_add_k")?,
+            swiglu_dense_f32: get_k("swiglu_dense_f32_k")?,
+            swiglu_dense_q8_1: get_k("swiglu_dense_q8_1_k")?,
             qsa_write_raw: get_k("qsa_write_raw_k")?,
             qsa_pool_blocks: get_k("qsa_pool_blocks_k")?,
             qsa_q_norm_rope: get_k("qsa_q_norm_rope_k")?,
@@ -3304,10 +3595,19 @@ impl RocmQwen4Plan {
                     idx_raw_host: std::ptr::null_mut(),
                     idx_raw_dev: std::ptr::null_mut(),
                     qsa_kpool: 0,
+                    swa_win: 0,
+                    ring_cap: 0,
                 });
                 continue;
             }
-            let k_bytes = pool_cap_tokens * kv_row_bytes;
+            let swa_win = if l < cfg.n_layers { cfg.layer_sliding_window(l) } else { 0 };
+            let ring_cap = if swa_win > 0 && swa_win < slot_ctx {
+                swa_win.saturating_mul(2).min(slot_ctx)
+            } else {
+                0
+            };
+            let kv_cap_tokens = if ring_cap > 0 { ns * ring_cap } else { pool_cap_tokens };
+            let k_bytes = kv_cap_tokens * kv_row_bytes;
             let kp = rocm.raw_alloc_dev(k_bytes)?;
             let vp = rocm.raw_alloc_dev(k_bytes)?;
             unsafe {
@@ -3351,6 +3651,8 @@ impl RocmQwen4Plan {
                 idx_raw_host,
                 idx_raw_dev,
                 qsa_kpool,
+                swa_win,
+                ring_cap,
             });
         }
 
@@ -3434,7 +3736,7 @@ impl RocmQwen4Plan {
 
         // 2. Allocate reusable scratch buffers in VRAM for up to MAX_BATCH tokens.
         let mb = MAX_BATCH;
-        let max_ff = cfg.n_ff_exp.max(cfg.n_ff_shexp).max(512);
+        let max_ff = cfg.n_ff.max(cfg.n_ff_exp).max(cfg.n_ff_shexp).max(512);
         let qk_dim = cfg.ssm_group_count * cfg.ssm_state_size;
         let v_dim = cfg.ssm_inner_size;
         let conv_dim = qk_dim * 2 + v_dim;
@@ -3442,7 +3744,7 @@ impl RocmQwen4Plan {
         let ple_in_dim = cfg.ple_n_heads * cfg.ple_head_dim;
         let max_q_dim = (cfg.n_heads * cfg.head_dim * 2).max(conv_dim + v_dim);
         let top_k = cfg.n_experts_used.max(1);
-        let max_q8_blocks = mb * (hc_dim.max(max_ff * top_k).max(d * 2) / 32).max(1);
+        let max_q8_blocks = mb * ((hc_dim.max(max_ff * top_k).max(d * 2) + 31) / 32).max(1);
         let q8_blk_bytes = 40usize;
         let scratch_vram_bytes = std::cell::Cell::new(0u64);
         let mut scratch_mapped_bytes = 0u64;
@@ -3504,9 +3806,9 @@ impl RocmQwen4Plan {
         let arena_bytes = hc_need.max(ple_need).max(dn_need).max(fa_need).max(moe_need).max(mtp_need);
         let arena = alloc_dev_tracked(arena_bytes)?;
         let q_dn = align256(mb * (v_dim / 32).max(1) * q8_blk_bytes);
-        let q_fa = align256(mb * (q_dim / 32).max(1) * q8_blk_bytes);
+        let q_fa = align256(mb * ((q_dim + 31) / 32).max(1) * q8_blk_bytes);
         let q_moe = align256(mb * top_k * (max_ff / 32).max(1) * q8_blk_bytes);
-        let q_sh = align256(mb * (max_ff / 32).max(1) * q8_blk_bytes);
+        let q_sh = align256(mb * ((max_ff + 31) / 32).max(1) * q8_blk_bytes);
         let q_mtp = align256(mb * hc * ((d * 2) / 32).max(1) * q8_blk_bytes);
         let q_arena_bytes = q_dn.max(q_fa).max(q_moe).max(q_sh).max(q_mtp);
         let q_arena = alloc_dev_tracked(q_arena_bytes)?;
@@ -3624,11 +3926,12 @@ impl RocmQwen4Plan {
         let phys_budget_rem = total_vram.saturating_sub(already_hip.saturating_add(eff_reserve));
         let driver_free_rem = free_vram.saturating_sub(req_reserve);
         let mut vram_rem = phys_budget_rem.min(driver_free_rem);
+        let tied_output = !gguf.tensors.contains_key("output.weight");
         let mut names: Vec<(u8, usize, String)> = gguf
             .tensors
             .keys()
-            .filter(|nm| !nm.contains("per_layer_token_embd") && tensor_needed_for_shard(nm, full_cfg.n_layers, shard))
-            .map(|nm| (crate::model::priority_tier(nm), crate::model::layer_index_of(nm), nm.clone()))
+            .filter(|nm| !nm.contains("per_layer_token_embd") && tensor_needed_for_shard(nm, full_cfg.n_layers, shard, tied_output))
+            .map(|nm| (crate::model::priority_tier_with_tied(nm, tied_output), crate::model::layer_index_of(nm), nm.clone()))
             .collect();
         names.sort();
 
@@ -3646,7 +3949,7 @@ impl RocmQwen4Plan {
             // Prefer keeping critical tiers 0..3 (including `blk.40` MTP dense & MoE!) + trunk MoE layers (>= n_cpu_moe) in VRAM!
             let prefer_vram = tier <= 3 || (tier == 4 && lidx >= n_cpu_moe);
             let (sharded_opt, sh_cols, sh_rows, sh_qt) = shard_tensor_bytes(
-                &name, raw, ti, full_cfg, shard,
+                &name, raw, ti, full_cfg, shard, tied_output,
             );
             let base_bytes = sharded_opt.as_deref().unwrap_or(raw);
             // Convert small 1D F16/BF16 tensors or 2D conv1d weights directly to F32 on GPU.
@@ -3738,6 +4041,16 @@ impl RocmQwen4Plan {
     #[inline]
     pub fn mtp_d2_margin(&self) -> f32 {
         self.mtp_d2_margin
+    }
+
+    pub fn min_swa_chunk_limit(&self) -> usize {
+        self.shared_layers
+            .iter()
+            .filter(|lp| lp.ring_cap > 0)
+            .map(|lp| (lp.ring_cap.saturating_sub(lp.swa_win) + 1).max(1))
+            .min()
+            .unwrap_or(MAX_BATCH)
+            .min(MAX_BATCH)
     }
 
     pub fn lock_decode_step(&self) -> DecodeStepGuard<'_> {
@@ -4492,7 +4805,10 @@ impl RocmQwen4Plan {
             let mut ski = split_k as i32;
             let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
             let mut sel_st = self.sc.qsa_sel_stride as i32;
-            let mut ps: [*mut core::ffi::c_void; 18] = [
+            let mut swa0 = 0i32;
+            let mut rcap0 = 0i32;
+            let mut rbase0 = 0i32;
+            let mut ps: [*mut core::ffi::c_void; 21] = [
                 &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
                 &mut gp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
                 &mut spp as *mut _ as *mut _, &mut slen as *mut _ as *mut _,
@@ -4500,7 +4816,8 @@ impl RocmQwen4Plan {
                 &mut pa as *mut _ as *mut _, &mut od as *mut _ as *mut _,
                 &mut nh as *mut _ as *mut _, &mut nkv as *mut _ as *mut _, &mut hd as *mut _ as *mut _,
                 &mut p0 as *mut _ as *mut _, &mut ski as *mut _ as *mut _, &mut q8f as *mut _ as *mut _,
-                &mut sel_st as *mut _ as *mut _,
+                &mut sel_st as *mut _ as *mut _, &mut swa0 as *mut _ as *mut _,
+                &mut rcap0 as *mut _ as *mut _, &mut rbase0 as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(
                 self.k.gqa_paged_shared_decode,
@@ -4532,6 +4849,354 @@ impl RocmQwen4Plan {
         }
         self.launch_quant(rocm, self.sc.fa_out, self.sc.fa_out_q, b_cnt * q_dim);
         self.launch_gemm(rocm, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, b_cnt, cfg.n_embd);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_std_rms_norm(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        norm_name: &str,
+        x_in: *mut core::ffi::c_void,
+        out: *mut core::ffi::c_void,
+        out_q: *mut core::ffi::c_void,
+        b_cnt: usize,
+    ) {
+        let d = cfg.n_embd;
+        let Some(nw) = self.weights.get(norm_name) else {
+            let _ = rocm.raw_d2d_async(out, x_in, b_cnt * d * 4);
+            if !out_q.is_null() {
+                self.launch_quant(rocm, out, out_q, b_cnt * d);
+            }
+            return;
+        };
+        if !out_q.is_null() && d % 32 == 0 {
+            let mut xp = x_in;
+            let mut wp = nw.ptr;
+            let mut op = out;
+            let mut oq = out_q;
+            let mut gs = d as i32;
+            let mut ng = 1i32;
+            let mut ep = cfg.rms_eps;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
+                &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+                &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
+                &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
+                &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+        } else {
+            self.launch_grouped_norm(rocm, x_in, nw.ptr, out, d, 1, cfg.rms_eps, b_cnt);
+            if !out_q.is_null() {
+                self.launch_quant(rocm, out, out_q, b_cnt * d);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_std_attn_layer(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        layer_idx: usize,
+        pre: &str,
+        slot_id: usize,
+        pt_dev: *mut core::ffi::c_void,
+        pos0: usize,
+        b_cnt: usize,
+    ) {
+        let slp = &self.shared_layers[layer_idx];
+        if slp.k_pool_ptr.is_null() {
+            return;
+        }
+        let (Some(&wq), Some(&wk), Some(&wv)) = (
+            self.weights.get(&format!("{}.attn_q.weight", pre)),
+            self.weights.get(&format!("{}.attn_k.weight", pre)),
+            self.weights.get(&format!("{}.attn_v.weight", pre)),
+        ) else {
+            let _ = rocm.raw_memset_async(self.sc.block_out, 0, b_cnt * cfg.n_embd * 4);
+            return;
+        };
+        let Some(&wo) = self
+            .weights
+            .get(&format!("{}.attn_output.weight", pre))
+            .or_else(|| self.weights.get(&format!("{}.attn_out.weight", pre)))
+        else {
+            let _ = rocm.raw_memset_async(self.sc.block_out, 0, b_cnt * cfg.n_embd * 4);
+            return;
+        };
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.kv_dim();
+        self.launch_gemm(rocm, wq, self.sc.block_in, self.sc.block_in_q, self.sc.fa_qg, b_cnt, q_dim);
+        self.launch_gemm(rocm, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, b_cnt, kv_dim);
+        self.launch_gemm(rocm, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, b_cnt, kv_dim);
+
+        let qb = self.weights.get(&format!("{}.attn_q.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let kb = self.weights.get(&format!("{}.attn_k.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let vb = self.weights.get(&format!("{}.attn_v.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let qnw = self.weights.get(&format!("{}.attn_q_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let knw = self.weights.get(&format!("{}.attn_k_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let rope_mode: i32 = if !cfg.layer_uses_rope(layer_idx) {
+            0
+        } else if cfg.rope_is_norm {
+            2
+        } else {
+            1
+        };
+        let ring_cap = slp.ring_cap as i32;
+        let ring_base = (slot_id * slp.ring_cap) as i32;
+        {
+            let mut qin = self.sc.fa_qg;
+            let mut kin = self.sc.fa_k;
+            let mut vin = self.sc.fa_v;
+            let mut qbp = qb;
+            let mut kbp = kb;
+            let mut vbp = vb;
+            let mut qnp = qnw;
+            let mut knp = knw;
+            let mut ptp = pt_dev;
+            let mut qo = self.sc.fa_q;
+            let mut kc = slp.k_pool_ptr;
+            let mut vc = slp.v_pool_ptr;
+            let mut nh = cfg.n_heads as i32;
+            let mut nkv = cfg.n_kv_heads as i32;
+            let mut hd = cfg.head_dim as i32;
+            let mut rd = cfg.rope_dim as i32;
+            let mut fb = cfg.rope_freq_base;
+            let mut ep = cfg.rms_eps;
+            let mut p0 = pos0 as i32;
+            let mut bc = b_cnt as i32;
+            let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
+            let mut rm = rope_mode;
+            let mut rcap = ring_cap;
+            let mut rbase = ring_base;
+            let mut ps: [*mut core::ffi::c_void; 24] = [
+                &mut qin as *mut _ as *mut _, &mut kin as *mut _ as *mut _, &mut vin as *mut _ as *mut _,
+                &mut qbp as *mut _ as *mut _, &mut kbp as *mut _ as *mut _, &mut vbp as *mut _ as *mut _,
+                &mut qnp as *mut _ as *mut _, &mut knp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
+                &mut qo as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
+                &mut nh as *mut _ as *mut _, &mut nkv as *mut _ as *mut _, &mut hd as *mut _ as *mut _,
+                &mut rd as *mut _ as *mut _, &mut fb as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
+                &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _, &mut q8f as *mut _ as *mut _,
+                &mut rm as *mut _ as *mut _, &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _,
+            ];
+            let gx = (cfg.n_heads + 2 * cfg.n_kv_heads) as u32;
+            let _ = rocm.raw_launch(self.k.qkv_prep_std_kv, gx, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+        }
+
+        let max_pos = pos0 + b_cnt;
+        let eff_attend = if slp.swa_win > 0 { max_pos.min(slp.swa_win) } else { max_pos };
+        let split_k = if b_cnt <= 4 {
+            if eff_attend >= 512 {
+                16usize
+            } else if eff_attend >= 256 {
+                8usize
+            } else {
+                1usize
+            }
+        } else if eff_attend >= 256 {
+            PREFILL_SPLIT_K
+        } else {
+            1usize
+        };
+        let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
+        let g_tile = group.min(16);
+        let n_gtiles = (group + g_tile - 1) / g_tile;
+        {
+            let mut qp = self.sc.fa_q;
+            let mut kc = slp.k_pool_ptr;
+            let mut vc = slp.v_pool_ptr;
+            let mut gp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut ptp = pt_dev;
+            let mut spp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut slen: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut pm = self.sc.fa_pm;
+            let mut pl = self.sc.fa_pl;
+            let mut pa = self.sc.fa_pa;
+            let mut od = self.sc.fa_out;
+            let mut nh = cfg.n_heads as i32;
+            let mut nkv = cfg.n_kv_heads as i32;
+            let mut hd = cfg.head_dim as i32;
+            let mut p0 = pos0 as i32;
+            let mut ski = split_k as i32;
+            let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
+            let mut sel_st = 0i32;
+            let mut swa = slp.swa_win as i32;
+            let mut rcap = ring_cap;
+            let mut rbase = ring_base;
+            let mut ps: [*mut core::ffi::c_void; 21] = [
+                &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
+                &mut gp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
+                &mut spp as *mut _ as *mut _, &mut slen as *mut _ as *mut _,
+                &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _,
+                &mut pa as *mut _ as *mut _, &mut od as *mut _ as *mut _,
+                &mut nh as *mut _ as *mut _, &mut nkv as *mut _ as *mut _, &mut hd as *mut _ as *mut _,
+                &mut p0 as *mut _ as *mut _, &mut ski as *mut _ as *mut _, &mut q8f as *mut _ as *mut _,
+                &mut sel_st as *mut _ as *mut _, &mut swa as *mut _ as *mut _,
+                &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(
+                self.k.gqa_paged_shared_decode,
+                (cfg.n_kv_heads * n_gtiles) as u32,
+                split_k as u32,
+                b_cnt as u32,
+                (g_tile * 32) as u32,
+                1,
+                1,
+                0,
+                &mut ps,
+            );
+        }
+        if split_k > 1 {
+            let mut pm = self.sc.fa_pm;
+            let mut pl = self.sc.fa_pl;
+            let mut pa = self.sc.fa_pa;
+            let mut gp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut od = self.sc.fa_out;
+            let mut nh = cfg.n_heads as i32;
+            let mut hd = cfg.head_dim as i32;
+            let mut ski = split_k as i32;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
+                &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _, &mut pa as *mut _ as *mut _,
+                &mut gp as *mut _ as *mut _, &mut od as *mut _ as *mut _,
+                &mut nh as *mut _ as *mut _, &mut hd as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+        }
+        self.launch_quant(rocm, self.sc.fa_out, self.sc.fa_out_q, b_cnt * q_dim);
+        self.launch_gemm(rocm, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, b_cnt, cfg.n_embd);
+    }
+
+    unsafe fn launch_std_post_attn_add(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) {
+        let has_explicit_ffn_norm = self.weights.contains_key(&format!("{}.ffn_norm.weight", pre));
+        let paw = self
+            .weights
+            .get(&format!("{}.attn_post_norm.weight", pre))
+            .or_else(|| {
+                if has_explicit_ffn_norm {
+                    self.weights.get(&format!("{}.post_attention_norm.weight", pre))
+                } else {
+                    None
+                }
+            })
+            .map(|w| w.ptr)
+            .unwrap_or(std::ptr::null_mut());
+        let mut rp = self.sc.res_hc;
+        let mut pp = self.sc.block_out;
+        let mut wp = paw;
+        let mut di = cfg.n_embd as i32;
+        let mut ep = cfg.rms_eps;
+        let mut bc = b_cnt as i32;
+        let mut ps: [*mut core::ffi::c_void; 6] = [
+            &mut rp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+            &mut di as *mut _ as *mut _, &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+        ];
+        let _ = rocm.raw_launch(self.k.rms_norm_residual_add, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+    }
+
+    unsafe fn launch_std_pre_ffn_norm_and_ffn(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) -> bool {
+        let ffn_n = format!("{}.ffn_norm.weight", pre);
+        let alt_n = format!("{}.post_attention_norm.weight", pre);
+        let norm_name = if self.weights.contains_key(&ffn_n) { ffn_n.as_str() } else { alt_n.as_str() };
+        self.launch_std_rms_norm(rocm, cfg, norm_name, self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt);
+
+        if cfg.n_experts > 0 && self.weights.contains_key(&format!("{}.ffn_gate_inp.weight", pre)) {
+            return self.launch_moe_layer(rocm, cfg, pre, b_cnt);
+        }
+        let Some(&wdn) = self.weights.get(&format!("{}.ffn_down.weight", pre)) else {
+            let _ = rocm.raw_memset_async(self.sc.block_out, 0, b_cnt * cfg.n_embd * 4);
+            return false;
+        };
+        let (g_ptr, u_ptr, ff, is_pcie) = if let (Some(&wg), Some(&wu)) = (
+            self.weights.get(&format!("{}.ffn_gate.weight", pre)),
+            self.weights.get(&format!("{}.ffn_up.weight", pre)),
+        ) {
+            let ff = wg.rows;
+            self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, ff);
+            self.launch_gemm(rocm, wu, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, ff);
+            (self.sc.sh_g, self.sc.sh_u, ff, wg.is_mapped || wu.is_mapped || wdn.is_mapped)
+        } else if let Some(&wgu) = self.weights.get(&format!("{}.ffn_gate_up.weight", pre)) {
+            let ff = wgu.rows / 2;
+            // `sh_g` through `sh_h` spans `2 * b_sh >= 2 * mb * max_ff * 4` contiguous bytes.
+            self.launch_gemm(rocm, wgu, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, 2 * ff);
+            (self.sc.sh_g, std::ptr::null_mut(), ff, wgu.is_mapped || wdn.is_mapped)
+        } else {
+            let _ = rocm.raw_memset_async(self.sc.block_out, 0, b_cnt * cfg.n_embd * 4);
+            return false;
+        };
+        if ff > 0 && ff % 32 == 0 {
+            let mut gp = g_ptr;
+            let mut up = u_ptr;
+            let mut hp = self.sc.sh_h;
+            let mut hqp = self.sc.sh_hq;
+            let mut ffi = ff as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _,
+                &mut hp as *mut _ as *mut _, &mut hqp as *mut _ as *mut _,
+                &mut ffi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.swiglu_dense_q8_1, (ff / 32) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+        } else if ff > 0 {
+            let mut gp = g_ptr;
+            let mut up = u_ptr;
+            let mut hp = self.sc.sh_h;
+            let mut ffi = ff as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 5] = [
+                &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _,
+                &mut hp as *mut _ as *mut _, &mut ffi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.swiglu_dense_f32, ((ff as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+            self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, b_cnt * ff);
+        }
+        self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
+        is_pcie
+    }
+
+    unsafe fn launch_std_post_ffn_add(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) {
+        let fpw = self
+            .weights
+            .get(&format!("{}.ffn_post_norm.weight", pre))
+            .or_else(|| self.weights.get(&format!("{}.post_ffw_norm.weight", pre)))
+            .map(|w| w.ptr)
+            .unwrap_or(std::ptr::null_mut());
+        let mut rp = self.sc.res_hc;
+        let mut pp = self.sc.block_out;
+        let mut wp = fpw;
+        let mut di = cfg.n_embd as i32;
+        let mut ep = cfg.rms_eps;
+        let mut bc = b_cnt as i32;
+        let mut ps: [*mut core::ffi::c_void; 6] = [
+            &mut rp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+            &mut di as *mut _ as *mut _, &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+        ];
+        let _ = rocm.raw_launch(self.k.rms_norm_residual_add, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+    }
+
+    unsafe fn launch_output_head_proj(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        res_head_src: *mut core::ffi::c_void,
+        head_b: usize,
+    ) {
+        if cfg.arch.is_qwen4() {
+            self.launch_hc_mix(
+                rocm, cfg,
+                "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight",
+                res_head_src, self.sc.block_in, self.sc.block_in_q, head_b,
+            );
+            if let Some(&wout) = self.weights.get("output.weight") {
+                self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
+            }
+        } else {
+            self.launch_std_rms_norm(rocm, cfg, "output_norm.weight", res_head_src, self.sc.block_in, self.sc.block_in_q, head_b);
+            if let Some(&wout) = self.weights.get("output.weight").or_else(|| self.weights.get("token_embd.weight")) {
+                self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
+            }
+        }
     }
 
     unsafe fn launch_deltanet_layer(
@@ -5085,6 +5750,22 @@ impl RocmQwen4Plan {
 
             for l in 0..cfg.n_layers {
                 let pre = format!("blk.{}", l);
+                if !cfg.arch.is_qwen4() {
+                    self.launch_std_rms_norm(
+                        rocm, cfg, &format!("{}.attn_norm.weight", pre),
+                        self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
+                    );
+                    let pt = self.prof_start(rocm);
+                    self.launch_std_attn_layer(rocm, cfg, l, &pre, slot_id, sl.pt_dev, pos0, b_cnt);
+                    self.prof_end(rocm, pt, 3);
+                    self.launch_std_post_attn_add(rocm, cfg, &pre, b_cnt);
+
+                    let pf = self.prof_start(rocm);
+                    let is_pcie = self.launch_std_pre_ffn_norm_and_ffn(rocm, cfg, &pre, b_cnt);
+                    self.prof_end(rocm, pf, if is_pcie { 5 } else { 4 });
+                    self.launch_std_post_ffn_add(rocm, cfg, &pre, b_cnt);
+                    continue;
+                }
                 let lkv = &sl.layers[l];
 
                 // 1. Engram PLE
@@ -5221,14 +5902,7 @@ impl RocmQwen4Plan {
                 self.sc.res_hc
             };
             let head_b = if last_logit_only { 1 } else { b_cnt };
-            self.launch_hc_mix(
-                rocm, cfg,
-                "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight",
-                res_head_src, self.sc.block_in, self.sc.block_in_q, head_b,
-            );
-            if let Some(&wout) = self.weights.get("output.weight") {
-                self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
-            }
+            self.launch_output_head_proj(rocm, cfg, res_head_src, head_b);
             let eff_mode = match logit_mode {
                 LogitMode::None => LogitMode::None,
                 LogitMode::Argmax => {
@@ -5834,7 +6508,7 @@ fn merge_deltanet_conv_state(
     }
 }
 
-fn tensor_needed_for_shard(name: &str, n_layers: usize, shard: ShardSpec) -> bool {
+fn tensor_needed_for_shard(name: &str, n_layers: usize, shard: ShardSpec, tied_output: bool) -> bool {
     match shard {
         ShardSpec::Full => true,
         ShardSpec::TpRank { shared_enabled, .. } => {
@@ -5855,7 +6529,7 @@ fn tensor_needed_for_shard(name: &str, n_layers: usize, shard: ShardSpec) -> boo
                 }
             }
             if name == "token_embd.weight" {
-                return has_mtp;
+                return has_mtp || (tied_output && has_head);
             }
             has_head
         }
@@ -5868,6 +6542,7 @@ fn shard_tensor_bytes(
     ti: &TensorInfo,
     full_cfg: &ModelConfig,
     shard: ShardSpec,
+    tied_output: bool,
 ) -> (Option<Vec<u8>>, usize, usize, GgmlType) {
     let ShardSpec::TpRank {
         rank,
@@ -5891,7 +6566,7 @@ fn shard_tensor_bytes(
     let rows = ti.rows();
     let qt = ti.qtype;
 
-    if name == "output.weight" {
+    if name == "output.weight" || (tied_output && full_cfg.n_nextn_layers == 0 && name == "token_embd.weight") {
         let out = slice_row_ranges(raw, qt, cols, &[(vocab_offset, vocab_local)]);
         return (Some(out), cols, vocab_local, qt);
     }
@@ -5913,6 +6588,18 @@ fn shard_tensor_bytes(
             let out = slice_row_ranges(raw, qt, cols, &[(rank * half, half)]);
             (Some(out), cols, half, qt)
         }
+        "attn_q.bias" => {
+            let total = cols * rows;
+            let half = total / 2;
+            let eb = qt.row_bytes(1).max(2);
+            let s = rank * half * eb;
+            let e = s + half * eb;
+            if e <= raw.len() {
+                (Some(raw[s..e].to_vec()), half, 1, qt)
+            } else {
+                (None, cols, rows, qt)
+            }
+        }
         "attn_k.weight" | "attn_v.weight" => {
             if kv_replicated {
                 (None, cols, rows, qt)
@@ -5922,10 +6609,42 @@ fn shard_tensor_bytes(
                 (Some(out), cols, half, qt)
             }
         }
-        "attn_output.weight" => {
+        "attn_k.bias" | "attn_v.bias" => {
+            if kv_replicated {
+                (None, cols, rows, qt)
+            } else {
+                let total = cols * rows;
+                let half = total / 2;
+                let eb = qt.row_bytes(1).max(2);
+                let s = rank * half * eb;
+                let e = s + half * eb;
+                if e <= raw.len() {
+                    (Some(raw[s..e].to_vec()), half, 1, qt)
+                } else {
+                    (None, cols, rows, qt)
+                }
+            }
+        }
+        "attn_output.weight" | "attn_out.weight" => {
             let half = cols / 2;
             let out = slice_col_ranges(raw, qt, cols, rows, &[(rank * half, half)]);
             (Some(out), half, rows, qt)
+        }
+        "ffn_gate_up.weight" => {
+            let full_ff = rows / 2;
+            let half_ff = full_ff / 2;
+            let out = slice_row_ranges(raw, qt, cols, &[(rank * half_ff, half_ff), (full_ff + rank * half_ff, half_ff)]);
+            (Some(out), cols, 2 * half_ff, qt)
+        }
+        "ffn_gate.weight" | "ffn_up.weight" => {
+            let half_ff = rows / 2;
+            let out = slice_row_ranges(raw, qt, cols, &[(rank * half_ff, half_ff)]);
+            (Some(out), cols, half_ff, qt)
+        }
+        "ffn_down.weight" => {
+            let half_ff = cols / 2;
+            let out = slice_col_ranges(raw, qt, cols, rows, &[(rank * half_ff, half_ff)]);
+            (Some(out), half_ff, rows, qt)
         }
         "attn_qkv_gate.weight" | "attn_qkv_z.weight" => {
             let nk_h = nk / 2;
@@ -6137,6 +6856,13 @@ impl DualQwen4Plan {
         }
     }
 
+    pub fn min_swa_chunk_limit(&self) -> usize {
+        match self {
+            Self::Tp2(t) => t.ranks[0].min_swa_chunk_limit(),
+            Self::Pp2(p) => p.stage0.min_swa_chunk_limit().min(p.stage1.min_swa_chunk_limit()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn try_build(
         dev0: &dyn StreamGpuDevice,
@@ -6153,8 +6879,8 @@ impl DualQwen4Plan {
         n_cpu_moe: usize,
         requested_mode: crate::hybrid::MultiGpuMode,
     ) -> Result<Self, String> {
-        if !cfg.arch.is_qwen4() {
-            return Err("not qwen4exp".to_string());
+        if !cfg.arch.is_qwen4() && !cfg.arch.is_muse_glimmer() {
+            return Err("unsupported dual-gpu stream arch".to_string());
         }
         let p2p_01 = dev0.try_enable_peer_access(dev1);
         let p2p_10 = dev1.try_enable_peer_access(dev0);
@@ -6460,9 +7186,29 @@ fn can_run_tp2(gguf: &GgufModelFile, cfg: &ModelConfig) -> bool {
     }
     for l in 0..(cfg.n_layers + cfg.n_nextn_layers) {
         let pre = format!("blk.{}", l);
-        if let Some(wo) = gguf.tensors.get(&format!("{}.attn_output.weight", pre)) {
+        if let Some(wo) = gguf
+            .tensors
+            .get(&format!("{}.attn_output.weight", pre))
+            .or_else(|| gguf.tensors.get(&format!("{}.attn_out.weight", pre)))
+        {
             let align = quant_col_split_align(wo.qtype);
             if wo.cols() < 2 || wo.cols() % 2 != 0 || (wo.cols() / 2) % align != 0 {
+                return false;
+            }
+        }
+        if let Some(wdn) = gguf.tensors.get(&format!("{}.ffn_down.weight", pre)) {
+            let align = quant_col_split_align(wdn.qtype);
+            if wdn.cols() < 2 || wdn.cols() % 2 != 0 || (wdn.cols() / 2) % align != 0 {
+                return false;
+            }
+        }
+        if let Some(wgu) = gguf.tensors.get(&format!("{}.ffn_gate_up.weight", pre)) {
+            if wgu.rows() < 4 || wgu.rows() % 4 != 0 {
+                return false;
+            }
+        }
+        if let Some(wg) = gguf.tensors.get(&format!("{}.ffn_gate.weight", pre)) {
+            if wg.rows() < 2 || wg.rows() % 2 != 0 {
                 return false;
             }
         }
@@ -7030,6 +7776,33 @@ impl Tp2Qwen4Plan {
 
             for l in 0..cfg.n_layers {
                 let pre = format!("blk.{}", l);
+                if !cfg.arch.is_qwen4() {
+                    for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                        dev.set_device_active();
+                        let r = &self.ranks[idx];
+                        r.launch_std_rms_norm(
+                            dev, &r.local_cfg, &format!("{}.attn_norm.weight", pre),
+                            r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, b_cnt,
+                        );
+                        r.launch_std_attn_layer(dev, &r.local_cfg, l, &pre, slot_id, r.slots[slot_id].pt_dev, pos0, b_cnt);
+                    }
+                    self.all_reduce_block_out(dev0, dev1, b_cnt, d);
+
+                    for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                        dev.set_device_active();
+                        let r = &self.ranks[idx];
+                        r.launch_std_post_attn_add(dev, &r.local_cfg, &pre, b_cnt);
+                        let _ = r.launch_std_pre_ffn_norm_and_ffn(dev, &r.local_cfg, &pre, b_cnt);
+                    }
+                    self.all_reduce_block_out(dev0, dev1, b_cnt, d);
+
+                    for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                        dev.set_device_active();
+                        let r = &self.ranks[idx];
+                        r.launch_std_post_ffn_add(dev, &r.local_cfg, &pre, b_cnt);
+                    }
+                    continue;
+                }
                 let is_recr = cfg.is_recurrent_layer(l);
                 for (idx, dev, sn0, sn1) in [
                     (0usize, dev0, snap0_0, snap1_0),
@@ -7110,14 +7883,7 @@ impl Tp2Qwen4Plan {
                 } else {
                     r.sc.res_hc
                 };
-                r.launch_hc_mix(
-                    dev, &r.local_cfg,
-                    "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight",
-                    res_head_src, r.sc.block_in, r.sc.block_in_q, head_b,
-                );
-                if let Some(&wout) = r.weights.get("output.weight") {
-                    r.launch_gemm(dev, wout, r.sc.block_in, r.sc.block_in_q, r.sc.logits, head_b, r.local_cfg.vocab_size);
-                }
+                r.launch_output_head_proj(dev, &r.local_cfg, res_head_src, head_b);
             }
 
             match logit_mode {
@@ -7753,6 +8519,17 @@ impl Pp2Qwen4Plan {
                 let sl = &s0.slots[slot_id];
                 for l in s0.layer_start..s0.layer_end {
                     let pre = format!("blk.{}", l);
+                    if !cfg.arch.is_qwen4() {
+                        s0.launch_std_rms_norm(
+                            dev0, &s0.local_cfg, &format!("{}.attn_norm.weight", pre),
+                            s0.sc.res_hc, s0.sc.block_in, s0.sc.block_in_q, b_cnt,
+                        );
+                        s0.launch_std_attn_layer(dev0, &s0.local_cfg, l, &pre, slot_id, sl.pt_dev, pos0, b_cnt);
+                        s0.launch_std_post_attn_add(dev0, &s0.local_cfg, &pre, b_cnt);
+                        let _ = s0.launch_std_pre_ffn_norm_and_ffn(dev0, &s0.local_cfg, &pre, b_cnt);
+                        s0.launch_std_post_ffn_add(dev0, &s0.local_cfg, &pre, b_cnt);
+                        continue;
+                    }
                     let lkv = &sl.layers[l];
                     if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
                         run_ple_helper(s0, dev0, &pre, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b);
@@ -7811,6 +8588,17 @@ impl Pp2Qwen4Plan {
             let sl = &s1.slots[slot_id];
             for l in s1.layer_start..s1.layer_end {
                 let pre = format!("blk.{}", l);
+                if !cfg.arch.is_qwen4() {
+                    s1.launch_std_rms_norm(
+                        dev1, &s1.local_cfg, &format!("{}.attn_norm.weight", pre),
+                        s1.sc.res_hc, s1.sc.block_in, s1.sc.block_in_q, b_cnt,
+                    );
+                    s1.launch_std_attn_layer(dev1, &s1.local_cfg, l, &pre, slot_id, sl.pt_dev, pos0, b_cnt);
+                    s1.launch_std_post_attn_add(dev1, &s1.local_cfg, &pre, b_cnt);
+                    let _ = s1.launch_std_pre_ffn_norm_and_ffn(dev1, &s1.local_cfg, &pre, b_cnt);
+                    s1.launch_std_post_ffn_add(dev1, &s1.local_cfg, &pre, b_cnt);
+                    continue;
+                }
                 let lkv = &sl.layers[l];
                 if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
                     run_ple_helper(s1, dev1, &pre, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b);
@@ -7860,14 +8648,7 @@ impl Pp2Qwen4Plan {
                 s1.sc.res_hc
             };
             let head_b = if last_logit_only { 1 } else { b_cnt };
-            s1.launch_hc_mix(
-                dev1, &s1.local_cfg,
-                "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight",
-                res_head_src, s1.sc.block_in, s1.sc.block_in_q, head_b,
-            );
-            if let Some(&wout) = s1.weights.get("output.weight") {
-                s1.launch_gemm(dev1, wout, s1.sc.block_in, s1.sc.block_in_q, s1.sc.logits, head_b, cfg.vocab_size);
-            }
+            s1.launch_output_head_proj(dev1, &s1.local_cfg, res_head_src, head_b);
             let eff_mode = match logit_mode {
                 LogitMode::None => LogitMode::None,
                 LogitMode::Argmax => {
@@ -8064,6 +8845,10 @@ mod tests {
             "deltanet_conv_silu_k", "deltanet_l2norm_qk_k", "deltanet_ba_prep_k",
             "gated_deltanet_step_vgpr", "ssm_norm_gate_k",
             "qkv_prep_imrope_kv_k",
+            "qkv_prep_std_kv_k",
+            "rms_norm_residual_add_k",
+            "swiglu_dense_f32_k",
+            "swiglu_dense_q8_1_k",
             "qsa_write_raw_k", "qsa_pool_blocks_k", "qsa_q_norm_rope_k",
             "qsa_score_pools_tiled_k", "qsa_select_topk_k",
             "gqa_paged_shared_decode_k", "gqa_splitk_reduce_gate_k",
@@ -8435,5 +9220,204 @@ mod tests {
         drop(m_ed);
         drop(m_es);
         let _ = std::fs::remove_file(&ep_path);
+    }
+
+    fn build_mini_muse_glimmer_dual_gpu_gguf() -> Vec<u8> {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        let (vocab, embd, ff) = (1024usize, 64usize, 128usize);
+        let (n_heads, n_kv, head_dim) = (8usize, 2usize, 32usize);
+        let q_dim = n_heads * head_dim; // 256
+        let kv_dim = n_kv * head_dim;   // 64
+        let mut rng = 0x9e37_79b9u32;
+        let mut rf = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * 0.08
+        };
+        let mut rv = |n: usize| -> Vec<f32> { (0..n).map(|_| rf()).collect() };
+        let ones = vec![1.0f32; embd];
+        let ones_hd = vec![1.0f32; head_dim];
+        let tokens: Vec<GgufValue> = (0..vocab)
+            .map(|i| {
+                GgufValue::Str(match i {
+                    0 => "<|begin_of_text|>".to_string(),
+                    1 => "<|start|>".to_string(),
+                    2 => "<|message|>".to_string(),
+                    3 => "<|eom|>".to_string(),
+                    4 => "<|eot|>".to_string(),
+                    _ => format!("g{}", i),
+                })
+            })
+            .collect();
+
+        let mut b = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .kv_str("general.name", "mini-muse-glimmer-dual-gpu")
+            .kv_u32("muse-glimmer.embedding_length", embd as u32)
+            .kv_u32("muse-glimmer.block_count", 4)
+            .kv_u32("muse-glimmer.full_attention_interval", 4) // 0,1,2=SWA NORM RoPE, 3=Global NoPE
+            .kv_u32("muse-glimmer.attention.sliding_window", 8)
+            .kv_u32("muse-glimmer.attention.head_count", n_heads as u32)
+            .kv_u32("muse-glimmer.attention.head_count_kv", n_kv as u32)
+            .kv_u32("muse-glimmer.attention.key_length", head_dim as u32)
+            .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+            .kv_u32("muse-glimmer.context_length", 128)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", tokens)
+            .kv_u32("tokenizer.ggml.eos_token_id", 4)
+            // Tied LM head (no `output.weight` -> exercises Tier-0 upload & TP-rank vocab slicing of `token_embd.weight`!)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &rv(vocab * embd))
+            .tensor_f32("output_norm.weight", vec![embd], &ones);
+
+        for l in 0..4usize {
+            let p = format!("blk.{}", l);
+            b = b
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.attn_q.weight", p), vec![embd, q_dim], &rv(embd * q_dim))
+                .tensor_f32(&format!("{}.attn_k.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim))
+                .tensor_f32(&format!("{}.attn_v.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim))
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &rv(ff * embd))
+                .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones);
+            if l < 2 {
+                // Fused `ffn_gate_up` + `.attn_out.weight`
+                b = b
+                    .tensor_f32(&format!("{}.attn_out.weight", p), vec![q_dim, embd], &rv(q_dim * embd))
+                    .tensor_f32(&format!("{}.ffn_gate_up.weight", p), vec![embd, ff * 2], &rv(embd * ff * 2));
+            } else {
+                // Separate `ffn_gate`/`ffn_up` + `.attn_output.weight` + QKV biases
+                b = b
+                    .tensor_f32(&format!("{}.attn_q.bias", p), vec![q_dim], &rv(q_dim))
+                    .tensor_f32(&format!("{}.attn_k.bias", p), vec![kv_dim], &rv(kv_dim))
+                    .tensor_f32(&format!("{}.attn_v.bias", p), vec![kv_dim], &rv(kv_dim))
+                    .tensor_f32(&format!("{}.attn_output.weight", p), vec![q_dim, embd], &rv(q_dim * embd))
+                    .tensor_f32(&format!("{}.ffn_gate.weight", p), vec![embd, ff], &rv(embd * ff))
+                    .tensor_f32(&format!("{}.ffn_up.weight", p), vec![embd, ff], &rv(embd * ff));
+            }
+        }
+        b.build()
+    }
+
+    #[test]
+    fn dual_gpu_tp2_and_pp2_match_single_gpu_muse_glimmer_swa_nope_and_ngram() {
+        use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
+        use crate::model::{LoadOptions, Model};
+
+        let probe = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        if probe.gpu.as_ref().and_then(|g| g.as_stream_device()).is_none() {
+            return;
+        }
+        drop(probe);
+
+        let path = std::env::temp_dir().join("ferrum_dual_gpu_muse_glimmer.gguf");
+        std::fs::write(&path, build_mini_muse_glimmer_dual_gpu_gguf()).unwrap();
+
+        let make_opts = || {
+            let mut opts = LoadOptions::default();
+            opts.n_slots = 2;
+            opts.unified_kv = true;
+            opts.n_ctx = 128;
+            opts
+        };
+        let seq24: Vec<u32> = vec![
+            5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 5, 6, 7, 8, 9,
+        ];
+
+        // Reference: CPU `forward_standard`
+        let m_cpu = Model::load(&path, HybridEngine::init(BackendChoice::Cpu, None, 2, None), make_opts(), None).unwrap();
+        let mut p_cpu = m_cpu.new_kv_pool();
+        let (sc, _, _) = p_cpu.acquire_slot(&seq24[..22]).unwrap();
+        let l_cpu_pre = m_cpu.eval_tokens(&mut p_cpu.slots[sc], &seq24[..22]);
+        let l_cpu_step = m_cpu.forward_token(&mut p_cpu.slots[sc], seq24[22], 22);
+        p_cpu.slots[sc].tokens.push(seq24[22]);
+        p_cpu.slots[sc].n_past = 23;
+        let greedy_step0 = l_cpu_step
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        let l_cpu_next = m_cpu.forward_token(&mut p_cpu.slots[sc], greedy_step0, 23);
+        drop(m_cpu);
+
+        let mut greedy = crate::sampler::SamplingParams::default();
+        greedy.temperature = 0.0;
+        let mut sampler = crate::sampler::Sampler::new(1);
+
+        // Single-GPU, TP=2, and PP=2 parity + GPU-batched N-gram verification (`b_cnt=4`)
+        for (mode_opt, expected_tag) in [
+            (None, "single"),
+            (Some(MultiGpuMode::Tp), "tp2"),
+            (Some(MultiGpuMode::Pp), "pp2"),
+        ] {
+            let eng = match mode_opt {
+                None => HybridEngine::init(BackendChoice::Auto, None, 2, None),
+                Some(mode) => HybridEngine::init_multi(
+                    BackendChoice::Auto,
+                    DeviceSpec::Pair(0, 0),
+                    mode,
+                    None,
+                    2,
+                    None,
+                ),
+            };
+            let m = Model::load(&path, eng, make_opts(), None).unwrap();
+            assert!(m.has_rocm_qwen4(), "expected stream engine for muse-glimmer mode={}", expected_tag);
+            assert_eq!(m.multi_gpu_mode_tag(), expected_tag);
+            let mut pool = m.new_kv_pool();
+            assert_eq!(pool.slots[0].layers[0].kv_dim, 0, "GPU must own KV (zero CPU KvVec)");
+            assert_eq!(pool.slots[0].layers[0].ring_cap, 16);
+            assert_eq!(pool.slots[0].layers[3].ring_cap, 0);
+
+            let (sd, rd, _) = pool.acquire_slot(&seq24[..22]).unwrap();
+            m.notify_slot_acquired(sd, rd);
+            let (_, _, l_pre) = m.eval_tokens_prefill_with_params(&mut pool.slots[sd], &seq24[..22], None, true, false);
+            let pre_diff = l_cpu_pre.iter().zip(l_pre.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(pre_diff < 5e-3, "muse {} prefill logits diff={}", expected_tag, pre_diff);
+
+            // Check GPU-batched N-gram step (`cur_tok=8` proposes `[9, 10, 11]` -> `b_cnt=4`)
+            let (dp, da, toks_ng) = m
+                .rocm_ngram_step_with_sampler(&mut pool.slots[sd], seq24[22], 3, &mut sampler, &seq24[..22], &greedy)
+                .unwrap();
+            assert_eq!(dp, 3, "muse {} expected 3 N-gram drafts", expected_tag);
+            assert!(!toks_ng.is_empty() && toks_ng[0] == greedy_step0, "muse {} ngram tok0={:?} expected {}", expected_tag, toks_ng, greedy_step0);
+
+            // Compare subsequent token logits directly when draft[0] was rejected (`da == 0`), or
+            // verify step-by-step exact equivalence on a fresh slot.
+            if da == 0 {
+                let pos_after = pool.slots[sd].n_past;
+                let l_after = m.forward_token(&mut pool.slots[sd], toks_ng[0], pos_after);
+                let after_diff = l_cpu_next.iter().zip(l_after.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(after_diff < 5e-3, "muse {} post-ngram logits diff={}", expected_tag, after_diff);
+            } else {
+                // Re-run single-token decode on the same prefill state to confirm every emitted token matches exact greedy.
+                let mut ref_pool = m.new_kv_pool();
+                let (sr, rr, _) = ref_pool.acquire_slot(&seq24[..22]).unwrap();
+                m.notify_slot_acquired(sr, rr);
+                let _ = m.eval_tokens_prefill_with_params(&mut ref_pool.slots[sr], &seq24[..22], None, false, false);
+                let mut t = seq24[22];
+                for (i, &em) in toks_ng.iter().enumerate() {
+                    let (am, _) = m.eval_single_argmax(&mut ref_pool.slots[sr], t);
+                    assert_eq!(am, Some(em), "muse {} ngram token[{}] mismatch", expected_tag, i);
+                    t = em;
+                }
+            }
+
+            // Fresh slot single-token decode parity vs CPU at `pos = 22`
+            let mut p2 = m.new_kv_pool();
+            let (s2, r2, _) = p2.acquire_slot(&seq24[..22]).unwrap();
+            m.notify_slot_acquired(s2, r2);
+            let _ = m.eval_tokens_prefill_with_params(&mut p2.slots[s2], &seq24[..22], None, false, false);
+            let l_step = m.forward_token(&mut p2.slots[s2], seq24[22], 22);
+            let step_diff = l_cpu_step.iter().zip(l_step.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(step_diff < 5e-3, "muse {} decode step diff={}", expected_tag, step_diff);
+
+            drop(m);
+        }
+
+        let _ = std::fs::remove_file(&path);
     }
 }
