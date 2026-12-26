@@ -146,6 +146,18 @@ struct FERRUM_ALIGN(16) f32x4 {
     float x, y, z, w;
 };
 
+struct FERRUM_ALIGN(8) f32x2 {
+    float x, y;
+};
+
+struct FERRUM_ALIGN(16) u32x4 {
+    uint32_t x, y, z, w;
+};
+
+struct FERRUM_ALIGN(16) i32x4 {
+    int x, y, z, w;
+};
+
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
  || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
 #define FERRUM_HAS_SUDOT4 1
@@ -565,128 +577,190 @@ DEFINE_GEMM_SB256_B8(q4_gemm_q5_k_b8,   176, dot_q5_k_one)
 DEFINE_GEMM_SB256_B8(q4_gemm_q6_k_b8,   210, dot_q6_k_one)
 DEFINE_GEMM_SB256_B8(q4_gemm_iq4_xs_b8, 136, dot_iq4_xs_one)
 
-// Pre-unpacked Q4_K GEMM for b_cnt in 5..=8 (unpacks each 144B weight block ONCE per 8 tokens)
+// Fast exact Q4_K header unpack for j in 0..3 using bit ops on the 3 scale/min uint32 words.
+__device__ __forceinline__ void unpack_sc_mn_pair(
+    uint32_t y, uint32_t z, uint32_t w, int j,
+    float d, float dmin,
+    float& ds1, float& dm1, float& ds2, float& dm2, float mscale
+) {
+    uint32_t s1, m1, s2, m2;
+    if (j < 2) {
+        int sh = j * 16;
+        s1 = (y >> sh) & 63u;
+        s2 = (y >> (sh + 8)) & 63u;
+        m1 = (z >> sh) & 63u;
+        m2 = (z >> (sh + 8)) & 63u;
+    } else {
+        int sh = (j - 2) * 16;
+        s1 = ((w >> sh) & 0x0fu) | (((y >> sh) & 0xc0u) >> 2);
+        s2 = ((w >> (sh + 8)) & 0x0fu) | (((y >> (sh + 8)) & 0xc0u) >> 2);
+        m1 = ((w >> (sh + 4)) & 0x0fu) | (((z >> sh) & 0xc0u) >> 2);
+        m2 = ((w >> (sh + 12)) & 0x0fu) | (((z >> (sh + 8)) & 0xc0u) >> 2);
+    }
+    ds1 = d * (float)s1;
+    dm1 = (mscale * dmin) * (float)m1;
+    ds2 = d * (float)s2;
+    dm2 = (mscale * dmin) * (float)m2;
+}
+
+// Coalesced K_LANES=8 Q4_K MMQ (`u32x4` = 16B/lane = 128B exact `qs` transaction, zero sector waste).
+// Requires `cols % 256 == 0`; handles arbitrary `rows`, `b_cnt`, and `out_stride`.
+template<int WARPS, int N_TILE, int KB, int RG>
+__device__ void q4k_k8_opt_impl(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    constexpr int ROWS_PER_WARP = 4 * RG;
+    constexpr int M_TILE = WARPS * ROWS_PER_WARP;
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int lane_k = lane & 7;
+    int r0 = (int)blockIdx.x * M_TILE + (tid >> 5) * ROWS_PER_WARP + (lane >> 3) * RG;
+    int b0 = (int)blockIdx.y * N_TILE;
+    if (b0 >= b_cnt) return;
+    int bn = b_cnt - b0;
+    if (bn > N_TILE) bn = N_TILE;
+    int nb256 = cols >> 8;
+    int nb32 = cols >> 5;
+
+    __shared__ i32x4 sq4[KB][N_TILE][16];
+    __shared__ f32x2 sds[KB][N_TILE][8];
+
+    float acc[RG][N_TILE];
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        #pragma unroll
+        for (int t = 0; t < N_TILE; ++t) acc[g][t] = 0.0f;
+    }
+
+    int j = lane_k >> 1;
+    int h = lane_k & 1;
+    int is = j * 2;
+    int li = is * 2 + h;
+    int hi = (is + 1) * 2 + h;
+
+    for (int b_base = 0; b_base < nb256; b_base += KB) {
+        int kb_act = nb256 - b_base;
+        if (kb_act > KB) kb_act = KB;
+        int total_q = kb_act * bn * 16;
+        for (int idx = tid; idx < total_q; idx += WARPS * 32) {
+            int qi = idx & 15;
+            int rem = idx >> 4;
+            int t = rem % bn;
+            int k = rem / bn;
+            const int* p = &xq[(size_t)(b0 + t) * nb32 + (b_base + k) * 8 + (qi >> 1)].qs[(qi & 1) * 4];
+            i32x4 val;
+            val.x = p[0]; val.y = p[1]; val.z = p[2]; val.w = p[3];
+            sq4[k][t][qi] = val;
+        }
+        int total_d = kb_act * bn * 8;
+        for (int idx = tid; idx < total_d; idx += WARPS * 32) {
+            int sb = idx & 7;
+            int rem = idx >> 3;
+            int t = rem % bn;
+            int k = rem / bn;
+            const block_q8_1* xb = xq + (size_t)(b0 + t) * nb32 + (b_base + k) * 8 + sb;
+            f32x2 dv;
+            dv.x = xb->d; dv.y = xb->s;
+            sds[k][t][sb] = dv;
+        }
+        __syncthreads();
+
+        for (int k = 0; k < kb_act; ++k) {
+            u32x4 hdr[RG], q4[RG];
+            #pragma unroll
+            for (int g = 0; g < RG; ++g) {
+                int r = r0 + g;
+                if (r < rows) {
+                    const uint8_t* blk = w + (size_t)r * nb256 * 144 + (b_base + k) * 144;
+                    hdr[g] = *(const u32x4*)blk;
+                    q4[g]  = *(const u32x4*)(blk + 16 + lane_k * 16);
+                } else {
+                    hdr[g].x = 0u; hdr[g].y = 0u; hdr[g].z = 0u; hdr[g].w = 0u;
+                    q4[g].x  = 0u; q4[g].y  = 0u; q4[g].z  = 0u; q4[g].w  = 0u;
+                }
+            }
+            float ds1[RG], dm1[RG], ds2[RG], dm2[RG];
+            #pragma unroll
+            for (int g = 0; g < RG; ++g) {
+                float d = f16_to_f32((uint16_t)(hdr[g].x & 0xffffu));
+                float dmin = f16_to_f32((uint16_t)(hdr[g].x >> 16));
+                unpack_sc_mn_pair(hdr[g].y, hdr[g].z, hdr[g].w, j, d, dmin, ds1[g], dm1[g], ds2[g], dm2[g], 0.5f);
+            }
+            #pragma unroll
+            for (int t = 0; t < N_TILE; ++t) {
+                if (t < bn) {
+                    i32x4 xl = sq4[k][t][li];
+                    i32x4 xh = sq4[k][t][hi];
+                    f32x2 dl = sds[k][t][is];
+                    f32x2 dh = sds[k][t][is + 1];
+                    #pragma unroll
+                    for (int g = 0; g < RG; ++g) {
+                        int w0 = (int)q4[g].x, w1 = (int)q4[g].y, w2 = (int)q4[g].z, w3 = (int)q4[g].w;
+                        int a0 = dp4a_u8s8(w0 & 0x0f0f0f0f, xl.x, 0);
+                        a0     = dp4a_u8s8(w1 & 0x0f0f0f0f, xl.y, a0);
+                        a0     = dp4a_u8s8(w2 & 0x0f0f0f0f, xl.z, a0);
+                        a0     = dp4a_u8s8(w3 & 0x0f0f0f0f, xl.w, a0);
+                        int a1 = dp4a_u8s8((w0 >> 4) & 0x0f0f0f0f, xh.x, 0);
+                        a1     = dp4a_u8s8((w1 >> 4) & 0x0f0f0f0f, xh.y, a1);
+                        a1     = dp4a_u8s8((w2 >> 4) & 0x0f0f0f0f, xh.z, a1);
+                        a1     = dp4a_u8s8((w3 >> 4) & 0x0f0f0f0f, xh.w, a1);
+                        acc[g][t] += (ds1[g] * dl.x * (float)a0 - dm1[g] * dl.y)
+                                   + (ds2[g] * dh.x * (float)a1 - dm2[g] * dh.y);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        int r = r0 + g;
+        if (r < rows) {
+            #pragma unroll
+            for (int t = 0; t < N_TILE; ++t) {
+                if (t < bn) {
+                    float v = acc[g][t];
+                    v += FERRUM_SHFL_DOWN(v, 4);
+                    v += FERRUM_SHFL_DOWN(v, 2);
+                    v += FERRUM_SHFL_DOWN(v, 1);
+                    if (lane_k == 0) y[(size_t)(b0 + t) * out_stride + r] = v;
+                }
+            }
+        }
+    }
+}
+
+// Coalesced Q4_K MMQ for b_cnt in 2..=4 (`M_TILE=32`, `N_TILE=4`, `KB=2`, `RG=2`, 128 thr/CTA).
+extern "C" __global__ void q4_gemm_q4_k_mmq_b4(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q4k_k8_opt_impl<4, 4, 2, 2>(w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+// Coalesced Q4_K MMQ for b_cnt in 5..=8 (`M_TILE=64`, `N_TILE=8`, `KB=2`, `RG=4`, 128 thr/CTA).
 extern "C" __global__ void q4_gemm_q4_k_b8(
     const uint8_t* __restrict__ w,
     const block_q8_1* __restrict__ xq,
     float* __restrict__ y,
     int cols, int rows, int b_cnt, int out_stride
 ) {
-    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
-    int b0 = (int)blockIdx.y * 8;
-    if (r >= rows || b0 >= b_cnt) return;
-    int bn = b_cnt - b0; if (bn > 8) bn = 8;
-    int lane = threadIdx.x & 31;
-    int sub = lane & 15;
-    int j = sub >> 2;
-    int k4 = sub & 3;
-    int is = j * 2;
-    int nb256 = cols / 256;
-    int nb32 = cols / 32;
-    const uint8_t* row = w + (size_t)r * nb256 * 144;
-    float s[8] = {0,0,0,0,0,0,0,0};
-    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
-        const uint8_t* blk = row + bi * 144;
-        uint32_t dm = *(const uint32_t*)blk;
-        float d = f16_to_f32((uint16_t)(dm & 0xffffu));
-        float dmin = f16_to_f32((uint16_t)(dm >> 16));
-        uint8_t sc1, mn1, sc2, mn2;
-        get_scale_min_k4(is, blk + 4, &sc1, &mn1);
-        get_scale_min_k4(is + 1, blk + 4, &sc2, &mn2);
-        u32x2 ww = *(const u32x2*)(blk + 16 + j * 32 + k4 * 8);
-        int wlo0 = (int)(ww.x & 0x0f0f0f0fu);
-        int wlo1 = (int)(ww.y & 0x0f0f0f0fu);
-        int whi0 = (int)((ww.x >> 4) & 0x0f0f0f0fu);
-        int whi1 = (int)((ww.y >> 4) & 0x0f0f0f0fu);
-        float ds1 = d * (float)sc1;
-        float dm1 = 0.25f * dmin * (float)mn1;
-        float ds2 = d * (float)sc2;
-        float dm2 = 0.25f * dmin * (float)mn2;
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            if (t < bn) {
-                const block_q8_1* xsb = xq + (size_t)(b0 + t) * nb32 + bi * 8;
-                const block_q8_1* x0 = xsb + is;
-                const block_q8_1* x1 = xsb + is + 1;
-                int a0 = dp4a_u8s8(wlo0, x0->qs[k4 * 2 + 0], 0);
-                a0     = dp4a_u8s8(wlo1, x0->qs[k4 * 2 + 1], a0);
-                int a1 = dp4a_u8s8(whi0, x1->qs[k4 * 2 + 0], 0);
-                a1     = dp4a_u8s8(whi1, x1->qs[k4 * 2 + 1], a1);
-                s[t]  += (ds1 * x0->d * (float)a0 - dm1 * x0->s)
-                       + (ds2 * x1->d * (float)a1 - dm2 * x1->s);
-            }
-        }
-    }
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        if (t < bn) {
-            float sv = warp_sum(s[t]);
-            if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
-        }
-    }
+    q4k_k8_opt_impl<4, 8, 2, 4>(w, xq, y, cols, rows, b_cnt, out_stride);
 }
 
-// Single-pass Q4_K GEMM for DFlash2 verification (b_cnt in 9..=16): reads each 144B weight block ONCE per 16 tokens!
+// Coalesced single-pass Q4_K MMQ for b_cnt >= 9 (`M_TILE=64`, `N_TILE=16`, `KB=1`, `RG=4`, 128 thr/CTA).
 extern "C" __global__ void q4_gemm_q4_k_b16(
     const uint8_t* __restrict__ w,
     const block_q8_1* __restrict__ xq,
     float* __restrict__ y,
     int cols, int rows, int b_cnt, int out_stride
 ) {
-    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
-    int b0 = (int)blockIdx.y * 16;
-    if (r >= rows || b0 >= b_cnt) return;
-    int bn = b_cnt - b0; if (bn > 16) bn = 16;
-    int lane = threadIdx.x & 31;
-    int sub = lane & 15;
-    int j = sub >> 2;
-    int k4 = sub & 3;
-    int is = j * 2;
-    int nb256 = cols / 256;
-    int nb32 = cols / 32;
-    const uint8_t* row = w + (size_t)r * nb256 * 144;
-    float s[16];
-    #pragma unroll
-    for (int t = 0; t < 16; ++t) s[t] = 0.0f;
-    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
-        const uint8_t* blk = row + bi * 144;
-        uint32_t dm = *(const uint32_t*)blk;
-        float d = f16_to_f32((uint16_t)(dm & 0xffffu));
-        float dmin = f16_to_f32((uint16_t)(dm >> 16));
-        uint8_t sc1, mn1, sc2, mn2;
-        get_scale_min_k4(is, blk + 4, &sc1, &mn1);
-        get_scale_min_k4(is + 1, blk + 4, &sc2, &mn2);
-        u32x2 ww = *(const u32x2*)(blk + 16 + j * 32 + k4 * 8);
-        int wlo0 = (int)(ww.x & 0x0f0f0f0fu);
-        int wlo1 = (int)(ww.y & 0x0f0f0f0fu);
-        int whi0 = (int)((ww.x >> 4) & 0x0f0f0f0fu);
-        int whi1 = (int)((ww.y >> 4) & 0x0f0f0f0fu);
-        float ds1 = d * (float)sc1;
-        float dm1 = 0.25f * dmin * (float)mn1;
-        float ds2 = d * (float)sc2;
-        float dm2 = 0.25f * dmin * (float)mn2;
-        #pragma unroll
-        for (int t = 0; t < 16; ++t) {
-            if (t < bn) {
-                const block_q8_1* xsb = xq + (size_t)(b0 + t) * nb32 + bi * 8;
-                const block_q8_1* x0 = xsb + is;
-                const block_q8_1* x1 = xsb + is + 1;
-                int a0 = dp4a_u8s8(wlo0, x0->qs[k4 * 2 + 0], 0);
-                a0     = dp4a_u8s8(wlo1, x0->qs[k4 * 2 + 1], a0);
-                int a1 = dp4a_u8s8(whi0, x1->qs[k4 * 2 + 0], 0);
-                a1     = dp4a_u8s8(whi1, x1->qs[k4 * 2 + 1], a1);
-                s[t]  += (ds1 * x0->d * (float)a0 - dm1 * x0->s)
-                       + (ds2 * x1->d * (float)a1 - dm2 * x1->s);
-            }
-        }
-    }
-    #pragma unroll
-    for (int t = 0; t < 16; ++t) {
-        if (t < bn) {
-            float sv = warp_sum(s[t]);
-            if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
-        }
-    }
+    q4k_k8_opt_impl<4, 16, 1, 4>(w, xq, y, cols, rows, b_cnt, out_stride);
 }
 
 // Decode-optimized LDS-cached Q4_K GEMV (`b_cnt == 1`, `cols <= 10240`, `rows >= 512`):
@@ -1251,33 +1325,87 @@ extern "C" __global__ void q4_gemm_bf16_b8(
     }
 }
 
+// Coalesced SMEM-staged BF16 GEMM (`M_TILE=32`, `N_TILE=4`, `RG=2`, `cols % 64 == 0`, zero register spills).
 extern "C" __global__ void q4_gemm_bf16_b16(
     const uint8_t* __restrict__ w,
     const float* __restrict__ x,
     float* __restrict__ y,
     int cols, int rows, int b_cnt, int out_stride
 ) {
-    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
-    int b0 = (int)blockIdx.y * 16;
-    if (r >= rows || b0 >= b_cnt) return;
-    int bn = b_cnt - b0; if (bn > 16) bn = 16;
-    int lane = threadIdx.x & 31;
-    const uint16_t* row = (const uint16_t*)(w + (size_t)r * cols * 2);
-    float s[16];
+    constexpr int WARPS = 4;
+    constexpr int N_TILE = 4;
+    constexpr int RG = 2;
+    constexpr int ROWS_PER_WARP = 4 * RG;
+    constexpr int M_TILE = WARPS * ROWS_PER_WARP;
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int lane_k = lane & 7;
+    int r0 = (int)blockIdx.x * M_TILE + (tid >> 5) * ROWS_PER_WARP + (lane >> 3) * RG;
+    int b0 = (int)blockIdx.y * N_TILE;
+    if (b0 >= b_cnt) return;
+    int bn = b_cnt - b0;
+    if (bn > N_TILE) bn = N_TILE;
+
+    __shared__ f32x4 sx[N_TILE][16];
+    float acc[RG][N_TILE];
     #pragma unroll
-    for (int t = 0; t < 16; ++t) s[t] = 0.0f;
-    for (int i = lane; i < cols; i += 32) {
-        float wv = bf16_to_f32(row[i]);
+    for (int g = 0; g < RG; ++g) {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) {
-            if (t < bn) s[t] += wv * x[(size_t)(b0 + t) * cols + i];
+        for (int t = 0; t < N_TILE; ++t) acc[g][t] = 0.0f;
+    }
+
+    for (int c0 = 0; c0 < cols; c0 += 64) {
+        int tot = bn * 16;
+        for (int idx = tid; idx < tot; idx += WARPS * 32) {
+            int qi = idx & 15;
+            int t = idx >> 4;
+            sx[t][qi] = *(const f32x4*)(x + (size_t)(b0 + t) * cols + c0 + qi * 4);
         }
+        __syncthreads();
+        u32x4 wb[RG];
+        #pragma unroll
+        for (int g = 0; g < RG; ++g) {
+            int r = r0 + g;
+            if (r < rows) {
+                wb[g] = *(const u32x4*)((const uint16_t*)(w + (size_t)r * cols * 2) + c0 + lane_k * 8);
+            } else {
+                wb[g].x = 0u; wb[g].y = 0u; wb[g].z = 0u; wb[g].w = 0u;
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < N_TILE; ++t) {
+            if (t < bn) {
+                f32x4 xa = sx[t][lane_k * 2];
+                f32x4 xb = sx[t][lane_k * 2 + 1];
+                #pragma unroll
+                for (int g = 0; g < RG; ++g) {
+                    acc[g][t] += bf16_to_f32((uint16_t)(wb[g].x & 0xffffu)) * xa.x
+                               + bf16_to_f32((uint16_t)(wb[g].x >> 16))     * xa.y
+                               + bf16_to_f32((uint16_t)(wb[g].y & 0xffffu)) * xa.z
+                               + bf16_to_f32((uint16_t)(wb[g].y >> 16))     * xa.w
+                               + bf16_to_f32((uint16_t)(wb[g].z & 0xffffu)) * xb.x
+                               + bf16_to_f32((uint16_t)(wb[g].z >> 16))     * xb.y
+                               + bf16_to_f32((uint16_t)(wb[g].w & 0xffffu)) * xb.z
+                               + bf16_to_f32((uint16_t)(wb[g].w >> 16))     * xb.w;
+                }
+            }
+        }
+        __syncthreads();
     }
     #pragma unroll
-    for (int t = 0; t < 16; ++t) {
-        if (t < bn) {
-            float sv = warp_sum(s[t]);
-            if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
+    for (int g = 0; g < RG; ++g) {
+        int r = r0 + g;
+        if (r < rows) {
+            #pragma unroll
+            for (int t = 0; t < N_TILE; ++t) {
+                if (t < bn) {
+                    float v = acc[g][t];
+                    v += FERRUM_SHFL_DOWN(v, 4);
+                    v += FERRUM_SHFL_DOWN(v, 2);
+                    v += FERRUM_SHFL_DOWN(v, 1);
+                    if (lane_k == 0) y[(size_t)(b0 + t) * out_stride + r] = v;
+                }
+            }
         }
     }
 }
@@ -3540,6 +3668,7 @@ struct Kernels {
     gemm_q4_k: *mut core::ffi::c_void,
     gemm_q4_k_b1_lds: *mut core::ffi::c_void,
     gemm_q4_k_row1: *mut core::ffi::c_void,
+    gemm_q4_k_mmq_b4: *mut core::ffi::c_void,
     gemm_q4_k_b8: *mut core::ffi::c_void,
     gemm_q4_k_b16: *mut core::ffi::c_void,
     ffn_gu_swiglu_q4_k_b1_lds: *mut core::ffi::c_void,
@@ -3553,7 +3682,6 @@ struct Kernels {
     gemm_q8_0_row1: *mut core::ffi::c_void,
     gemm_q8_0_b8: *mut core::ffi::c_void,
     gemm_bf16: *mut core::ffi::c_void,
-    gemm_bf16_b8: *mut core::ffi::c_void,
     gemm_bf16_b16: *mut core::ffi::c_void,
     gemm_f16: *mut core::ffi::c_void,
     gemm_f32: *mut core::ffi::c_void,
@@ -3887,6 +4015,7 @@ impl GpuStreamPlan {
             gemm_q4_k: get_k("q4_gemm_q4_k")?,
             gemm_q4_k_b1_lds: get_k("q4_gemm_q4_k_b1_lds")?,
             gemm_q4_k_row1: get_k("q4_gemm_q4_k_row1")?,
+            gemm_q4_k_mmq_b4: get_k("q4_gemm_q4_k_mmq_b4")?,
             gemm_q4_k_b8: get_k("q4_gemm_q4_k_b8")?,
             gemm_q4_k_b16: get_k("q4_gemm_q4_k_b16")?,
             ffn_gu_swiglu_q4_k_b1_lds: get_k("q4_ffn_gate_up_swiglu_q4_k_b1_lds")?,
@@ -3900,7 +4029,6 @@ impl GpuStreamPlan {
             gemm_q8_0_row1: get_k("q4_gemm_q8_0_row1")?,
             gemm_q8_0_b8: get_k("q4_gemm_q8_0_b8")?,
             gemm_bf16: get_k("q4_gemm_bf16")?,
-            gemm_bf16_b8: get_k("q4_gemm_bf16_b8")?,
             gemm_bf16_b16: get_k("q4_gemm_bf16_b16")?,
             gemm_f16: get_k("q4_gemm_f16")?,
             gemm_f32: get_k("q4_gemm_f32")?,
@@ -4871,10 +4999,12 @@ impl GpuStreamPlan {
                     (self.k.gemm_q4_k_b1_lds, true, ((w.rows + 7) / 8) as u32, 1u32, 256u32)
                 } else if !use_b8 && w.rows < 512 && w.cols >= 512 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_row1, true, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
-                } else if use_b16 {
-                    (self.k.gemm_q4_k_b16, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
-                } else if use_b8 {
-                    (self.k.gemm_q4_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                } else if use_b16 && w.rows >= 512 && w.cols % 256 == 0 {
+                    (self.k.gemm_q4_k_b16, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
+                } else if use_b8 && w.rows >= 512 && w.cols % 256 == 0 {
+                    (self.k.gemm_q4_k_b8, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                } else if b_cnt >= 2 && w.rows >= 512 && w.cols % 256 == 0 {
+                    (self.k.gemm_q4_k_mmq_b4, true, ((w.rows + 31) / 32) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 } else {
                     (self.k.gemm_q4_k, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 }
@@ -4902,10 +5032,8 @@ impl GpuStreamPlan {
                 }
             }
             GgmlType::BF16 => {
-                if use_b16 {
-                    (self.k.gemm_bf16_b16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
-                } else if use_b8 {
-                    (self.k.gemm_bf16_b8, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                if use_b16 && w.cols % 64 == 0 {
+                    (self.k.gemm_bf16_b16, false, ((w.rows + 31) / 32) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 } else {
                     (self.k.gemm_bf16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 }
@@ -8059,7 +8187,11 @@ impl Tp2StreamPlan {
         let pi1_d0 = dev0.raw_host_to_dev_ptr(pi1_host)?;
         let ev_logits = dev1.raw_event_create_fast().ok_or_else(|| "ev_logits failed".to_string())?;
 
-        let bf16_ar = std::env::var("FERRUM_TP_FP32_AR").ok().as_deref() != Some("1");
+        let bf16_ar = match std::env::var("FERRUM_TP_FP32_AR").ok().as_deref() {
+            Some("1") => false,
+            Some("0") => true,
+            _ => !cfg.arch.is_qwen4(),
+        };
         let use_p2p_dma = p2p_ok && dev0.device_index() != dev1.device_index();
         let vram_used_bytes = r0.vram_used_bytes + r1.vram_used_bytes;
         let mapped_used_bytes = r0.mapped_used_bytes + r1.mapped_used_bytes;
@@ -10846,7 +10978,7 @@ mod tests {
 
         for kname in [
             "quantize_q8_1", "embed_tok_q5_k", "embed_tok_f32",
-            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16",
+            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16",
             "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "logit_scale_softcap_k",
             "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
             "q4_lm_head_q6_k_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
@@ -11170,7 +11302,7 @@ mod tests {
             m_d.notify_slot_acquired(sd, rd);
             let (_, _, logits_d) = m_d.eval_tokens_prefill_with_params(&mut pool_d.slots[sd], &seq[..16], None, true, true);
             assert_eq!(logits_d.len(), 1024);
-            let tol = if mode == MultiGpuMode::Tp && std::env::var("FERRUM_TP_FP32_AR").ok().as_deref() != Some("1") {
+            let tol = if mode == MultiGpuMode::Tp && std::env::var("FERRUM_TP_FP32_AR").ok().as_deref() == Some("0") {
                 1.5e-2
             } else {
                 5e-3
