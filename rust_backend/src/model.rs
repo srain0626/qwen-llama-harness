@@ -3287,6 +3287,11 @@ impl Model {
             None
         };
 
+        let prof = {
+            static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *P.get_or_init(|| std::env::var("FERRUM_DFLASH_PROF").ok().as_deref() == Some("1"))
+        };
+        let t0 = if prof { Some(std::time::Instant::now()) } else { None };
         let mut cur_emb = vec![0.0f32; d];
         self.embed_row(cur_tok, &mut cur_emb);
 
@@ -3308,6 +3313,7 @@ impl Model {
         } else {
             (Vec::new(), Vec::new())
         };
+        let t_after_draft = t0.map(|_| std::time::Instant::now());
 
         let mut used_ngram_fallback = false;
         if drafts.is_empty() && self.opts.spec_ngram_fallback && eff_max > 0 {
@@ -3452,12 +3458,49 @@ impl Model {
             }
         }
 
+        let t_after_verify = t0.map(|_| std::time::Instant::now());
         // Inject the `keep_b` committed tokens (`cur_tok` + accepted drafts) into DFlash2 SWA KV!
         let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
         if let Err(e) = df.inject_kv(single_ctx, t_dual, slot.id, pos, keep_b) {
             drop(step_guard);
             drop(_dual_guard);
             return Err(e);
+        }
+        if prof {
+            if let Some((_, (d0, d1))) = dual_ctx {
+                let _ = d0.raw_stream_sync();
+                let _ = d1.raw_stream_sync();
+            } else if let Some((_, r)) = single_ctx {
+                let _ = r.raw_stream_sync();
+            }
+            if let (Some(ts), Some(td), Some(tv)) = (t0, t_after_draft, t_after_verify) {
+                let te = std::time::Instant::now();
+                let d_ms = td.duration_since(ts).as_secs_f64() * 1000.0;
+                let v_ms = tv.duration_since(td).as_secs_f64() * 1000.0;
+                let i_ms = te.duration_since(tv).as_secs_f64() * 1000.0;
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static CALLS: AtomicU64 = AtomicU64::new(0);
+                static S_D: AtomicU64 = AtomicU64::new(0);
+                static S_V: AtomicU64 = AtomicU64::new(0);
+                static S_I: AtomicU64 = AtomicU64::new(0);
+                static S_B: AtomicU64 = AtomicU64::new(0);
+                static S_K: AtomicU64 = AtomicU64::new(0);
+                let c = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+                let sd = S_D.fetch_add((d_ms * 1000.0) as u64, Ordering::Relaxed) + (d_ms * 1000.0) as u64;
+                let sv = S_V.fetch_add((v_ms * 1000.0) as u64, Ordering::Relaxed) + (v_ms * 1000.0) as u64;
+                let si = S_I.fetch_add((i_ms * 1000.0) as u64, Ordering::Relaxed) + (i_ms * 1000.0) as u64;
+                let sb = S_B.fetch_add(b_cnt as u64, Ordering::Relaxed) + b_cnt as u64;
+                let sk = S_K.fetch_add(keep_b as u64, Ordering::Relaxed) + keep_b as u64;
+                if c % 25 == 0 {
+                    let cf = c as f64;
+                    eprintln!(
+                        "ferrum-dflash-prof: calls={} draft={:.2}ms verify={:.2}ms inject={:.2}ms tot={:.2}ms avg_b={:.2} avg_keep={:.2} est_tps={:.1}",
+                        c, sd as f64 / (cf * 1000.0), sv as f64 / (cf * 1000.0), si as f64 / (cf * 1000.0),
+                        (sd + sv + si) as f64 / (cf * 1000.0), sb as f64 / cf, sk as f64 / cf,
+                        (sk as f64) / ((sd + sv + si) as f64 / 1e6),
+                    );
+                }
+            }
         }
         drop(step_guard);
         drop(_dual_guard);
