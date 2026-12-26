@@ -494,6 +494,7 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 root.insert("model_alias".to_string(), json::Val::Str(primary_alias(&state.model.model_alias)));
                 root.insert("ferrum_version".to_string(), json::Val::Str(crate::FERRUM_VERSION.to_string()));
                 root.insert("agent_enabled".to_string(), json::Val::Bool(!state.no_agent));
+                root.insert("inprocess_agent".to_string(), json::Val::Bool(!state.no_agent));
                 root.insert("ferrum_backend".to_string(), json::Val::Str(state.model.engine.summary()));
                 root.insert("ferrum_gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
                 root.insert("ferrum_cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
@@ -639,6 +640,26 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                     cfg_dir_hint.as_deref().and_then(|p| p.to_str()),
                     ws,
                 );
+                let is_loopback = writer
+                    .peer_addr()
+                    .map(|a| a.ip().is_loopback())
+                    .unwrap_or(false);
+                if let Some(custom_cfg) = v.get("cfg") {
+                    if state.api_key.is_some() || is_loopback {
+                        crate::agent::deep_merge_json(&mut cfg, custom_cfg.clone());
+                    } else {
+                        write_http_conn(
+                            &mut writer,
+                            403,
+                            "Forbidden",
+                            "application/json",
+                            br#"{"error":{"message":"cfg override requires loopback or API key"}}"#,
+                            keep_alive,
+                        );
+                        if close_after { return Ok(()); }
+                        continue;
+                    }
+                }
                 if let Some(qm) = v.get("quality").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     if let json::Val::Obj(ref mut cm) = cfg {
                         let mut q = cm.get("quality").cloned().unwrap_or(json::Val::Obj(BTreeMap::new()));
@@ -648,16 +669,22 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                         cm.insert("quality".to_string(), q);
                     }
                 }
+                let task_id_opt = v.get("task_id").and_then(|x| match x {
+                    json::Val::Str(s) if !s.is_empty() => Some(s.clone()),
+                    json::Val::Num(n) if *n != 0.0 => Some(format!("{}", *n as i64)),
+                    _ => None,
+                });
                 let mut sess = crate::agent::AgentSession::new(cfg, cfg_dir);
                 sess.inprocess_server = Some(Arc::clone(&state));
                 let req = crate::agent::RunRequest {
                     task,
-                    task_id: v.get("task_id").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    context: v.get("context").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    header: v.get("header").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    task_id: task_id_opt,
                     title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    think_override: v.get("think").and_then(|x| x.as_str()).map(|s| s.to_string()),
-                    tier_override: v.get("tier").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    think_override: v.get("think").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+                    tier_override: v.get("tier").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()),
                     adversarial_override: v.get("adversarial").and_then(|x| x.as_bool()),
-                    ..Default::default()
                 };
                 match crate::agent::run_agent(&mut sess, &req) {
                     Ok((ans, sum)) => {

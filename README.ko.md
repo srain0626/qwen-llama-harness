@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.0-f59e0b?style=flat-square" alt="Version 0.7.0"/>
+  <img src="https://img.shields.io/badge/version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_only-0f172a?style=flat-square&logo=python&logoColor=f8fafc" alt="Python 3.10+ stdlib only"/>
   <img src="https://img.shields.io/badge/backends-CUDA_%7C_ROCm_%7C_Vulkan_%7C_AVX2-1e293b?style=flat-square" alt="Backends"/>
@@ -39,7 +39,7 @@
 | **🧠** | **KV · 재귀 캐시 공동 최적화** | 0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`(`reasoning_budget`), `critic_review`·하위 에이전트가 `slot 0` 핫 캐시를 밀어내지 못하게 막는 `SlotRole`(`Main`/`Aux`) 격리, 시스템+도구 BPE 프리픽스 토큰 캐시, DeltaNet 체크포인트 정렬 관찰 마스킹(`observe_mask_aligned`). |
 | **🚀** | **`O(1)` 장문 컨텍스트 & 추측 디코딩** | 단일 스트림 60커널 CUDA(`dp4a`) / ROCm(`sudot4`) `qwen4exp` 파이프라인, GPU **QSA 라이트닝 인덱서**(`top_k=2048`), 통합 페이징 `Q8_0` KV 풀(`-kvu`), **링버퍼 SWA**(`W=2048`, Muse Glimmer 최대 1M ctx), GPU+AVX2 CPU 동시 연산, 무손실 확률적 MTP(`blk.40.nextn`) / DFlash-2 검증. |
 | **✅** | **검증 중심 자율 에이전트 루프** | `todo`+`note` 원장, 페이퍼필링 방지 품질 게이트(`head:`+`verify:` 강제), 결정론적 `fact_log` 기반 `critic_review`, 5-벡터 적대적 PR 감사 + 자동 반증 `adversarial_probe`, 내부 RL(UCB1 + MemRL $Q$-은행), 다윈식 RSI(`--evolve`), SFT/DPO/GRPO 데이터셋 수집, 중단 복구 `checkpoint_schema: 2`. |
-| **🛠** | **에이전트 전용 도구 25+ 내장** | 상태 유지형 크로스플랫폼 `llm_shell`(`ferrum sh`, 무스폰 POSIX 내장 18종·스필 로그), C11/Rust 트라이그램 블룸 인덱서(`qh-fast`), 영속 프레이밍 `SshMultiplexer`(`remote.primary` 원격 개발서버 모드), 유휴 **`0 MB`** 2계층 헤드리스 브라우저(`MicroEngine` + 지연 RFC 6455 CDP + Tavily). |
+| **🛠** | **에이전트 전용 도구 25+ 내장** | 상태 유지형 크로스플랫폼 `llm_shell`(`ferrum sh`, 무스폰 POSIX 내장 18종·스필 로그), 인메모리 트라이그램 블룸 인덱서(`fast_index.rs`), 순수 Rust 영속 **`SshMultiplexer`**(`ssh_mux.rs`, 인프로세스 작업 간 웜 풀 공유), 유휴 **`0 MB`** 2계층 헤드리스 브라우저. |
 
 ---
 
@@ -75,14 +75,14 @@
 
 ### 3. 하네스 진화 비교 (초기 프로토타입 → `Ferrum v0.7.0`)
 
-| 영역 | 초기 프로토타입 | **Ferrum `v0.7.0`** |
+| 영역 | 초기 프로토타입 | **Ferrum `v0.8.0`** |
 | :--- | :--- | :--- |
 | **컨텍스트 관리** | 고정 문자수 기준, 절반도 안 써서 조기 압축 | 실측 `chars/tok` 보정 + **72% 히스테리시스 마스킹 / 88% 희소 요약** (**KV 히트 90–96%**) |
 | **도구 호출 성공률** | 기본 JSON만 허용, 절단 시 즉시 중단 | 다중 포맷 복구(**Qwen XML**, **Muse ATEM**, JSON, Markdown, `</think>` 말미), HTTP 400/500 절단 재시도, 별칭 정규화 |
-| **쉘 및 실행 신뢰성** | 쿼팅 깨짐·거짓 `no-exec-tool` 보고 | 내장 **`lsh`(`ferrum sh`)**, Qwen4 단일 `<|im_start|>system` 병합, 거짓 `no-exec-tool` 게이트 차단 |
-| **원격 SSH 병목** | 매 호출 핸드셰이크 (`~350–800 ms`/회) | 영속 **`SshMultiplexer`** (단일 RTT 검색·편집 + `qh-fast` 블룸 필터) & **`remote.primary`** 스키마 정리 |
+| **쉘 및 비동기 실행** | 쿼팅 깨짐·긴 명령 타임아웃 에러 중단 | 내장 **`lsh`(`ferrum sh`)**, **소프트 타임아웃 자동 백그라운드 전환**(로컬·원격), `[Background Task Completed]` 자동 결과 주입, `bg_process wait_any` |
+| **원격 SSH 병목** | 매 호출 핸드셰이크 (`~350–800 ms`/회) | 순수 Rust **`SshMultiplexer`**(`ssh_mux.rs`, 작업 간 웜 풀) + `fast_index.rs` 블룸 필터 & **`remote.primary`** 스키마 정리 |
 | **품질 & 자기 개선** | 단일 패스 답변, 검증 게이트 없음 | `todo`+`note` 원장, `head:`/`verify:` 게이트, `fact_log` 비평가, `adversarial_probe`, UCB1 + MemRL + RSI(`--evolve`) |
-| **모니터링/대시보드** | 단순 텍스트 로그 | 순수 Rust **`ferrum tui`**, 4탭 SVG **웹 스튜디오**, `/metrics`(`ferrum:*`), SFT/DPO/GRPO 데이터셋 수집 |
+| **모니터링/대시보드** | 단순 텍스트 로그 | 순수 Rust 4탭 **`ferrum tui`**(OS CPU/RAM/RSS, `<5 MB`), 4탭 SVG **웹 스튜디오**, `/metrics`(`ferrum:*`), SFT/DPO/GRPO 데이터셋 수집 |
 
 ---
 
@@ -229,7 +229,9 @@ flowchart TB
 | **에이전트 하네스** | `rust_backend/src/agent.rs` | 7,769 | 전체 루프: 원장, `ThinkRouter`, 마스킹/요약, 게이트, 비평가, RL/RSI, MCP/A2A, 데이터셋 |
 | | `rust_backend/src/agent_tools.rs` | 1,679 | 샌드박스 FS, SSH, SSRF 가드 HTTP, 아카이브, 데이터 질의, BM25 기억, Keep-Alive 클라이언트 |
 | | `rust_backend/src/llm_shell.rs` | 2,173 | 상태 유지형 크로스플랫폼 `lsh`(`ferrum sh`), 무스폰 POSIX 내장 18종, 압축기, 스필 로그 |
-| | `rust_backend/src/tui.rs` | 426 | 순수 Rust ANSI 실시간 대시보드 (`ferrum tui` / `--once`) |
+| | `rust_backend/src/fast_index.rs` | ~470 | 인메모리+디스크 캐시 2048비트 트라이그램 블룸 필터, 리터럴 검색, `repo_map`, `symbol_impact` |
+| | `rust_backend/src/ssh_mux.rs` | ~460 | 영속 프레이밍 SSH 멀티플렉서 풀 (단일 RTT 원격 연산, EOF 자동 복구, 작업 간 웜 재사용) |
+| | `rust_backend/src/tui.rs` | ~470 | 순수 Rust 4탭 대화형 ANSI 대시보드 (`ferrum tui`, OS CPU/RAM/RSS, `--pid-file`) |
 | | `rust_backend/src/installer.rs` | 860 | 대화형·CLI 인스톨러/언인스톨러 (`full` vs `backend`, 포트 점검, CSPRNG API Key) |
 | | `rust_backend/src/os.rs` | 469 | 헤드리스 실행 플래그, mmap, `BCryptGenRandom`/`/dev/urandom` CSPRNG |
 | **컴패니언** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | 선택형 Python 3.10+ 표준 라이브러리 하네스, 4탭 SVG 웹 GUI & ANSI TUI |
@@ -259,7 +261,7 @@ flowchart TB
 | :--- | :--- |
 | **원장 · 장기기억** | `todo`, `note`, `memory_append`, `memory_search` (Okapi BM25 + 최신성 + $Q$-효용) |
 | **코드 · 파일시스템** | `list_dir`, `find_files`, `read_file`, `grep`, `write_file`, `edit_file`, `multi_edit`, `fs_manage`, `repo_map`, `symbol_impact`, `git`, `git_commit` |
-| **쉘 · 프로세스** | `llm_shell` (`lsh` / `ferrum sh`), `run_command`, `bg_process`, `system_info`, `ask_user` |
+| **쉘 · 프로세스** | `llm_shell` (`lsh` / `ferrum sh`), `run_command` (타임아웃 자동 백그라운드), `bg_process` (`start`/`status`/`logs`/`wait`/`wait_any`/`stop`/`list`, 로컬·원격), `system_info`, `ask_user` |
 | **데이터 · 네트워크 · 압축** | `data_query` (JSON/JSONL/CSV), `http_request` (SSRF 가드), `archive_tool` (Zip/Tar-Slip 방어) |
 | **웹 (유휴 0 MB)** | `web_search` (Tavily / DDG / GitHub / SO / HN / Wiki), `web_browse` (`MicroEngine` + 지연 CDP) |
 | **하위 에이전트 · 연동** | `delegate_subtasks` (슬롯/KV-인지 병렬 읽기/프로브), `a2a_send`, `a2a_get`, `a2a_card`, `mcp__<server>__<tool>` |

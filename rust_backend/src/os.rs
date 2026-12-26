@@ -452,6 +452,271 @@ pub fn generate_api_key() -> Result<String, String> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Zero-dependency OS host metrics & non-blocking console input for `ferrum tui`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct HostMetrics {
+    pub cpu_pct: Option<f64>,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub proc_rss_mb: u64,
+    pub drm_gpu_pct: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleKey {
+    Char(char),
+    Tab,
+    Up,
+    Down,
+    CtrlC,
+}
+
+#[derive(Default)]
+pub struct CpuTracker {
+    prev_idle: u64,
+    prev_total: u64,
+    primed: bool,
+}
+
+impl CpuTracker {
+    pub fn sample(&mut self) -> HostMetrics {
+        let mut hm = HostMetrics::default();
+        #[cfg(windows)]
+        unsafe {
+            #[repr(C)]
+            struct MemoryStatusEx {
+                dw_length: u32,
+                dw_memory_load: u32,
+                ull_total_phys: u64,
+                ull_avail_phys: u64,
+                ull_total_page_file: u64,
+                ull_avail_page_file: u64,
+                ull_total_virtual: u64,
+                ull_avail_virtual: u64,
+                ull_avail_extended_virtual: u64,
+            }
+            #[repr(C)]
+            struct FileTime {
+                dw_low: u32,
+                dw_high: u32,
+            }
+            #[repr(C)]
+            struct ProcessMemoryCounters {
+                cb: u32,
+                page_fault_count: u32,
+                peak_working_set_size: usize,
+                working_set_size: usize,
+                quota_peak_paged_pool_usage: usize,
+                quota_paged_pool_usage: usize,
+                quota_peak_non_paged_pool_usage: usize,
+                quota_non_paged_pool_usage: usize,
+                pagefile_usage: usize,
+                peak_pagefile_usage: usize,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GlobalMemoryStatusEx(lp: *mut MemoryStatusEx) -> i32;
+                fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+                fn GetCurrentProcess() -> *mut core::ffi::c_void;
+                fn K32GetProcessMemoryInfo(
+                    proc_h: *mut core::ffi::c_void,
+                    counters: *mut ProcessMemoryCounters,
+                    cb: u32,
+                ) -> i32;
+            }
+            let mut ms = MemoryStatusEx {
+                dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+                dw_memory_load: 0,
+                ull_total_phys: 0,
+                ull_avail_phys: 0,
+                ull_total_page_file: 0,
+                ull_avail_page_file: 0,
+                ull_total_virtual: 0,
+                ull_avail_virtual: 0,
+                ull_avail_extended_virtual: 0,
+            };
+            if GlobalMemoryStatusEx(&mut ms) != 0 {
+                hm.ram_total_mb = ms.ull_total_phys / (1024 * 1024);
+                hm.ram_used_mb = ms.ull_total_phys.saturating_sub(ms.ull_avail_phys) / (1024 * 1024);
+            }
+            let mut ft_i = FileTime { dw_low: 0, dw_high: 0 };
+            let mut ft_k = FileTime { dw_low: 0, dw_high: 0 };
+            let mut ft_u = FileTime { dw_low: 0, dw_high: 0 };
+            if GetSystemTimes(&mut ft_i, &mut ft_k, &mut ft_u) != 0 {
+                let idle = ((ft_i.dw_high as u64) << 32) | (ft_i.dw_low as u64);
+                let kern = ((ft_k.dw_high as u64) << 32) | (ft_k.dw_low as u64);
+                let user = ((ft_u.dw_high as u64) << 32) | (ft_u.dw_low as u64);
+                let total = kern.saturating_add(user);
+                if self.primed && total > self.prev_total {
+                    let dt = (total - self.prev_total) as f64;
+                    let di = idle.saturating_sub(self.prev_idle) as f64;
+                    hm.cpu_pct = Some(((dt - di).max(0.0) * 100.0 / dt).clamp(0.0, 100.0));
+                }
+                self.prev_idle = idle;
+                self.prev_total = total;
+                self.primed = true;
+            }
+            let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
+            pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                hm.proc_rss_mb = (pmc.working_set_size as u64) / (1024 * 1024);
+            }
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+                let mut tot_kb = 0u64;
+                let mut avail_kb = 0u64;
+                for ln in txt.lines() {
+                    if let Some(rest) = ln.strip_prefix("MemTotal:") {
+                        tot_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    } else if let Some(rest) = ln.strip_prefix("MemAvailable:") {
+                        avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    }
+                }
+                hm.ram_total_mb = tot_kb / 1024;
+                hm.ram_used_mb = tot_kb.saturating_sub(avail_kb) / 1024;
+            }
+            if let Ok(txt) = std::fs::read_to_string("/proc/stat") {
+                if let Some(first) = txt.lines().next() {
+                    let vals: Vec<u64> = first
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+                    if vals.len() >= 4 {
+                        let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+                        let total: u64 = vals.iter().sum();
+                        if self.primed && total > self.prev_total {
+                            let dt = (total - self.prev_total) as f64;
+                            let di = idle.saturating_sub(self.prev_idle) as f64;
+                            hm.cpu_pct = Some(((dt - di).max(0.0) * 100.0 / dt).clamp(0.0, 100.0));
+                        }
+                        self.prev_idle = idle;
+                        self.prev_total = total;
+                        self.primed = true;
+                    }
+                }
+            }
+            if let Ok(txt) = std::fs::read_to_string("/proc/self/status") {
+                for ln in txt.lines() {
+                    if let Some(rest) = ln.strip_prefix("VmRSS:") {
+                        let kb = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                        hm.proc_rss_mb = kb / 1024;
+                        break;
+                    }
+                }
+            }
+            if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("card") && !name.contains('-') {
+                        let bp = ent.path().join("device").join("gpu_busy_percent");
+                        if let Ok(s) = std::fs::read_to_string(bp) {
+                            if let Ok(v) = s.trim().parse::<f64>() {
+                                hm.drm_gpu_pct = Some(v.clamp(0.0, 100.0));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        hm
+    }
+}
+
+pub fn enable_console_vt() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+            fn GetConsoleMode(h: *mut core::ffi::c_void, mode: *mut u32) -> i32;
+            fn SetConsoleMode(h: *mut core::ffi::c_void, mode: u32) -> i32;
+        }
+        let h = GetStdHandle((-11i32) as u32);
+        let mut mode = 0u32;
+        if GetConsoleMode(h, &mut mode) != 0 {
+            let _ = SetConsoleMode(h, mode | 0x0004);
+        }
+    }
+}
+
+pub fn poll_console_key(timeout_ms: u64) -> Option<ConsoleKey> {
+    #[cfg(windows)]
+    unsafe {
+        #[repr(C)]
+        struct KeyEventRecord {
+            b_key_down: i32,
+            w_repeat_count: u16,
+            w_virtual_key_code: u16,
+            w_virtual_scan_code: u16,
+            unicode_char: u16,
+            dw_control_key_state: u32,
+        }
+        #[repr(C)]
+        struct InputRecord {
+            event_type: u16,
+            _pad: u16,
+            key_event: KeyEventRecord,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+            fn WaitForSingleObject(h: *mut core::ffi::c_void, ms: u32) -> u32;
+            fn GetNumberOfConsoleInputEvents(h: *mut core::ffi::c_void, count: *mut u32) -> i32;
+            fn ReadConsoleInputW(h: *mut core::ffi::c_void, buf: *mut InputRecord, len: u32, read: *mut u32) -> i32;
+        }
+        let h = GetStdHandle((-10i32) as u32);
+        if WaitForSingleObject(h, timeout_ms.min(5000) as u32) != 0 {
+            return None;
+        }
+        let mut count = 0u32;
+        if GetNumberOfConsoleInputEvents(h, &mut count) == 0 || count == 0 {
+            return None;
+        }
+        let mut rec: InputRecord = std::mem::zeroed();
+        let mut read = 0u32;
+        while count > 0 {
+            if ReadConsoleInputW(h, &mut rec, 1, &mut read) == 0 || read == 0 {
+                return None;
+            }
+            count -= 1;
+            if rec.event_type == 1 && rec.key_event.b_key_down != 0 {
+                let vk = rec.key_event.w_virtual_key_code;
+                let ch = rec.key_event.unicode_char;
+                if ch == 3 {
+                    return Some(ConsoleKey::CtrlC);
+                }
+                if vk == 0x09 {
+                    return Some(ConsoleKey::Tab);
+                }
+                if vk == 0x26 {
+                    return Some(ConsoleKey::Up);
+                }
+                if vk == 0x28 {
+                    return Some(ConsoleKey::Down);
+                }
+                if ch >= 0x20 && ch < 0x7f {
+                    return Some(ConsoleKey::Char((ch as u8) as char));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        if timeout_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms));
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +730,13 @@ mod tests {
         assert!(k1[3..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(k2[3..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn host_metrics_reports_ram_and_rss() {
+        let mut ct = CpuTracker::default();
+        let m = ct.sample();
+        assert!(m.ram_total_mb > 0);
+        assert!(m.ram_used_mb <= m.ram_total_mb);
     }
 }

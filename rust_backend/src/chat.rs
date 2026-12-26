@@ -454,7 +454,8 @@ pub fn format_chat_prompt(
             || t.starts_with("[Periodic Reflection]")
             || t.starts_with("[Auto-Resume")
             || t.starts_with("[Evaluator Critique]")
-            || t.starts_with("[Adversarial Probe")
+            || t.starts_with("[Adversarial")
+            || t.starts_with("[Background Task")
     };
 
     if is_muse {

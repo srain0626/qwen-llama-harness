@@ -8,6 +8,7 @@ mod backend_cuda;
 mod backend_rocm;
 mod backend_vulkan;
 mod chat;
+mod fast_index;
 mod gguf;
 mod hybrid;
 mod installer;
@@ -20,6 +21,7 @@ mod rocm_qwen4;
 mod sampler;
 mod server;
 mod spirv;
+mod ssh_mux;
 mod tokenizer;
 mod tui;
 
@@ -36,7 +38,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.7.0";
+pub const FERRUM_VERSION: &str = "0.8.0";
 
 fn print_help() {
     println!(

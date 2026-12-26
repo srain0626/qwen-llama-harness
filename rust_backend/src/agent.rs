@@ -25,14 +25,14 @@ use crate::agent_tools::{
     format_stdio, glob_matches, headless_command, hms_now, http_request, iso_timestamp_now,
     normalize_tool_args, redact_secrets, resolve_secret_spec, resolve_tool_alias,
     run_process_with_timeout, score_memory_query, truncate_chars, unix_now_secs,
-    validate_web_url_ssrf, walk_workspace_files, extract_symbols_from_text, McpServerConn,
+    validate_web_url_ssrf, walk_workspace_files, McpServerConn,
     RESULT_CAP,
 };
 use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, json, ToolCall};
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "0.7.0";
+pub const HARNESS_RS_VERSION: &str = "0.8.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -53,6 +53,7 @@ verify: <exact verification command or probe> => <observed result, e.g. exit=0 /
 Every blocking/non-blocking finding you report must carry a reproduction probe (command + observed output) or an exact file:line location.
 
 Tool-argument size rule: keep every tool call's arguments short (inline command/script under ~4000 chars). Write larger scripts to a file with write_file, then run the file.
+Async background tasks: long-running commands auto-background instead of timing out — keep doing other independent work (edits, reads, notes) while they run, or call `bg_process` (`action='wait_any'`/`'wait'`/`'status'`/`'logs'`/`'list'`/`'stop'`). Pass `background=true` to launch a long command immediately. Completion results are auto-injected as `[Background Task Completed: ...]`; never conclude while a non-daemon background job is still running.
 Safety rules: never force-push, commit directly to main/develop, bulk-add (`git add -A/.`), delete destructively, or print secrets/tokens/keys.";
 
 const ADVERSARIAL_PROMPT: &str = "\
@@ -695,11 +696,52 @@ impl TodoItem {
     }
 }
 
+pub enum BgJobBackend {
+    Local {
+        child: std::process::Child,
+        out_path: PathBuf,
+        err_path: Option<PathBuf>,
+    },
+    Remote {
+        remote_id: String,
+        pid: u32,
+        remote_log: String,
+    },
+}
+
 pub struct BgJob {
+    pub job_id: String,
     pub command: String,
-    pub log_path: PathBuf,
-    pub child: std::process::Child,
+    pub backend: BgJobBackend,
+    pub daemon: bool,
     pub started_at: String,
+    pub started_instant: Instant,
+    pub cached_exit: Option<i32>,
+    pub cached_tail: String,
+    pub notified_done: bool,
+}
+
+impl BgJob {
+    pub fn target_label(&self) -> &'static str {
+        match self.backend {
+            BgJobBackend::Local { .. } => "local",
+            BgJobBackend::Remote { .. } => "remote",
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        match &self.backend {
+            BgJobBackend::Local { child, .. } => child.id(),
+            BgJobBackend::Remote { pid, .. } => *pid,
+        }
+    }
+
+    pub fn log_display(&self) -> String {
+        match &self.backend {
+            BgJobBackend::Local { out_path, .. } => out_path.to_string_lossy().replace('\\', "/"),
+            BgJobBackend::Remote { remote_log, .. } => remote_log.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -760,6 +802,8 @@ pub struct AgentSession {
     pub lsh: LlmShell,
     pub bg_jobs: BTreeMap<String, BgJob>,
     pub bg_seq: usize,
+    pub active_task_id: Option<String>,
+    pub last_heartbeat_instant: Instant,
     pub todos: Vec<TodoItem>,
     pub plan: String,
     pub hypotheses: Vec<String>,
@@ -861,7 +905,7 @@ impl AgentSession {
             .and_then(|v| v.as_str())
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        let lsh = LlmShell::new(
+        let mut lsh = LlmShell::new(
             write_root.clone(),
             roots.clone(),
             state_dir.clone(),
@@ -870,6 +914,8 @@ impl AgentSession {
             false,
             has_remote,
         );
+        lsh.bg_dir = Some(state_dir.join("bg"));
+        lsh.auto_bg_on_timeout = true;
 
         let mut stats = BTreeMap::new();
         for k in [
@@ -877,7 +923,7 @@ impl AgentSession {
             "tool_parse_http_retries", "oversized_arg_blocks", "compactions", "mask_events",
             "mask_saved_chars", "dedup_hits", "prompt_tokens", "completion_tokens",
             "gate_rejections", "critic_rounds", "critic_revisions", "notes", "resumes",
-            "auto_resumes", "subagent_runs", "web_requests",
+            "auto_resumes", "subagent_runs", "web_requests", "bg_started", "bg_completed",
         ] {
             stats.insert(k.to_string(), 0);
         }
@@ -915,6 +961,8 @@ impl AgentSession {
             lsh,
             bg_jobs: BTreeMap::new(),
             bg_seq: 0,
+            active_task_id: None,
+            last_heartbeat_instant: Instant::now(),
             todos: Vec::new(),
             plan: String::new(),
             hypotheses: Vec::new(),
@@ -1032,6 +1080,35 @@ impl AgentSession {
         );
         root.insert("scratch".to_string(), json::Val::Obj(scratch));
         root.insert("recent_tools".to_string(), json::Val::Arr(self.recent_tools.clone()));
+        let mut bg_running = 0usize;
+        let mut bg_list = Vec::new();
+        for j in self.bg_jobs.values() {
+            let running = j.cached_exit.is_none();
+            if running {
+                bg_running += 1;
+            }
+            if bg_list.len() < 6 {
+                let mut bm = BTreeMap::new();
+                bm.insert("id".to_string(), jstr(j.job_id.clone()));
+                bm.insert("target".to_string(), jstr(j.target_label()));
+                bm.insert(
+                    "status".to_string(),
+                    jstr(match j.cached_exit {
+                        None => "running".to_string(),
+                        Some(rc) => format!("exited({})", rc),
+                    }),
+                );
+                bm.insert("daemon".to_string(), jbool(j.daemon));
+                bm.insert(
+                    "elapsed_s".to_string(),
+                    jnum((j.started_instant.elapsed().as_secs_f64() * 10.0).round() / 10.0),
+                );
+                bm.insert("cmd".to_string(), jstr(truncate_chars(&j.command, 80)));
+                bg_list.push(json::Val::Obj(bm));
+            }
+        }
+        root.insert("bg_running".to_string(), jnum(bg_running as f64));
+        root.insert("bg_jobs".to_string(), json::Val::Arr(bg_list));
         root.insert("stats".to_string(), json::Val::Obj(st_map));
         root.insert("error".to_string(), err.map(jstr).unwrap_or(json::Val::Null));
 
@@ -1247,8 +1324,8 @@ impl AgentSession {
             }
             s.push(make_tool_schema(
                 "remote_exec",
-                "Run a command or shell pipeline on the remote Linux dev server (login bash with cargo/lake/git/gh/rg).",
-                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer")],
+                "Run a command or shell pipeline on the remote Linux dev server (login bash with cargo/lake/git/gh/rg). Auto-backgrounds if it exceeds soft timeout instead of failing; pass background=true to start immediately.",
+                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("wait_s", "integer"), ("background", "boolean")],
                 &["argv"],
             ));
             s.push(make_tool_schema(
@@ -1331,24 +1408,16 @@ impl AgentSession {
             ));
             s.push(make_tool_schema(
                 "llm_shell",
-                "Local-LLM-optimized persistent shell (lsh). Keeps cwd/env across calls, supports POSIX built-ins + &&/||/|/> on Windows & Linux, strips ANSI/repeats, spills long output.",
-                &[("command", "string"), ("cwd", "string"), ("timeout", "integer"), ("max_chars", "integer"), ("reset", "boolean")],
+                "Local-LLM-optimized persistent shell (lsh). Keeps cwd/env across calls, supports POSIX built-ins + &&/||/|/> on Windows & Linux, strips ANSI/repeats, spills long output. Auto-backgrounds on timeout; pass background=true to start immediately.",
+                &[("command", "string"), ("cwd", "string"), ("timeout", "integer"), ("wait_s", "integer"), ("background", "boolean"), ("max_chars", "integer"), ("reset", "boolean")],
                 &["command"],
             ));
             s.push(make_tool_schema(
                 "run_command",
-                "Run a local command or shell pipeline. Pass argv ['exe','arg1',...] or ['cmd1 && cmd2 | grep x']. Defaults to lsh.",
-                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("shell", "string")],
+                "Run a local command or shell pipeline. Pass argv ['exe','arg1',...] or ['cmd1 && cmd2 | grep x']. Defaults to lsh. Auto-backgrounds on timeout instead of failing; pass background=true to start immediately.",
+                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("wait_s", "integer"), ("background", "boolean"), ("shell", "string")],
                 &["argv"],
             ));
-            if !self.is_subagent {
-                s.push(make_tool_schema(
-                    "bg_process",
-                    "Manage background jobs/servers. action=start|status|logs|wait|stop|list.",
-                    &[("action", "string"), ("command", "string"), ("argv", "array_str"), ("cwd", "string"), ("job_id", "string"), ("tail_lines", "integer"), ("timeout", "integer")],
-                    &["action"],
-                ));
-            }
             s.push(make_tool_schema(
                 "archive_tool",
                 "Inspect, extract, or create .tar/.tar.gz/.zip archives safely (Zip-Slip/Tar-Slip & bomb guarded).",
@@ -1386,6 +1455,25 @@ impl AgentSession {
                 "Trace definitions, callers, and related tests for symbols.",
                 &[("symbols", "array_str"), ("path", "string")],
                 &[],
+            ));
+        }
+
+        if !self.is_subagent {
+            s.push(make_tool_schema(
+                "bg_process",
+                "Manage local & remote background jobs. action=start|status|logs|wait|wait_any|stop|list. Use wait_any to block until any active job finishes without failing on timeout.",
+                &[
+                    ("action", "string"),
+                    ("command", "string"),
+                    ("argv", "array_str"),
+                    ("cwd", "string"),
+                    ("job_id", "string"),
+                    ("target", "string"),
+                    ("daemon", "boolean"),
+                    ("tail_lines", "integer"),
+                    ("timeout", "integer"),
+                ],
+                &["action"],
             ));
         }
 
@@ -1460,8 +1548,8 @@ impl AgentSession {
         if self.remote_host().is_some() && !remote_primary {
             s.push(make_tool_schema(
                 "remote_exec",
-                "Run a command or shell pipeline on the configured SSH remote host.",
-                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer")],
+                "Run a command or shell pipeline on the configured SSH remote host. Auto-backgrounds on soft timeout; pass background=true to start immediately.",
+                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("wait_s", "integer"), ("background", "boolean")],
                 &["argv"],
             ));
             s.push(make_tool_schema(
@@ -1702,8 +1790,33 @@ impl AgentSession {
         Ok(norm)
     }
 
-    fn run_ssh(&self, remote_script: &str, timeout_s: u64) -> Result<(i32, String, String), String> {
-        let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?;
+    fn run_ssh(&mut self, remote_script: &str, timeout_s: u64) -> Result<(i32, String, String), String> {
+        let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?.clone();
+        if let Some(mux) = crate::ssh_mux::get_or_create_mux(&remote) {
+            let mut req = BTreeMap::new();
+            req.insert("op".to_string(), jstr("exec"));
+            req.insert("command".to_string(), jstr(remote_script));
+            req.insert("timeout".to_string(), jnum(timeout_s as f64));
+            if let Ok(resp) = mux.call(&json::Val::Obj(req), timeout_s.saturating_add(10), false) {
+                if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    self.inc_stat("ssh_mux_calls", 1);
+                    let code = resp.get("rc").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let out = resp
+                        .get("stdout")
+                        .or_else(|| resp.get("out"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let err = resp
+                        .get("stderr")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    return Ok((code, out, err));
+                }
+            }
+        }
+        self.inc_stat("ssh_oneshot_calls", 1);
         let host = remote
             .get("host")
             .and_then(|v| v.as_str())
@@ -1727,6 +1840,18 @@ impl AgentSession {
         }
         cmd.arg(host).arg("bash -ls");
         run_process_with_timeout(cmd, Some(remote_script.as_bytes()), timeout_s)
+    }
+
+    fn try_mux_op(&mut self, req_obj: BTreeMap<String, json::Val>, timeout_s: u64, idempotent: bool) -> Option<json::Val> {
+        let remote = self.cfg.get("remote")?.clone();
+        let mux = crate::ssh_mux::get_or_create_mux(&remote)?;
+        match mux.call(&json::Val::Obj(req_obj), timeout_s, idempotent) {
+            Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) => {
+                self.inc_stat("ssh_mux_calls", 1);
+                Some(resp)
+            }
+            _ => None,
+        }
     }
 
     // ---------- Tool Execution ----------
@@ -1902,22 +2027,9 @@ impl AgentSession {
             "git_commit" => self.tool_git_commit(args).map(|o| (o, true, true)),
             "memory_append" => self.tool_memory_append(args).map(|o| (o, false, false)),
             "memory_search" => self.tool_memory_search(args).map(|o| (o, false, false)),
-            "repo_map" if route_remote => self.tool_remote_find_files(args).map(|o| (o, false, false)),
+            "repo_map" if route_remote => self.tool_remote_repo_map(args).map(|o| (o, false, false)),
             "repo_map" => self.tool_repo_map(args).map(|o| (o, false, false)),
-            "symbol_impact" if route_remote => {
-                let syms: Vec<String> = args
-                    .get("symbols")
-                    .and_then(|v| v.as_arr())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default();
-                let pat = syms.join("|");
-                let mut ga = BTreeMap::new();
-                ga.insert("pattern".to_string(), jstr(pat));
-                if let Some(p) = args.get("path") {
-                    ga.insert("path".to_string(), p.clone());
-                }
-                self.tool_remote_grep(&ga).map(|o| (o, false, false))
-            }
+            "symbol_impact" if route_remote => self.tool_remote_symbol_impact(args).map(|o| (o, false, false)),
             "symbol_impact" => self.tool_symbol_impact(args).map(|o| (o, false, false)),
             "web_search" => self.tool_web_search(args).map(|o| (o, false, false)),
             "web_browse" => self.tool_web_browse(args).map(|o| (o, false, false)),
@@ -2104,6 +2216,18 @@ impl AgentSession {
         let glob = args.get("glob").and_then(|v| v.as_str()).unwrap_or("*");
         let full = self.resolve_local(p, false)?;
 
+        let use_fast = self
+            .cfg
+            .get("search")
+            .and_then(|s| s.get("native_helper"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if full.is_dir() && use_fast && crate::fast_index::is_pure_literal(pattern) {
+            if let Ok(out) = crate::fast_index::query_literal(&full, &self.state_dir, pattern, glob, 50, false) {
+                return Ok(out);
+            }
+        }
+
         // Try ripgrep first if installed for regex speed, else pure-Rust workspace scan.
         if full.is_dir() {
             let mut rg = headless_command(if cfg!(windows) { "rg.exe" } else { "rg" });
@@ -2265,8 +2389,22 @@ impl AgentSession {
                 lsh_args.insert("cwd".to_string(), jstr(cwd_raw));
             }
             lsh_args.insert("timeout".to_string(), jnum(timeout_s as f64));
+            if let Some(ws) = args.get("wait_s") {
+                lsh_args.insert("wait_s".to_string(), ws.clone());
+            }
+            if let Some(bg) = args.get("background") {
+                lsh_args.insert("background".to_string(), bg.clone());
+            }
             return self.tool_llm_shell(&lsh_args);
         }
+
+        let is_bg = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+        let soft_wait_s = args
+            .get("wait_s")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(timeout_s as usize)
+            .clamp(1, 600) as u64;
+        let cmd_disp = argv.join(" ");
 
         let mut cmd = if needs_shell || (!shell_pref.is_empty() && shell_pref != "direct") {
             let sh = eff_shell;
@@ -2277,9 +2415,19 @@ impl AgentSession {
                 c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &joined]);
                 c
             } else if cfg!(windows) && sh == "cmd" {
-                let mut c = headless_command("cmd.exe");
-                c.args(["/d", "/s", "/c", &joined]);
-                c
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let mut c = headless_command("cmd.exe");
+                    c.raw_arg(format!("/d /s /c \"{}\"", joined));
+                    c
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut c = headless_command("sh");
+                    c.args(["-c", &joined]);
+                    c
+                }
             } else {
                 let mut c = headless_command(if sh.is_empty() { "sh" } else { sh });
                 c.args(["-c", &joined]);
@@ -2293,6 +2441,14 @@ impl AgentSession {
             c
         };
         cmd.current_dir(strip_win_verbatim(&workdir));
+        if !self.is_subagent {
+            let wait_dur = if is_bg {
+                std::time::Duration::from_millis(250)
+            } else {
+                std::time::Duration::from_secs(soft_wait_s)
+            };
+            return self.spawn_local_with_auto_bg(cmd, &cmd_disp, wait_dur, is_bg, false, None);
+        }
         let (code, out, err) = run_process_with_timeout(cmd, None, timeout_s)?;
         Ok(format_stdio(code, &out, &err))
     }
@@ -2452,46 +2608,10 @@ impl AgentSession {
 
     fn tool_repo_map(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
         let max_files = args.get("max_files").and_then(|v| v.as_usize()).unwrap_or(120).clamp(1, 500);
         let full = self.resolve_local(p, false)?;
-        let files = walk_workspace_files(&full, max_files * 3);
-        let mut lines = Vec::new();
-        let mut shown = 0usize;
-        for fp in files {
-            if shown >= max_files {
-                break;
-            }
-            let rel = fp
-                .strip_prefix(&full)
-                .unwrap_or(&fp)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let ext = fp.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp" | "h" | "hpp" | "toml" | "json" | "md") {
-                continue;
-            }
-            let Ok(txt) = fs::read_to_string(&fp) else { continue };
-            let syms = extract_symbols_from_text(&rel, &txt);
-            if !query.is_empty()
-                && !rel.to_ascii_lowercase().contains(&query)
-                && !syms.iter().any(|(_, _, s)| s.to_ascii_lowercase().contains(&query))
-            {
-                continue;
-            }
-            shown += 1;
-            if syms.is_empty() {
-                lines.push(rel);
-            } else {
-                let preview: Vec<String> = syms
-                    .into_iter()
-                    .take(12)
-                    .map(|(ln, kind, name)| format!("{} {}:{}", kind, name, ln))
-                    .collect();
-                lines.push(format!("{}: {}", rel, preview.join(", ")));
-            }
-        }
-        Ok(if lines.is_empty() { "(no matching source files)".to_string() } else { lines.join("\n") })
+        crate::fast_index::query_repo_map(&full, &self.state_dir, query, max_files)
     }
 
     fn tool_symbol_impact(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
@@ -2502,53 +2622,9 @@ impl AgentSession {
             .and_then(|v| v.as_arr())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
-        if syms.is_empty() {
-            return Err("symbol_impact requires non-empty 'symbols' list".to_string());
-        }
-        let files = walk_workspace_files(&full, 1500);
-        let mut defs = Vec::new();
-        let mut callers = Vec::new();
-        let mut tests = Vec::new();
-        for fp in files {
-            let Ok(txt) = fs::read_to_string(&fp) else { continue };
-            let rel = fp
-                .strip_prefix(&full)
-                .unwrap_or(&fp)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let is_test = rel.contains("test") || rel.ends_with("_test.rs") || rel.ends_with("_test.go");
-            let file_syms = extract_symbols_from_text(&rel, &txt);
-            for target in &syms {
-                for (ln, kind, sname) in &file_syms {
-                    if sname == target {
-                        defs.push(format!("  {}:{} ({} {})", rel, ln, kind, sname));
-                    }
-                }
-                for (idx, line) in txt.lines().enumerate() {
-                    if line.contains(target.as_str()) {
-                        let entry = format!("  {}:{}: {}", rel, idx + 1, truncate_chars(line.trim(), 140));
-                        if is_test {
-                            if tests.len() < 20 {
-                                tests.push(entry);
-                            }
-                        } else if callers.len() < 30 {
-                            callers.push(entry);
-                        }
-                    }
-                }
-            }
-        }
-        let mut out = format!("Symbols: {}\nDefinitions ({}):\n{}\nCall sites ({}):\n{}\nRelated tests ({}):\n{}",
-            syms.join(", "),
-            defs.len(),
-            if defs.is_empty() { "  (none)".to_string() } else { defs.join("\n") },
-            callers.len(),
-            if callers.is_empty() { "  (none)".to_string() } else { callers.join("\n") },
-            tests.len(),
-            if tests.is_empty() { "  (none)".to_string() } else { tests.join("\n") },
-        );
-        out = truncate_chars(&out, RESULT_CAP);
-        Ok(out)
+        let base_rev = args.get("base_rev").and_then(|v| v.as_str()).unwrap_or("");
+        let rev = args.get("rev").and_then(|v| v.as_str()).unwrap_or("");
+        crate::fast_index::query_symbol_impact(&full, &self.state_dir, &syms, base_rev, rev)
     }
 
     fn tool_web_search(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
@@ -2691,15 +2767,25 @@ impl AgentSession {
     }
 
     // ---------- Remote SSH Tools ----------
-    fn tool_remote_list(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+    fn tool_remote_list(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let full = self.resolve_remote_path(raw, false)?;
-        let script = format!("ls -1ap -- {} | head -n 200", shell_quote_posix(&full));
-        let (code, out, err) = self.run_ssh(&script, 30)?;
-        if code != 0 {
-            return Err(format_stdio(code, &out, &err));
-        }
-        let mut res = format!("[remote {}]\n{}", full, if out.trim().is_empty() { "(empty)" } else { out.trim_end() });
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("list"));
+        req.insert("path".to_string(), jstr(&full));
+        req.insert("limit".to_string(), jnum(200.0));
+        let body = if let Some(resp) = self.try_mux_op(req, 30, true) {
+            let rc = resp.get("rc").and_then(|v| v.as_i64()).unwrap_or(0);
+            let out = resp.get("out").and_then(|v| v.as_str()).unwrap_or("");
+            if rc != 0 { return Err(out.to_string()); }
+            out.to_string()
+        } else {
+            let script = format!("ls -1ap -- {} | head -n 200", shell_quote_posix(&full));
+            let (code, out, err) = self.run_ssh(&script, 30)?;
+            if code != 0 { return Err(format_stdio(code, &out, &err)); }
+            if out.trim().is_empty() { "(empty)".to_string() } else { out.trim_end().to_string() }
+        };
+        let mut res = format!("[remote {}]\n{}", full, body);
         let root_norm = self
             .cfg
             .get("remote")
@@ -2713,7 +2799,59 @@ impl AgentSession {
         Ok(truncate_chars(&res, RESULT_CAP))
     }
 
-    fn tool_remote_find_files(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+    fn tool_remote_repo_map(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let rev = args.get("rev").and_then(|v| v.as_str()).unwrap_or("");
+        let max_files = args.get("max_files").and_then(|v| v.as_usize()).unwrap_or(40).clamp(1, 80);
+        let full = self.resolve_remote_path(raw, false)?;
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("symbols"));
+        req.insert("path".to_string(), jstr(&full));
+        req.insert("query".to_string(), jstr(query));
+        req.insert("rev".to_string(), jstr(rev));
+        req.insert("max_files".to_string(), jnum(max_files as f64));
+        if let Some(resp) = self.try_mux_op(req, 60, true) {
+            if let Some(out) = resp.get("out").and_then(|v| v.as_str()) {
+                return Ok(truncate_chars(out, RESULT_CAP));
+            }
+        }
+        self.tool_remote_find_files(args)
+    }
+
+    fn tool_remote_symbol_impact(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let full = self.resolve_remote_path(raw, false)?;
+        let syms: Vec<json::Val> = args
+            .get("symbols")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.to_vec())
+            .unwrap_or_default();
+        let base_rev = args.get("base_rev").and_then(|v| v.as_str()).unwrap_or("");
+        let rev = args.get("rev").and_then(|v| v.as_str()).unwrap_or("");
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("impact"));
+        req.insert("path".to_string(), jstr(&full));
+        req.insert("symbols".to_string(), json::Val::Arr(syms.clone()));
+        req.insert("base_rev".to_string(), jstr(base_rev));
+        req.insert("rev".to_string(), jstr(rev));
+        if let Some(resp) = self.try_mux_op(req, 60, true) {
+            if let Some(out) = resp.get("out").and_then(|v| v.as_str()) {
+                return Ok(truncate_chars(out, RESULT_CAP));
+            }
+        }
+        let pat = syms
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        let mut ga = BTreeMap::new();
+        ga.insert("pattern".to_string(), jstr(pat));
+        ga.insert("path".to_string(), jstr(raw));
+        self.tool_remote_grep(&ga)
+    }
+
+    fn tool_remote_find_files(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
         let max_d = args.get("max_depth").and_then(|v| v.as_usize()).unwrap_or(5).clamp(1, 12);
@@ -2733,7 +2871,7 @@ impl AgentSession {
         Ok(if out.trim().is_empty() { "(no matches)".to_string() } else { truncate_chars(out.trim_end(), RESULT_CAP) })
     }
 
-    fn tool_remote_multi_edit(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+    fn tool_remote_multi_edit(&mut self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
         let p = args.get("path").and_then(|v| v.as_str()).ok_or("multi_edit requires 'path'")?;
         let edits = args
             .get("edits")
@@ -2741,6 +2879,22 @@ impl AgentSession {
             .ok_or("multi_edit requires 'edits' array")?;
         let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
         let full = self.resolve_remote_path(p, true)?;
+        let scratch = self.cfg.get("remote").and_then(|r| r.get("root")).and_then(|v| v.as_str()).unwrap_or("");
+        let repo_mut = scratch.is_empty() || !full.starts_with(&normalize_posix(scratch));
+        if !dry_run {
+            let mut req = BTreeMap::new();
+            req.insert("op".to_string(), jstr("multi_edit"));
+            req.insert("path".to_string(), jstr(&full));
+            req.insert("edits".to_string(), json::Val::Arr(edits.to_vec()));
+            if let Some(resp) = self.try_mux_op(req, 30, false) {
+                let rc = resp.get("rc").and_then(|v| v.as_i64()).unwrap_or(0);
+                let out = resp.get("out").and_then(|v| v.as_str()).unwrap_or("edited");
+                if rc != 0 {
+                    return Err(out.to_string());
+                }
+                return Ok((format!("applied remote multi_edit to {}: {}", p, out), true, repo_mut));
+            }
+        }
         let (code, mut text, err) = self.run_ssh(&format!("cat -- {}", shell_quote_posix(&full)), 30)?;
         if code != 0 {
             return Err(format_stdio(code, &text, &err));
@@ -2766,23 +2920,9 @@ impl AgentSession {
         Ok((format!("applied remote multi_edit ({} hunk(s)) to {}", applied, p), true, repo_mut))
     }
 
-    fn tool_remote_exec(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
-        let argv: Vec<String> = match args.get("argv") {
-            Some(json::Val::Arr(arr)) => arr
-                .iter()
-                .map(|x| match x {
-                    json::Val::Str(s) => s.clone(),
-                    other => other.to_json(),
-                })
-                .collect(),
-            Some(json::Val::Str(s)) => vec![s.clone()],
-            _ => return Err("remote_exec requires 'argv'".to_string()),
-        };
-        self.check_command_allowed(&argv)?;
+    fn prepare_remote_script(&mut self, argv: &[String], cwd_arg: &str) -> Result<(String, String), String> {
         let remote = self.cfg.get("remote").ok_or("remote not configured")?;
-        let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
         let cwd = self.resolve_remote_path(cwd_arg, false)?;
-        let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(120).min(1800) as u64;
         let mut cmd_str = if argv.len() == 1 {
             argv[0].clone()
         } else {
@@ -2856,15 +2996,58 @@ impl AgentSession {
             format!("[ -f {} ] && source {} >/dev/null 2>&1 || true; ", shell_quote_posix(env_file), shell_quote_posix(env_file))
         };
         let script = format!("cd {} && {}{}{}", shell_quote_posix(&cwd), path_export, env_load, wrapped_cmd);
+        Ok((wrapped_cmd, script))
+    }
+
+    fn tool_remote_exec(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let argv: Vec<String> = match args.get("argv") {
+            Some(json::Val::Arr(arr)) => arr
+                .iter()
+                .map(|x| match x {
+                    json::Val::Str(s) => s.clone(),
+                    other => other.to_json(),
+                })
+                .collect(),
+            Some(json::Val::Str(s)) => vec![s.clone()],
+            _ => return Err("remote_exec requires 'argv'".to_string()),
+        };
+        self.check_command_allowed(&argv)?;
+        let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+        let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(90).clamp(1, 1800) as u64;
+        let wait_s = args
+            .get("wait_s")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(timeout_s as usize)
+            .clamp(1, 1800) as u64;
+        let is_bg = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+        let (cmd_disp, script) = self.prepare_remote_script(&argv, cwd_arg)?;
+        if !self.is_subagent {
+            return self.run_ssh_with_bg(&script, &cmd_disp, wait_s, is_bg, false, None);
+        }
         let (code, out, err) = self.run_ssh(&script, timeout_s)?;
         Ok(format_stdio(code, &out, &err))
     }
 
-    fn tool_remote_read(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+    fn tool_remote_read(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let p = args.get("path").and_then(|v| v.as_str()).ok_or("remote_read requires 'path'")?;
         let full = self.resolve_remote_path(p, false)?;
         let start = args.get("start").and_then(|v| v.as_usize()).unwrap_or(1).max(1);
         let end = args.get("end").and_then(|v| v.as_usize()).unwrap_or(start + 199).max(start);
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("read"));
+        req.insert("path".to_string(), jstr(&full));
+        req.insert("start".to_string(), jnum(start as f64));
+        req.insert("end".to_string(), jnum(end as f64));
+        req.insert("cap".to_string(), jnum(RESULT_CAP as f64));
+        if let Some(resp) = self.try_mux_op(req, 30, true) {
+            let rc = resp.get("rc").and_then(|v| v.as_i64()).unwrap_or(0);
+            let out = resp.get("out").and_then(|v| v.as_str()).unwrap_or("");
+            let total = resp.get("total").and_then(|v| v.as_usize()).unwrap_or(0);
+            if rc != 0 {
+                return Err(out.to_string());
+            }
+            return Ok(format!("[{} {}-{}/{}]\n{}", p, start, end.min(total.max(end)), total, out));
+        }
         let qf = shell_quote_posix(&full);
         let script = format!(
             "total=$(wc -l < {qf}); awk -v s={start} -v e={end} 'NR>=s && NR<=e {{printf \"%d: %s\\n\", NR, $0}}' {qf}; echo \"__TOTAL__:$total\""
@@ -2885,11 +3068,21 @@ impl AgentSession {
         Ok(format!("[{} {}-{}/{}]\n{}", p, start, end.min(total.max(end)), total, body.join("\n")))
     }
 
-    fn tool_remote_grep(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+    fn tool_remote_grep(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let pat = args.get("pattern").and_then(|v| v.as_str()).ok_or("remote_grep requires 'pattern'")?;
         let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let glob = args.get("glob").and_then(|v| v.as_str()).unwrap_or("*");
         let full = self.resolve_remote_path(p, false)?;
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("grep"));
+        req.insert("path".to_string(), jstr(&full));
+        req.insert("pattern".to_string(), jstr(pat));
+        req.insert("glob".to_string(), jstr(glob));
+        req.insert("max_hits".to_string(), jnum(50.0));
+        if let Some(resp) = self.try_mux_op(req, 45, true) {
+            let out = resp.get("out").and_then(|v| v.as_str()).unwrap_or("(no matches)");
+            return Ok(truncate_chars(out, RESULT_CAP));
+        }
         let qf = shell_quote_posix(&full);
         let qp = shell_quote_posix(pat);
         let qg = shell_quote_posix(glob);
@@ -2906,10 +3099,23 @@ impl AgentSession {
         Ok(if out.trim().is_empty() { "(no matches)".to_string() } else { truncate_chars(out.trim_end(), RESULT_CAP) })
     }
 
-    fn tool_remote_write(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+    fn tool_remote_write(&mut self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
         let p = args.get("path").and_then(|v| v.as_str()).ok_or("remote_write requires 'path'")?;
         let content = args.get("content").and_then(|v| v.as_str()).ok_or("remote_write requires 'content'")?;
         let full = self.resolve_remote_path(p, true)?;
+        let scratch = self.cfg.get("remote").and_then(|r| r.get("root")).and_then(|v| v.as_str()).unwrap_or("");
+        let repo_mut = scratch.is_empty() || !full.starts_with(&normalize_posix(scratch));
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("write"));
+        req.insert("path".to_string(), jstr(&full));
+        req.insert("content".to_string(), jstr(content));
+        if let Some(resp) = self.try_mux_op(req, 30, false) {
+            let rc = resp.get("rc").and_then(|v| v.as_i64()).unwrap_or(0);
+            if rc != 0 {
+                return Err(resp.get("out").and_then(|v| v.as_str()).unwrap_or("write failed").to_string());
+            }
+            return Ok((format!("wrote remote {} ({} chars)", p, content.len()), true, repo_mut));
+        }
         let qf = shell_quote_posix(&full);
         let script = format!(
             "mkdir -p \"$(dirname {qf})\" && cat > {qf}.tmp.$$ <<'__FERRUM_EOF__'\n{}\n__FERRUM_EOF__\nmv -f {qf}.tmp.$$ {qf}",
@@ -2919,16 +3125,29 @@ impl AgentSession {
         if code != 0 {
             return Err(format_stdio(code, &out, &err));
         }
-        let scratch = self.cfg.get("remote").and_then(|r| r.get("root")).and_then(|v| v.as_str()).unwrap_or("");
-        let repo_mut = scratch.is_empty() || !full.starts_with(&normalize_posix(scratch));
         Ok((format!("wrote remote {} ({} chars)", p, content.len()), true, repo_mut))
     }
 
-    fn tool_remote_edit(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+    fn tool_remote_edit(&mut self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
         let p = args.get("path").and_then(|v| v.as_str()).ok_or("remote_edit requires 'path'")?;
         let old = args.get("old").and_then(|v| v.as_str()).ok_or("remote_edit requires 'old'")?;
         let new = args.get("new").and_then(|v| v.as_str()).ok_or("remote_edit requires 'new'")?;
         let full = self.resolve_remote_path(p, true)?;
+        let scratch = self.cfg.get("remote").and_then(|r| r.get("root")).and_then(|v| v.as_str()).unwrap_or("");
+        let repo_mut = scratch.is_empty() || !full.starts_with(&normalize_posix(scratch));
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("edit"));
+        req.insert("path".to_string(), jstr(&full));
+        req.insert("old".to_string(), jstr(old));
+        req.insert("new".to_string(), jstr(new));
+        if let Some(resp) = self.try_mux_op(req, 30, false) {
+            let rc = resp.get("rc").and_then(|v| v.as_i64()).unwrap_or(0);
+            let out = resp.get("out").and_then(|v| v.as_str()).unwrap_or("edited");
+            if rc != 0 {
+                return Err(out.to_string());
+            }
+            return Ok((format!("edited remote {}: {}", p, out.trim()), true, repo_mut));
+        }
         let (_, text, err) = self.run_ssh(&format!("cat -- {}", shell_quote_posix(&full)), 30)?;
         if text.is_empty() && !err.is_empty() {
             return Err(err);
@@ -3131,13 +3350,69 @@ impl AgentSession {
             return Ok(format!("[lsh reset | cwd={} | env_vars={}]", self.lsh.display_cwd(), self.lsh.env.len()));
         }
         let cwd = args.get("cwd").and_then(|v| v.as_str());
-        let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(60).clamp(1, 600) as u64;
+        if args.get("background").and_then(|v| v.as_bool()).unwrap_or(false) && !self.is_subagent {
+            let mut bg_args = BTreeMap::new();
+            bg_args.insert("action".to_string(), jstr("start"));
+            bg_args.insert("target".to_string(), jstr("local"));
+            bg_args.insert("command".to_string(), jstr(command));
+            if let Some(c) = cwd {
+                bg_args.insert("cwd".to_string(), jstr(c));
+            } else {
+                bg_args.insert("cwd".to_string(), jstr(self.lsh.cwd.to_string_lossy().into_owned()));
+            }
+            return self.tool_bg_process(&bg_args);
+        }
+        let timeout_s = args
+            .get("wait_s")
+            .or_else(|| args.get("timeout"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(60)
+            .clamp(1, 600) as u64;
         let max_chars = args.get("max_chars").and_then(|v| v.as_usize()).unwrap_or(DEFAULT_SHELL_MAX_CHARS);
         self.lsh.is_subagent = self.is_subagent;
         self.lsh.allow_all_commands = self.allow_all_commands;
         self.lsh.quiet_io = self.quiet_io;
         self.lsh.has_remote = self.remote_host().is_some();
-        Ok(self.lsh.execute(command, cwd, timeout_s, max_chars))
+        self.lsh.bg_dir = Some(self.state_dir.join("bg"));
+        self.lsh.auto_bg_on_timeout = !self.is_subagent;
+        let mut out = self.lsh.execute(command, cwd, timeout_s, max_chars);
+        let handed = std::mem::take(&mut self.lsh.handed_off);
+        for (idx, ho) in handed.into_iter().enumerate() {
+            let jid = self.next_bg_id(None);
+            let partial = Self::read_local_tail(&ho.out_path, Some(&ho.err_path), 2000);
+            let pid = ho.child.id();
+            let log_disp = ho.out_path.to_string_lossy().replace('\\', "/");
+            self.inc_stat("bg_started", 1);
+            self.bg_jobs.insert(
+                jid.clone(),
+                BgJob {
+                    job_id: jid.clone(),
+                    command: ho.command.clone(),
+                    backend: BgJobBackend::Local {
+                        child: ho.child,
+                        out_path: ho.out_path,
+                        err_path: Some(ho.err_path),
+                    },
+                    daemon: false,
+                    started_at: iso_timestamp_now(),
+                    started_instant: Instant::now()
+                        .checked_sub(std::time::Duration::from_secs_f64(ho.elapsed_s.max(0.0)))
+                        .unwrap_or_else(Instant::now),
+                    cached_exit: None,
+                    cached_tail: partial.clone(),
+                    notified_done: false,
+                },
+            );
+            let mut msg = format!(
+                "[auto-backgrounded job={} target=local pid={} elapsed={:.1}s log={}]\ncommand: {}\nStill running — do NOT treat this as an error. Continue other independent work or call bg_process(action='wait_any'). Completion will be auto-injected.",
+                jid, pid, ho.elapsed_s, log_disp, truncate_chars(&ho.command, 200)
+            );
+            if !partial.trim().is_empty() {
+                msg.push_str(&format!("\npartial_output:\n{}", truncate_chars(&redact_secrets(&partial), 1500)));
+            }
+            out = out.replace(&format!("[LSH_AUTO_BG_PLACEHOLDER idx={}]", idx), &msg);
+        }
+        Ok(out)
     }
 
     // ---------- Standalone Autonomous Agent Built-in Tools ----------
@@ -3388,19 +3663,488 @@ impl AgentSession {
         }
     }
 
+    fn next_bg_id(&mut self, explicit: Option<&str>) -> String {
+        if let Some(raw) = explicit.filter(|s| !s.trim().is_empty()) {
+            let safe: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            if !safe.is_empty() && !self.bg_jobs.contains_key(&safe) {
+                return safe;
+            }
+        }
+        loop {
+            self.bg_seq += 1;
+            let cand = format!("bg-{}", self.bg_seq);
+            if !self.bg_jobs.contains_key(&cand) {
+                return cand;
+            }
+        }
+    }
+
+    fn read_local_tail(out_path: &Path, err_path: Option<&Path>, cap: usize) -> String {
+        let mut s = fs::read(out_path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if let Some(ep) = err_path {
+            let es = fs::read(ep)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            if !es.trim().is_empty() {
+                if !s.is_empty() && !s.ends_with('\n') {
+                    s.push('\n');
+                }
+                s.push_str("[stderr]\n");
+                s.push_str(&es);
+            }
+        }
+        if s.len() > cap {
+            let mut st = s.len() - cap;
+            while st < s.len() && !s.is_char_boundary(st) {
+                st += 1;
+            }
+            s[st..].to_string()
+        } else {
+            s
+        }
+    }
+
+    fn spawn_local_with_auto_bg(
+        &mut self,
+        mut cmd: std::process::Command,
+        cmd_disp: &str,
+        wait_dur: std::time::Duration,
+        is_bg: bool,
+        daemon: bool,
+        explicit_id: Option<&str>,
+    ) -> Result<String, String> {
+        let active_n = self.bg_jobs.values().filter(|j| j.cached_exit.is_none()).count();
+        if is_bg && active_n >= 8 {
+            return Err("max 8 active background jobs reached; stop one first".to_string());
+        }
+        let jid = self.next_bg_id(explicit_id);
+        let bg_dir = self.state_dir.join("bg");
+        let _ = fs::create_dir_all(&bg_dir);
+        let out_path = bg_dir.join(format!("{}.log", jid));
+        let err_path = bg_dir.join(format!("{}.err", jid));
+        let out_fh = fs::File::create(&out_path).map_err(|e| format!("bg log create: {}", e))?;
+        let err_fh = fs::File::create(&err_path).map_err(|e| format!("bg err create: {}", e))?;
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(out_fh))
+            .stderr(std::process::Stdio::from(err_fh));
+        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {}", e))?;
+        let pid = child.id();
+        let t0 = Instant::now();
+        if is_bg {
+            let log_disp = out_path.to_string_lossy().replace('\\', "/");
+            self.inc_stat("bg_started", 1);
+            self.bg_jobs.insert(
+                jid.clone(),
+                BgJob {
+                    job_id: jid.clone(),
+                    command: cmd_disp.to_string(),
+                    backend: BgJobBackend::Local {
+                        child,
+                        out_path,
+                        err_path: Some(err_path),
+                    },
+                    daemon,
+                    started_at: iso_timestamp_now(),
+                    started_instant: t0,
+                    cached_exit: None,
+                    cached_tail: String::new(),
+                    notified_done: false,
+                },
+            );
+            return Ok(format!(
+                "started job={} target=local pid={} daemon={} log={}",
+                jid, pid, daemon, log_disp
+            ));
+        }
+        let deadline = t0 + wait_dur;
+        loop {
+            match child.try_wait() {
+                Ok(Some(es)) => {
+                    let code = es.code().unwrap_or(1);
+                    let out_s = fs::read(&out_path)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
+                    let err_s = fs::read(&err_path)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
+                    let _ = fs::remove_file(&out_path);
+                    let _ = fs::remove_file(&err_path);
+                    return Ok(format_stdio(code, &out_s, &err_s));
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    let partial = Self::read_local_tail(&out_path, Some(&err_path), 2000);
+                    let log_disp = out_path.to_string_lossy().replace('\\', "/");
+                    self.inc_stat("bg_started", 1);
+                    self.bg_jobs.insert(
+                        jid.clone(),
+                        BgJob {
+                            job_id: jid.clone(),
+                            command: cmd_disp.to_string(),
+                            backend: BgJobBackend::Local {
+                                child,
+                                out_path,
+                                err_path: Some(err_path),
+                            },
+                            daemon,
+                            started_at: iso_timestamp_now(),
+                            started_instant: t0,
+                            cached_exit: None,
+                            cached_tail: partial.clone(),
+                            notified_done: false,
+                        },
+                    );
+                    let mut msg = if is_bg {
+                        format!(
+                            "started job={} target=local pid={} daemon={} log={}",
+                            jid, pid, daemon, log_disp
+                        )
+                    } else {
+                        format!(
+                            "[auto-backgrounded job={} target=local pid={} elapsed={:.1}s log={}]\ncommand: {}\nStill running — do NOT treat this as a timeout error. Continue other independent work or call bg_process(action='wait_any'). Completion will be auto-injected.",
+                            jid, pid, elapsed, log_disp, truncate_chars(cmd_disp, 200)
+                        )
+                    };
+                    if !partial.trim().is_empty() {
+                        msg.push_str(&format!("\npartial_output:\n{}", truncate_chars(&redact_secrets(&partial), 1500)));
+                    }
+                    return Ok(msg);
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(e) => {
+                    let _ = fs::remove_file(&out_path);
+                    let _ = fs::remove_file(&err_path);
+                    return Err(format!("wait error: {}", e));
+                }
+            }
+        }
+    }
+
+    fn run_ssh_with_bg(
+        &mut self,
+        script: &str,
+        cmd_disp: &str,
+        wait_s: u64,
+        is_bg: bool,
+        daemon: bool,
+        explicit_id: Option<&str>,
+    ) -> Result<String, String> {
+        let active_n = self.bg_jobs.values().filter(|j| j.cached_exit.is_none()).count();
+        if is_bg && active_n >= 8 {
+            return Err("max 8 active background jobs reached; stop one first".to_string());
+        }
+        let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?.clone();
+        if let Some(mux) = crate::ssh_mux::get_or_create_mux(&remote) {
+            let mut req = BTreeMap::new();
+            let req_jid = explicit_id.map(|s| s.to_string()).unwrap_or_else(|| self.next_bg_id(None));
+            req.insert("op".to_string(), jstr("exec"));
+            req.insert("command".to_string(), jstr(script));
+            req.insert("timeout".to_string(), jnum(wait_s as f64));
+            req.insert("auto_bg".to_string(), jbool(true));
+            req.insert("background".to_string(), jbool(is_bg));
+            req.insert("job_id".to_string(), jstr(&req_jid));
+            let tmo = if is_bg { 30 } else { wait_s.saturating_add(25) };
+            if let Ok(resp) = mux.call(&json::Val::Obj(req), tmo, false) {
+                if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    self.inc_stat("ssh_mux_calls", 1);
+                    if resp.get("backgrounded").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let remote_id = resp
+                            .get("job_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&req_jid)
+                            .to_string();
+                        let pid = resp.get("pid").and_then(|v| v.as_usize()).unwrap_or(0) as u32;
+                        let remote_log = resp.get("log_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let partial = resp.get("out").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let elapsed = resp.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let jid = self.next_bg_id(Some(&remote_id));
+                        self.inc_stat("bg_started", 1);
+                        self.bg_jobs.insert(
+                            jid.clone(),
+                            BgJob {
+                                job_id: jid.clone(),
+                                command: cmd_disp.to_string(),
+                                backend: BgJobBackend::Remote {
+                                    remote_id,
+                                    pid,
+                                    remote_log: remote_log.clone(),
+                                },
+                                daemon,
+                                started_at: iso_timestamp_now(),
+                                started_instant: Instant::now()
+                                    .checked_sub(std::time::Duration::from_secs_f64(elapsed.max(0.0)))
+                                    .unwrap_or_else(Instant::now),
+                                cached_exit: None,
+                                cached_tail: partial.clone(),
+                                notified_done: false,
+                            },
+                        );
+                        let mut msg = if is_bg {
+                            format!(
+                                "started job={} target=remote pid={} daemon={} log={}",
+                                jid, pid, daemon, remote_log
+                            )
+                        } else {
+                            format!(
+                                "[auto-backgrounded job={} target=remote pid={} elapsed={:.1}s log={}]\ncommand: {}\nStill running — do NOT treat this as a timeout error. Continue other independent work or call bg_process(action='wait_any'). Completion will be auto-injected.",
+                                jid, pid, elapsed, remote_log, truncate_chars(cmd_disp, 200)
+                            )
+                        };
+                        if !partial.trim().is_empty() {
+                            msg.push_str(&format!("\npartial_output:\n{}", truncate_chars(&redact_secrets(&partial), 1500)));
+                        }
+                        return Ok(msg);
+                    }
+                    let code = resp.get("rc").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let out = resp
+                        .get("stdout")
+                        .or_else(|| resp.get("out"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let err = resp.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+                    if is_bg {
+                        let remote_id = resp
+                            .get("job_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&req_jid)
+                            .to_string();
+                        let pid = resp.get("pid").and_then(|v| v.as_usize()).unwrap_or(0) as u32;
+                        let remote_log = resp.get("log_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let jid = self.next_bg_id(Some(&remote_id));
+                        self.inc_stat("bg_started", 1);
+                        self.bg_jobs.insert(
+                            jid.clone(),
+                            BgJob {
+                                job_id: jid.clone(),
+                                command: cmd_disp.to_string(),
+                                backend: BgJobBackend::Remote {
+                                    remote_id,
+                                    pid,
+                                    remote_log: remote_log.clone(),
+                                },
+                                daemon,
+                                started_at: iso_timestamp_now(),
+                                started_instant: Instant::now(),
+                                cached_exit: Some(code),
+                                cached_tail: format_stdio(code, out, err),
+                                notified_done: false,
+                            },
+                        );
+                        return Ok(format!(
+                            "started job={} target=remote pid={} daemon={} log={}",
+                            jid, pid, daemon, remote_log
+                        ));
+                    }
+                    return Ok(format_stdio(code, out, err));
+                }
+            }
+        }
+        if is_bg {
+            let jid = self.next_bg_id(explicit_id);
+            let remote_dir = "~/.cache/ferrum/bg";
+            let remote_log = format!("{}/{}.log", remote_dir, jid);
+            let remote_exit = format!("{}/{}.exit", remote_dir, jid);
+            let launch = format!(
+                "mkdir -p {} && nohup bash -c {} > {} 2>&1 < /dev/null & echo $!",
+                remote_dir,
+                shell_quote_posix(&format!(
+                    "({}); __rc=$?; printf '%s' \"$__rc\" > {}.tmp && mv -f {}.tmp {}; exit $__rc",
+                    script, remote_exit, remote_exit, remote_exit
+                )),
+                remote_log
+            );
+            let (rc, out, err) = self.run_ssh(&launch, 20)?;
+            if rc != 0 {
+                return Err(format!("remote bg launch failed: {}", format_stdio(rc, &out, &err)));
+            }
+            let pid = out.trim().lines().last().and_then(|l| l.trim().parse::<u32>().ok()).unwrap_or(0);
+            self.inc_stat("bg_started", 1);
+            self.bg_jobs.insert(
+                jid.clone(),
+                BgJob {
+                    job_id: jid.clone(),
+                    command: cmd_disp.to_string(),
+                    backend: BgJobBackend::Remote {
+                        remote_id: jid.clone(),
+                        pid,
+                        remote_log: remote_log.clone(),
+                    },
+                    daemon,
+                    started_at: iso_timestamp_now(),
+                    started_instant: Instant::now(),
+                    cached_exit: None,
+                    cached_tail: String::new(),
+                    notified_done: false,
+                },
+            );
+            return Ok(format!("started job={} target=remote pid={} daemon={} log={}", jid, pid, daemon, remote_log));
+        }
+        let (code, out, err) = self.run_ssh(script, wait_s)?;
+        Ok(format_stdio(code, &out, &err))
+    }
+
+    pub fn refresh_bg_jobs_only(&mut self) {
+        let mut remote_query: Vec<(String, String)> = Vec::new();
+        for (jid, j) in &mut self.bg_jobs {
+            if j.cached_exit.is_some() {
+                continue;
+            }
+            match &mut j.backend {
+                BgJobBackend::Local { child, out_path, err_path } => {
+                    if let Ok(Some(es)) = child.try_wait() {
+                        j.cached_exit = Some(es.code().unwrap_or(-1));
+                        j.cached_tail = Self::read_local_tail(out_path, err_path.as_deref(), 3000);
+                    } else {
+                        j.cached_tail = Self::read_local_tail(out_path, err_path.as_deref(), 1500);
+                    }
+                }
+                BgJobBackend::Remote { remote_id, .. } => {
+                    remote_query.push((jid.clone(), remote_id.clone()));
+                }
+            }
+        }
+        if remote_query.is_empty() {
+            return;
+        }
+        let ids_json: Vec<json::Val> = remote_query.iter().map(|(_, rid)| jstr(rid.clone())).collect();
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), jstr("bg_poll"));
+        req.insert("job_ids".to_string(), json::Val::Arr(ids_json));
+        req.insert("tail_chars".to_string(), jnum(3000.0));
+        if let Some(resp) = self.try_mux_op(req, 15, true) {
+            if let Some(jobs_obj) = resp.get("jobs") {
+                for (jid, rid) in remote_query {
+                    if let Some(info) = jobs_obj.get(&rid) {
+                        if let Some(j) = self.bg_jobs.get_mut(&jid) {
+                            let st = info.get("status").and_then(|v| v.as_str()).unwrap_or("missing");
+                            if let Some(tail) = info.get("tail").and_then(|v| v.as_str()) {
+                                j.cached_tail = tail.to_string();
+                            }
+                            if st == "exited" {
+                                let rc = info.get("rc").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                j.cached_exit = Some(rc);
+                            } else if st == "missing" && j.started_instant.elapsed().as_secs() > 5 {
+                                j.cached_exit = Some(-1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn collect_bg_completion_notifications(&mut self) -> Vec<String> {
+        self.refresh_bg_jobs_only();
+        let mut notes = Vec::new();
+        let mut done_ids = Vec::new();
+        for (jid, j) in &self.bg_jobs {
+            if j.cached_exit.is_some() && !j.notified_done {
+                done_ids.push(jid.clone());
+            }
+        }
+        for jid in done_ids {
+            let (target, rc, elapsed_s, cmd_s, tail_s) = {
+                let j = self.bg_jobs.get_mut(&jid).unwrap();
+                j.notified_done = true;
+                (
+                    j.target_label().to_string(),
+                    j.cached_exit.unwrap_or(-1),
+                    j.started_instant.elapsed().as_secs_f64(),
+                    j.command.clone(),
+                    redact_secrets(&j.cached_tail),
+                )
+            };
+            self.inc_stat("bg_completed", 1);
+            let fact = format!(
+                "[step {}] bg_done({}) exit={} {:.1}s {}",
+                self.current_step,
+                jid,
+                rc,
+                elapsed_s,
+                truncate_chars(&tail_s.replace('\n', " "), 120)
+            );
+            self.fact_log.push(redact_secrets(&fact));
+            if self.fact_log.len() > 240 {
+                self.fact_log.remove(0);
+            }
+            self.event("result", &format!("bg-done {}", jid), &truncate_chars(&tail_s, 600));
+            notes.push(format!(
+                "[Background Task Completed: job={} target={} exit={} elapsed={:.1}s]\ncommand: {}\noutput_tail:\n{}\n(Incorporate this result into your verification/todos and continue.)",
+                jid,
+                target,
+                rc,
+                elapsed_s,
+                truncate_chars(&cmd_s, 240),
+                if tail_s.trim().is_empty() { "(no output)".to_string() } else { truncate_chars(&tail_s, 2500) }
+            ));
+        }
+        notes
+    }
+
+    pub fn has_running_bg_jobs(&self) -> bool {
+        self.bg_jobs.values().any(|j| j.cached_exit.is_none())
+    }
+
+    pub fn running_non_daemon_summary(&self) -> Vec<String> {
+        self.bg_jobs
+            .values()
+            .filter(|j| !j.daemon && j.cached_exit.is_none())
+            .map(|j| {
+                format!(
+                    "{} ({:.0}s): {}",
+                    j.job_id,
+                    j.started_instant.elapsed().as_secs_f64(),
+                    truncate_chars(&j.command, 60)
+                )
+            })
+            .collect()
+    }
+
+    pub fn undelivered_non_daemon_ids(&self) -> Vec<String> {
+        self.bg_jobs
+            .values()
+            .filter(|j| !j.daemon && j.cached_exit.is_some() && !j.notified_done)
+            .map(|j| j.job_id.clone())
+            .collect()
+    }
+
+    fn maybe_auto_heartbeat(&mut self, task_id: Option<&str>) {
+        if self.is_subagent || self.last_heartbeat_instant.elapsed().as_secs() < 600 {
+            return;
+        }
+        let Some(tid_s) = task_id else { return };
+        let Ok(msg_id) = tid_s.parse::<i64>() else { return };
+        if msg_id <= 0 {
+            return;
+        }
+        let Some(adp) = self.cfg.get("adapter").cloned() else { return };
+        let mut args = BTreeMap::new();
+        args.insert("message_id".to_string(), jnum(msg_id as f64));
+        args.insert("lease_seconds".to_string(), jnum(1800.0));
+        self.last_heartbeat_instant = Instant::now();
+        let _ = self.tool_task_lease(&adp, "/tasks/heartbeat", &args);
+    }
+
+    fn cleanup_local_bg_jobs(&mut self) {
+        for j in self.bg_jobs.values_mut() {
+            if let BgJobBackend::Local { child, .. } = &mut j.backend {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
     fn tool_bg_process(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").to_ascii_lowercase();
         match action.as_str() {
             "start" => {
-                let mut active_n = 0usize;
-                for j in self.bg_jobs.values_mut() {
-                    if matches!(j.child.try_wait(), Ok(None)) {
-                        active_n += 1;
-                    }
-                }
-                if active_n >= 8 {
-                    return Err("max 8 active background jobs reached; stop one first".to_string());
-                }
                 let argv: Vec<String> = if let Some(arr) = args.get("argv").and_then(|v| v.as_arr()) {
                     arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()
                 } else if let Some(c) = args.get("command").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
@@ -3409,20 +4153,22 @@ impl AgentSession {
                     return Err("bg_process start requires 'command' or 'argv'".to_string());
                 };
                 self.check_command_allowed(&argv)?;
+                let daemon = args.get("daemon").and_then(|v| v.as_bool()).unwrap_or(false);
+                let explicit_id = args.get("job_id").and_then(|v| v.as_str());
+                let target_pref = args.get("target").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+                let use_remote = if target_pref == "remote" {
+                    true
+                } else if target_pref == "local" {
+                    false
+                } else {
+                    self.is_remote_primary() || self.args_target_remote(args)
+                };
+                if use_remote {
+                    let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+                    let (cmd_disp, script) = self.prepare_remote_script(&argv, cwd_arg)?;
+                    return self.run_ssh_with_bg(&script, &cmd_disp, 1, true, daemon, explicit_id);
+                }
                 let workdir = self.resolve_local(args.get("cwd").and_then(|v| v.as_str()).unwrap_or("."), false)?;
-                self.bg_seq += 1;
-                let jid = args
-                    .get("job_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect::<String>())
-                    .unwrap_or_else(|| format!("bg-{}", self.bg_seq));
-                let bg_dir = self.state_dir.join("bg");
-                let _ = fs::create_dir_all(&bg_dir);
-                let log_path = bg_dir.join(format!("{}.log", jid));
-                let log_file = fs::File::create(&log_path).map_err(|e| format!("bg log create: {}", e))?;
-                let log_err = log_file.try_clone().map_err(|e| format!("bg log clone: {}", e))?;
-
                 let mut cmd = if argv.len() == 1 && (argv[0].contains(' ') || crate::agent_tools::needs_shell_routing(&argv[0])) {
                     #[cfg(windows)]
                     {
@@ -3444,91 +4190,194 @@ impl AgentSession {
                     }
                     c
                 };
-                let wd_clean = strip_win_verbatim(&workdir);
-                cmd.current_dir(wd_clean)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::from(log_file))
-                    .stderr(std::process::Stdio::from(log_err));
-                let child = cmd.spawn().map_err(|e| format!("bg spawn failed: {}", e))?;
-                let pid = child.id();
+                cmd.current_dir(strip_win_verbatim(&workdir));
                 let cmd_disp = argv.join(" ");
-                self.bg_jobs.insert(
-                    jid.clone(),
-                    BgJob {
-                        command: cmd_disp.clone(),
-                        log_path: log_path.clone(),
-                        child,
-                        started_at: iso_timestamp_now(),
-                    },
-                );
-                Ok(format!("started job={} pid={} log={}", jid, pid, log_path.to_string_lossy().replace('\\', "/")))
+                self.spawn_local_with_auto_bg(
+                    cmd,
+                    &cmd_disp,
+                    std::time::Duration::from_millis(250),
+                    true,
+                    daemon,
+                    explicit_id,
+                )
             }
             "list" => {
+                self.refresh_bg_jobs_only();
                 if self.bg_jobs.is_empty() {
                     return Ok("(no background jobs)".to_string());
                 }
                 let mut lines = Vec::new();
-                for (jid, j) in &mut self.bg_jobs {
-                    let st = match j.child.try_wait() {
-                        Ok(None) => "running".to_string(),
-                        Ok(Some(es)) => format!("exited({})", es.code().unwrap_or(-1)),
-                        Err(_) => "unknown".to_string(),
+                for j in self.bg_jobs.values() {
+                    let st = match j.cached_exit {
+                        None => "running".to_string(),
+                        Some(rc) => format!("exited({})", rc),
                     };
-                    lines.push(format!("{} | pid={} | {} | {}", jid, j.child.id(), st, truncate_chars(&j.command, 80)));
+                    let d_tag = if j.daemon { "daemon" } else { "task" };
+                    lines.push(format!(
+                        "{} | {} | pid={} | {} | {:.0}s | {} | {}",
+                        j.job_id,
+                        j.target_label(),
+                        j.pid(),
+                        st,
+                        j.started_instant.elapsed().as_secs_f64(),
+                        d_tag,
+                        truncate_chars(&j.command, 70)
+                    ));
                 }
                 Ok(lines.join("\n"))
             }
             "status" => {
                 let jid = args.get("job_id").and_then(|v| v.as_str()).ok_or("bg_process status requires 'job_id'")?;
-                let j = self.bg_jobs.get_mut(jid).ok_or_else(|| format!("unknown job_id: {}", jid))?;
-                let st = match j.child.try_wait() {
-                    Ok(None) => "running".to_string(),
-                    Ok(Some(es)) => format!("exited({})", es.code().unwrap_or(-1)),
-                    Err(e) => format!("err({})", e),
+                self.refresh_bg_jobs_only();
+                let j = self.bg_jobs.get(jid).ok_or_else(|| format!("unknown job_id: {}", jid))?;
+                let st = match j.cached_exit {
+                    None => "running".to_string(),
+                    Some(rc) => format!("exited({})", rc),
                 };
-                Ok(format!("job={} pid={} status={} started={} log={}", jid, j.child.id(), st, j.started_at, j.log_path.display()))
+                let tail_lines: Vec<&str> = j.cached_tail.lines().collect();
+                let st_ln = tail_lines.len().saturating_sub(25);
+                let tail = redact_secrets(&tail_lines[st_ln..].join("\n"));
+                Ok(format!(
+                    "job={} target={} pid={} status={} daemon={} elapsed={:.1}s started={} log={}\n{}",
+                    jid,
+                    j.target_label(),
+                    j.pid(),
+                    st,
+                    j.daemon,
+                    j.started_instant.elapsed().as_secs_f64(),
+                    j.started_at,
+                    j.log_display(),
+                    truncate_chars(&tail, 2000)
+                ))
             }
             "logs" => {
                 let jid = args.get("job_id").and_then(|v| v.as_str()).ok_or("bg_process logs requires 'job_id'")?;
                 let tail_n = args.get("tail_lines").and_then(|v| v.as_usize()).unwrap_or(80).clamp(1, 500);
+                self.refresh_bg_jobs_only();
                 let j = self.bg_jobs.get(jid).ok_or_else(|| format!("unknown job_id: {}", jid))?;
-                let raw = fs::read(&j.log_path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                let raw = match &j.backend {
+                    BgJobBackend::Local { out_path, err_path, .. } => {
+                        Self::read_local_tail(out_path, err_path.as_deref(), 16000)
+                    }
+                    BgJobBackend::Remote { .. } => j.cached_tail.clone(),
+                };
                 let lines: Vec<&str> = raw.lines().collect();
                 let start = lines.len().saturating_sub(tail_n);
                 Ok(truncate_chars(&redact_secrets(&lines[start..].join("\n")), RESULT_CAP))
             }
             "wait" => {
-                let jid = args.get("job_id").and_then(|v| v.as_str()).ok_or("bg_process wait requires 'job_id'")?;
-                let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(30).clamp(1, 300) as u64;
-                let j = self.bg_jobs.get_mut(jid).ok_or_else(|| format!("unknown job_id: {}", jid))?;
+                let jid = args.get("job_id").and_then(|v| v.as_str()).ok_or("bg_process wait requires 'job_id'")?.to_string();
+                if !self.bg_jobs.contains_key(&jid) {
+                    return Err(format!("unknown job_id: {}", jid));
+                }
+                let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(120).clamp(1, 1800) as u64;
+                let is_remote = matches!(self.bg_jobs.get(&jid).unwrap().backend, BgJobBackend::Remote { .. });
                 let deadline = Instant::now() + std::time::Duration::from_secs(timeout_s);
                 loop {
-                    match j.child.try_wait() {
-                        Ok(Some(es)) => {
-                            let tail = fs::read(&j.log_path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-                            return Ok(format!(
-                                "job={} exited({}) log_tail:\n{}",
-                                jid,
-                                es.code().unwrap_or(-1),
-                                truncate_chars(&redact_secrets(&tail), 2500)
+                    let tid_opt = self.active_task_id.clone();
+                    self.maybe_auto_heartbeat(tid_opt.as_deref());
+                    self.refresh_bg_jobs_only();
+                    let j = self.bg_jobs.get_mut(&jid).unwrap();
+                    if let Some(rc) = j.cached_exit {
+                        j.notified_done = true;
+                        let tail = redact_secrets(&j.cached_tail);
+                        let elapsed = j.started_instant.elapsed().as_secs_f64();
+                        return Ok(format!(
+                            "job={} exited({}) elapsed={:.1}s log_tail:\n{}",
+                            jid,
+                            rc,
+                            elapsed,
+                            truncate_chars(&tail, 2500)
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        let tail = redact_secrets(&j.cached_tail);
+                        let elapsed = j.started_instant.elapsed().as_secs_f64();
+                        return Ok(format!(
+                            "job={} still running after {}s (elapsed={:.1}s) partial_log_tail:\n{}",
+                            jid,
+                            timeout_s,
+                            elapsed,
+                            truncate_chars(&tail, 1500)
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(if is_remote { 1000 } else { 100 }));
+                }
+            }
+            "wait_any" => {
+                let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(120).clamp(1, 1800) as u64;
+                if !self.bg_jobs.values().any(|j| j.cached_exit.is_none() || !j.notified_done) {
+                    return Ok("(no active or pending background jobs)".to_string());
+                }
+                let deadline = Instant::now() + std::time::Duration::from_secs(timeout_s);
+                loop {
+                    let tid_opt = self.active_task_id.clone();
+                    self.maybe_auto_heartbeat(tid_opt.as_deref());
+                    let notes = self.collect_bg_completion_notifications();
+                    if !notes.is_empty() {
+                        let still = self.running_non_daemon_summary();
+                        let mut out = notes.join("\n\n");
+                        if !still.is_empty() {
+                            out.push_str(&format!("\n\nstill_running: {}", still.join("; ")));
+                        }
+                        return Ok(out);
+                    }
+                    if !self.has_running_bg_jobs() {
+                        return Ok("(no active background jobs remaining)".to_string());
+                    }
+                    if Instant::now() >= deadline {
+                        let mut rows = Vec::new();
+                        for j in self.bg_jobs.values().filter(|j| j.cached_exit.is_none()) {
+                            let tail_line = j.cached_tail.lines().last().unwrap_or("").trim();
+                            rows.push(format!(
+                                "{} ({:.0}s): {} | tail: {}",
+                                j.job_id,
+                                j.started_instant.elapsed().as_secs_f64(),
+                                truncate_chars(&j.command, 60),
+                                truncate_chars(&redact_secrets(tail_line), 120)
                             ));
                         }
-                        Ok(None) if Instant::now() >= deadline => {
-                            return Ok(format!("job={} still running after {}s", jid, timeout_s));
-                        }
-                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        Err(e) => return Err(format!("wait failed: {}", e)),
+                        return Ok(format!(
+                            "no job finished within {}s; still running (NOT an error — call wait_any again or do other work):\n{}",
+                            timeout_s,
+                            rows.join("\n")
+                        ));
                     }
+                    let has_remote = self
+                        .bg_jobs
+                        .values()
+                        .any(|j| j.cached_exit.is_none() && matches!(j.backend, BgJobBackend::Remote { .. }));
+                    std::thread::sleep(std::time::Duration::from_millis(if has_remote { 1000 } else { 150 }));
                 }
             }
             "stop" => {
-                let jid = args.get("job_id").and_then(|v| v.as_str()).ok_or("bg_process stop requires 'job_id'")?;
-                let j = self.bg_jobs.get_mut(jid).ok_or_else(|| format!("unknown job_id: {}", jid))?;
-                let _ = j.child.kill();
-                let _ = j.child.wait();
+                let jid = args.get("job_id").and_then(|v| v.as_str()).ok_or("bg_process stop requires 'job_id'")?.to_string();
+                let (remote_opt, pid_copy) = {
+                    let j = self.bg_jobs.get(&jid).ok_or_else(|| format!("unknown job_id: {}", jid))?;
+                    match &j.backend {
+                        BgJobBackend::Remote { remote_id, pid, .. } => (Some(remote_id.clone()), *pid),
+                        BgJobBackend::Local { .. } => (None, j.pid()),
+                    }
+                };
+                if let Some(rid) = remote_opt {
+                    let mut req = BTreeMap::new();
+                    req.insert("op".to_string(), jstr("bg_stop"));
+                    req.insert("job_id".to_string(), jstr(&rid));
+                    if self.try_mux_op(req, 15, false).is_none() && pid_copy > 0 {
+                        let _ = self.run_ssh(&format!("kill -TERM -{} 2>/dev/null || kill -TERM {} 2>/dev/null || true", pid_copy, pid_copy), 10);
+                    }
+                }
+                if let Some(j) = self.bg_jobs.get_mut(&jid) {
+                    if let BgJobBackend::Local { child, .. } = &mut j.backend {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    j.cached_exit = Some(-15);
+                    j.notified_done = true;
+                }
                 Ok(format!("stopped job={}", jid))
             }
-            _ => Err("bg_process action must be start|status|logs|wait|stop|list".to_string()),
+            _ => Err("bg_process action must be start|status|logs|wait|wait_any|stop|list".to_string()),
         }
     }
 
@@ -3974,10 +4823,7 @@ impl AgentSession {
 
 impl Drop for AgentSession {
     fn drop(&mut self) {
-        for job in self.bg_jobs.values_mut() {
-            let _ = job.child.kill();
-            let _ = job.child.wait();
-        }
+        self.cleanup_local_bg_jobs();
     }
 }
 
@@ -4165,6 +5011,21 @@ pub fn quality_gaps(
         return Vec::new();
     }
     let mut gaps = Vec::new();
+    h.refresh_bg_jobs_only();
+    let running_bg = h.running_non_daemon_summary();
+    if !running_bg.is_empty() {
+        gaps.push(format!(
+            "background task(s) still running: [{}]. Continue other independent work or call `bg_process` {{\"action\":\"wait_any\"}} to collect results before concluding",
+            running_bg.join("; ")
+        ));
+    }
+    let undelivered_bg = h.undelivered_non_daemon_ids();
+    if !undelivered_bg.is_empty() {
+        gaps.push(format!(
+            "background task(s) finished with unreviewed output: {:?}. Check `bg_process` logs/wait_any and incorporate actual results before concluding",
+            undelivered_bg
+        ));
+    }
     if h.plan.is_empty() {
         gaps.push("missing `note` kind='plan' (goal, steps, alternatives, risks, acceptance criteria)".to_string());
     }
@@ -5281,7 +6142,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
     let mut rescue_known_names = known_tool_names.clone();
     if h.is_remote_primary() {
         for extra in [
-            "run_command", "llm_shell", "list_dir", "read_file", "grep",
+            "run_command", "llm_shell", "bg_process", "list_dir", "read_file", "grep",
             "write_file", "edit_file", "multi_edit", "find_files", "git",
             "repo_map", "symbol_impact", "remote_list",
         ] {
@@ -5320,7 +6181,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
              Remote cwd: {}\n\
              Remote aliases: {}\n\
              Remote bins: {}\n\
-             [Execution & Standalone Tools]: worktree, remote_exec (SSH login bash), remote_read, remote_grep, remote_list, remote_edit, remote_write",
+             [Execution & Standalone Tools]: worktree, remote_exec (SSH login bash, auto-backgrounds on soft timeout), bg_process (local/remote async wait_any/status/logs/stop), remote_read, remote_grep, remote_list, remote_edit, remote_write",
             rh,
             h.remote_cwd,
             if aliases_desc.is_empty() { "(none)".to_string() } else { aliases_desc.join(", ") },
@@ -5463,6 +6324,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
             .unwrap_or(true);
     let mut dpo_rejected_gate: Option<String> = None;
 
+    h.active_task_id = req.task_id.clone();
     let finish = |h: &mut AgentSession,
                   phase: &str,
                   answer: String,
@@ -5474,6 +6336,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                   think: &ThinkRouter,
                   dpo_rej: Option<String>|
      -> (String, json::Val) {
+        h.cleanup_local_bg_jobs();
         let reward = compute_reward(phase, h, step, max_total_steps);
         h.write_status(
             "done",
@@ -5612,6 +6475,14 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
 
         executed_step = step;
         h.current_step = step;
+        h.maybe_auto_heartbeat(req.task_id.as_deref());
+        let bg_notes = h.collect_bg_completion_notifications();
+        if !bg_notes.is_empty() {
+            let mut um = BTreeMap::new();
+            um.insert("role".to_string(), jstr("user"));
+            um.insert("content".to_string(), jstr(bg_notes.join("\n\n")));
+            messages.push(json::Val::Obj(um));
+        }
         if reflect_every > 0 && step > 1 && step % reflect_every == 0 {
             let mut um = BTreeMap::new();
             um.insert("role".to_string(), jstr("user"));
@@ -5771,6 +6642,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                         send_msgs = messages.clone();
                         continue;
                     }
+                    h.cleanup_local_bg_jobs();
                     h.write_status(
                         "error",
                         "error",
@@ -5866,6 +6738,18 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
             } else {
                 reply.content.clone()
             };
+            let bg_ready = h.collect_bg_completion_notifications();
+            if !bg_ready.is_empty() && gate_retries < gate_limit {
+                let mut am = BTreeMap::new();
+                am.insert("role".to_string(), jstr("assistant"));
+                am.insert("content".to_string(), jstr(draft));
+                messages.push(json::Val::Obj(am));
+                let mut um = BTreeMap::new();
+                um.insert("role".to_string(), jstr("user"));
+                um.insert("content".to_string(), jstr(bg_ready.join("\n\n")));
+                messages.push(json::Val::Obj(um));
+                continue;
+            }
             let gaps = quality_gaps(h, &q_mode, &draft, evidence_fields, adversarial);
             if !gaps.is_empty() && gate_retries < gate_limit {
                 gate_retries += 1;
@@ -6096,8 +6980,16 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                 continue;
             }
 
+            let is_bg_poll_while_active = tc.name == "bg_process"
+                && h.has_running_bg_jobs()
+                && matches!(
+                    args_map.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                    "wait" | "wait_any" | "status" | "logs" | "list"
+                );
             let sig = format!("{}:{}", tc.name, json::Val::Obj(args_map.clone()).to_json());
-            let attempt = {
+            let attempt = if is_bg_poll_while_active {
+                1
+            } else {
                 let c = seen_calls.entry(sig).or_insert(0);
                 *c += 1;
                 *c
@@ -6174,6 +7066,14 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
             tm.insert("tool_call_id".to_string(), jstr(tc.id.clone()));
             tm.insert("content".to_string(), jstr(result));
             messages.push(json::Val::Obj(tm));
+        }
+
+        let post_bg_notes = h.collect_bg_completion_notifications();
+        if !post_bg_notes.is_empty() {
+            let mut um = BTreeMap::new();
+            um.insert("role".to_string(), jstr("user"));
+            um.insert("content".to_string(), jstr(post_bg_notes.join("\n\n")));
+            messages.push(json::Val::Obj(um));
         }
 
         success_streak = if consecutive_failures == 0 { success_streak + 1 } else { 0 };
@@ -6427,7 +7327,7 @@ pub fn default_agent_config() -> json::Val {
     .unwrap()
 }
 
-fn deep_merge_json(base: &mut json::Val, ovr: json::Val) {
+pub fn deep_merge_json(base: &mut json::Val, ovr: json::Val) {
     match (base, ovr) {
         (json::Val::Obj(bm), json::Val::Obj(om)) => {
             for (k, v) in om {
@@ -6559,6 +7459,36 @@ fn cmd_doctor(cfg: &json::Val, cfg_dir: &Path) -> i32 {
     println!("  thinking_budget : {} (kv_mutates={})", probe.supports_thinking_budget, probe.kv_prefix_mutates_on_effort);
     println!("  write_root      : {}", sess.write_root.display());
     println!("  bound_tools     : {}", tools.len());
+    if let Some(remote) = cfg.get("remote") {
+        if let Some(mux) = crate::ssh_mux::get_or_create_mux(remote) {
+            let mut ping = BTreeMap::new();
+            ping.insert("op".to_string(), jstr("ping"));
+            let pv = json::Val::Obj(ping);
+            let t0 = Instant::now();
+            match mux.call(&pv, 25, true) {
+                Ok(_) => {
+                    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let t1 = Instant::now();
+                    let p2 = mux.call(&pv, 15, true);
+                    let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    let (nat, rg) = match p2 {
+                        Ok(ref r) => (
+                            r.get("native_path").and_then(|v| v.as_str()).unwrap_or("none").to_string(),
+                            r.get("rg").and_then(|v| v.as_str()).unwrap_or("none").to_string(),
+                        ),
+                        Err(_) => ("none".to_string(), "none".to_string()),
+                    };
+                    println!(
+                        "  remote_ssh_mux  : ok (cold={:.1}ms, warm={:.1}ms, native={}, rg={})",
+                        cold_ms, warm_ms, nat, rg
+                    );
+                }
+                Err(e) => {
+                    println!("  remote_ssh_mux  : err ({})", e);
+                }
+            }
+        }
+    }
     if probe.healthy { 0 } else { 1 }
 }
 
@@ -7764,6 +8694,236 @@ mod tests {
         assert_eq!(after.get("generation").unwrap().as_usize().unwrap(), 30);
         assert_eq!(after.get("episodes_seen").unwrap().as_usize().unwrap(), 59);
         assert!(after.get("rules").unwrap().as_arr().unwrap().len() >= 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn async_bg_auto_handoff_reactive_notification_and_gate_guard() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_async_bg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let sleep_cmd = if cfg!(windows) {
+            "python -c \"import time; print('bg_phase_1', flush=True); time.sleep(1.5); print('bg_phase_done', flush=True)\""
+        } else {
+            "python3 -c \"import time; print('bg_phase_1', flush=True); time.sleep(1.5); print('bg_phase_done', flush=True)\""
+        };
+
+        // 1. Direct soft-timeout auto-backgrounding (must NOT return error: timed out)
+        let mut cfg = default_agent_config();
+        if let json::Val::Obj(ref mut cm) = cfg {
+            cm.insert("write_root".to_string(), jstr(tmp.to_string_lossy().into_owned()));
+            cm.insert("state_dir".to_string(), jstr(tmp.join(".qwen-harness").to_string_lossy().into_owned()));
+            cm.insert("allow_all_commands".to_string(), jbool(true));
+        }
+        let mut sess = AgentSession::new(cfg.clone(), tmp.clone());
+        sess.quiet_io = true;
+        let handoff = sess.execute_tool(
+            "run_command",
+            BTreeMap::from([
+                ("argv".to_string(), json::Val::Arr(vec![jstr(sleep_cmd)])),
+                ("timeout".to_string(), jnum(1.0)),
+                ("shell".to_string(), jstr(if cfg!(windows) { "cmd" } else { "sh" })),
+            ]),
+            1,
+        );
+        assert!(handoff.contains("auto-backgrounded") && !handoff.starts_with("error:"), "got: {}", handoff);
+        assert!(sess.has_running_bg_jobs());
+
+        // Quality gate must refuse finishing while a non-daemon background job is still running
+        sess.plan = "goal: verify async bg".to_string();
+        sess.evidence.push("started bg job".to_string());
+        sess.verifications.push("pending bg".to_string());
+        sess.reflections.push("wait for bg".to_string());
+        sess.todos.push(TodoItem { text: "verify".to_string(), done: true });
+        let gaps = quality_gaps(&mut sess, "strict", "done\nhead: n/a\nverify: cmd => ok", true, false);
+        assert!(gaps.iter().any(|g| g.contains("background task(s) still running")), "got: {:?}", gaps);
+
+        // Wait for completion and confirm reactive notification carries real output
+        let wait_out = sess.execute_tool(
+            "bg_process",
+            BTreeMap::from([("action".to_string(), jstr("wait_any")), ("timeout".to_string(), jnum(10.0))]),
+            1,
+        );
+        assert!(wait_out.contains("bg_phase_done") && wait_out.contains("exit=0"), "got: {}", wait_out);
+        assert!(!sess.has_running_bg_jobs());
+
+        // 2. Full mock-LLM loop: Step 1 auto-backgrounds -> Step 2 does independent work while bg finishes
+        //    -> completion injected automatically -> Step 3 concludes cleanly
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let step_ctr = Arc::new(Mutex::new(0usize));
+        let sc = Arc::clone(&step_ctr);
+        let saw_bg_note = Arc::new(Mutex::new(false));
+        let sbn = Arc::clone(&saw_bg_note);
+        let sleep_cmd_owned = sleep_cmd.to_string();
+        let parallel_cmd = if cfg!(windows) {
+            "python -c \"import time; time.sleep(0.8); print('parallel_ok')\""
+        } else {
+            "python3 -c \"import time; time.sleep(0.8); print('parallel_ok')\""
+        };
+        let sh_name = if cfg!(windows) { "cmd" } else { "sh" };
+        let mk_tc = |id: &str, name: &str, args: json::Val| -> json::Val {
+            let mut fn_m = BTreeMap::new();
+            fn_m.insert("name".to_string(), jstr(name));
+            fn_m.insert("arguments".to_string(), jstr(args.to_json()));
+            let mut tc_m = BTreeMap::new();
+            tc_m.insert("id".to_string(), jstr(id));
+            tc_m.insert("type".to_string(), jstr("function"));
+            tc_m.insert("function".to_string(), json::Val::Obj(fn_m));
+            json::Val::Obj(tc_m)
+        };
+        let mk_resp = |tcs: Vec<json::Val>, pt: f64, ct: f64| -> String {
+            let mut msg = BTreeMap::new();
+            msg.insert("role".to_string(), jstr("assistant"));
+            msg.insert("content".to_string(), jstr(""));
+            msg.insert("tool_calls".to_string(), json::Val::Arr(tcs));
+            let mut ch = BTreeMap::new();
+            ch.insert("finish_reason".to_string(), jstr("tool_calls"));
+            ch.insert("message".to_string(), json::Val::Obj(msg));
+            let mut us = BTreeMap::new();
+            us.insert("prompt_tokens".to_string(), jnum(pt));
+            us.insert("completion_tokens".to_string(), jnum(ct));
+            let mut root = BTreeMap::new();
+            root.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(ch)]));
+            root.insert("usage".to_string(), json::Val::Obj(us));
+            json::Val::Obj(root).to_json()
+        };
+        let step1_json = mk_resp(
+            vec![
+                mk_tc(
+                    "c1",
+                    "run_command",
+                    json::Val::Obj(BTreeMap::from([
+                        ("argv".to_string(), json::Val::Arr(vec![jstr(sleep_cmd_owned)])),
+                        ("timeout".to_string(), jnum(1.0)),
+                        ("shell".to_string(), jstr(sh_name)),
+                    ])),
+                ),
+                mk_tc(
+                    "c2",
+                    "todo",
+                    json::Val::Obj(BTreeMap::from([
+                        ("action".to_string(), jstr("set")),
+                        ("items".to_string(), json::Val::Arr(vec![jstr("run bg"), jstr("write file")])),
+                    ])),
+                ),
+                mk_tc(
+                    "c3",
+                    "note",
+                    json::Val::Obj(BTreeMap::from([
+                        ("kind".to_string(), jstr("plan")),
+                        ("text".to_string(), jstr("Run long cmd in background while writing file, then verify.")),
+                    ])),
+                ),
+            ],
+            100.0,
+            30.0,
+        );
+        let step2_json = mk_resp(
+            vec![
+                mk_tc(
+                    "c4",
+                    "write_file",
+                    json::Val::Obj(BTreeMap::from([
+                        ("path".to_string(), jstr("side.txt")),
+                        ("content".to_string(), jstr("done_parallel")),
+                    ])),
+                ),
+                mk_tc(
+                    "c5",
+                    "run_command",
+                    json::Val::Obj(BTreeMap::from([
+                        ("argv".to_string(), json::Val::Arr(vec![jstr(parallel_cmd)])),
+                        ("timeout".to_string(), jnum(10.0)),
+                        ("shell".to_string(), jstr(sh_name)),
+                    ])),
+                ),
+            ],
+            150.0,
+            20.0,
+        );
+        std::thread::spawn(move || {
+            for stream_res in listener.incoming().take(16) {
+                let Ok(mut s) = stream_res else { break };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut clen = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            clen = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; clen];
+                if clen > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let btxt = String::from_utf8_lossy(&body);
+                if btxt.contains("[Background Task Completed:") && btxt.contains("bg_phase_done") {
+                    *sbn.lock().unwrap() = true;
+                }
+                let resp_json = if req_line.starts_with("GET /health") {
+                    r#"{"status":"ok"}"#.to_string()
+                } else if req_line.starts_with("GET /props") {
+                    r#"{"total_slots":1,"default_generation_settings":{"n_ctx":32768}}"#.to_string()
+                } else if req_line.starts_with("GET /v1/models") {
+                    r#"{"data":[{"id":"mock-bg"}]}"#.to_string()
+                } else if req_line.starts_with("POST ") {
+                    let mut n = sc.lock().unwrap();
+                    *n += 1;
+                    match *n {
+                        1 => step1_json.clone(),
+                        2 => step2_json.clone(),
+                        3 => r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c6","type":"function","function":{"name":"note","arguments":"{\"kind\":\"evidence\",\"text\":\"side.txt written while bg-1 printed bg_phase_done exit=0\"}"}},{"id":"c7","type":"function","function":{"name":"note","arguments":"{\"kind\":\"verify\",\"text\":\"background task auto-completed with exit=0 bg_phase_done and side.txt created\"}"}},{"id":"c8","type":"function","function":{"name":"note","arguments":"{\"kind\":\"reflect\",\"text\":\"No timeout errors; parallel work completed cleanly.\"}"}},{"id":"c9","type":"function","function":{"name":"todo","arguments":"{\"action\":\"done_all\"}"}}]}}],"usage":{"prompt_tokens":200,"completion_tokens":30}}"#.to_string(),
+                        _ => r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Completed async background task and parallel file write.\nhead: n/a\nverify: background task => exit=0 bg_phase_done"}}],"usage":{"prompt_tokens":220,"completion_tokens":20}}"#.to_string(),
+                    }
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                let _ = s.write_all(http.as_bytes());
+            }
+        });
+
+        let mut loop_cfg = cfg;
+        if let json::Val::Obj(ref mut cm) = loop_cfg {
+            let mut bk = BTreeMap::new();
+            bk.insert("api_base".to_string(), jstr(format!("http://127.0.0.1:{}/v1", port)));
+            cm.insert("backend".to_string(), json::Val::Obj(bk));
+            cm.insert("quality".to_string(), json::parse(r#"{"mode":"strict","critic_rounds":0,"evidence_fields":true}"#).unwrap());
+        }
+        let mut loop_sess = AgentSession::new(loop_cfg, tmp.clone());
+        loop_sess.quiet_io = true;
+        let req = RunRequest {
+            task: "Run slow command and write side.txt concurrently".to_string(),
+            context: String::new(),
+            header: String::new(),
+            task_id: Some("bg-test-1".to_string()),
+            title: "bg-test".to_string(),
+            think_override: Some("low".to_string()),
+            tier_override: Some("standard".to_string()),
+            adversarial_override: Some(false),
+        };
+        let (ans, sum) = run_agent(&mut loop_sess, &req).unwrap();
+        assert_eq!(sum.get("phase").and_then(|v| v.as_str()), Some("completed"), "ans={}", ans);
+        assert!(tmp.join("side.txt").exists());
+        assert!(*saw_bg_note.lock().unwrap(), "expected reactive [Background Task Completed:] injection");
+        assert!(loop_sess.get_stat("bg_started") >= 1);
+        assert!(loop_sess.get_stat("bg_completed") >= 1);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

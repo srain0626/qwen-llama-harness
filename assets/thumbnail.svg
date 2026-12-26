@@ -61,7 +61,7 @@
     <text x="0" y="190" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="74" font-weight="800" fill="#F8FAFC" letter-spacing="-2.4">Ferrum</text>
     <g transform="translate(268, 146)">
       <rect x="0" y="0" width="76" height="30" rx="15" fill="#1C2434" stroke="#F59E0B" stroke-opacity="0.45" stroke-width="1.2"/>
-      <text x="38" y="20" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#FBBF24">v0.7.0</text>
+      <text x="38" y="20" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#FBBF24">v0.8.0</text>
     </g>
 
     <!-- Subtitle -->

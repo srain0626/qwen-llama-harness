@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.0-f59e0b?style=flat-square" alt="Version 0.7.0"/>
+  <img src="https://img.shields.io/badge/version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_only-0f172a?style=flat-square&logo=python&logoColor=f8fafc" alt="Python 3.10+ stdlib only"/>
   <img src="https://img.shields.io/badge/backends-CUDA_%7C_ROCm_%7C_Vulkan_%7C_AVX2-1e293b?style=flat-square" alt="Backends"/>
@@ -39,7 +39,7 @@ Most local agent setups glue together a heavy multi-GB inference stack with an e
 | **🧠** | **KV- & Recurrent-Cache Co-Design** | Turn-0 `wire_level` anchoring + sampler-level `ThinkingGuard` (`reasoning_budget`), `SlotRole` (`Main` vs `Aux`) isolation so `critic_review` & subagents never evict `slot 0`'s hot cache, BPE system+tools prefix token caching, and DeltaNet checkpoint-aligned observation masking (`observe_mask_aligned`). |
 | **🚀** | **`O(1)` Long-Context & Speculative Decoding** | 60-kernel single-stream CUDA (`dp4a`) / ROCm (`sudot4`) `qwen4exp` pipeline, GPU **QSA Lightning Indexer** (`top_k=2048`), Unified Paged `Q8_0` KV Pool (`-kvu`), **Ring-Buffer SWA** (`W=2048` for Meta Muse Glimmer up to 1M ctx), simultaneous GPU + AVX2 CPU co-execution, and lossless stochastic MTP (`blk.40.nextn`) / DFlash-2 verification. |
 | **✅** | **Verification-First Autonomous Agent** | Structured ledger (`todo` + `note`), anti-paper-filling Quality Gate (`head:` + `verify:` evidence required), deterministic `fact_log` `critic_review`, 5-vector Adversarial PR Audit + `adversarial_probe` subagent, internal RL (UCB1 + MemRL $Q$-bank), Darwinian RSI (`--evolve`), SFT/DPO/GRPO dataset capture, and crash-safe `checkpoint_schema: 2` resume. |
-| **🛠** | **Agent-Native Tooling (25+ Built-in Tools)** | Stateful cross-platform `llm_shell` (`ferrum sh`) with 18 zero-spawn POSIX built-ins & spill logs, C11/Rust trigram Bloom indexer (`qh-fast`), persistent framed `SshMultiplexer` (`remote.primary` dev-server mode), and a `0 MB`-idle dual-tier headless web browser (`MicroEngine` + lazy RFC 6455 CDP + Tavily). |
+| **🛠** | **Agent-Native Tooling (25+ Built-in Tools)** | Stateful cross-platform `llm_shell` (`ferrum sh`) with 18 zero-spawn POSIX built-ins & spill logs, in-memory trigram Bloom indexer (`fast_index.rs`), pure-Rust persistent framed **`SshMultiplexer`** (`ssh_mux.rs`, warm pool across in-process tasks), and `0 MB`-idle dual-tier headless web browser. |
 
 ---
 
@@ -75,14 +75,14 @@ Measured on `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c
 
 ### 3. Harness Evolution (`Initial Prototype` → `Ferrum v0.7.0`)
 
-| Area | Early Prototype | **Ferrum `v0.7.0`** |
+| Area | Early Prototype | **Ferrum `v0.8.0`** |
 | :--- | :--- | :--- |
 | **Context management** | Fixed char limit; compressed before 50% ctx | `chars/tok` auto-calibration + **72% hysteresis mask / 88% sparse compact** (**90–96% KV hit**) |
 | **Tool-call reliability** | Raw native JSON only; truncated calls aborted | Multi-format rescue (**Qwen XML**, **Muse ATEM**, JSON, Markdown, `</think>` tail), HTTP 400/500 truncation retry, alias normalization |
-| **Execution & shell** | Fragile quoting; false `no-exec-tool` claims | Built-in **`lsh` (`ferrum sh`)**, single-block Qwen4 system rendering, explicit anti-false-BLK quality guard |
-| **Remote SSH dev workflow** | One-shot SSH handshake (`~350–800 ms`/call) | Framed **`SshMultiplexer`** (single-RTT search/edit + `qh-fast` trigram Bloom filter) & **`remote.primary`** schema pruning |
+| **Execution & async jobs** | Fragile quoting; long runs died on timeout | Built-in **`lsh` (`ferrum sh`)**, **auto-background on soft timeout** (`local`/`remote`), reactive `[Background Task Completed]` injection, `bg_process wait_any` |
+| **Remote SSH dev workflow** | One-shot SSH handshake (`~350–800 ms`/call) | Pure-Rust **`SshMultiplexer`** (`ssh_mux.rs`, warm pool across tasks) + `fast_index.rs` Bloom filter & **`remote.primary`** schema pruning |
 | **Quality & self-improvement** | Single-pass answer, no verification gate | `todo`+`note` ledger, `head:`/`verify:` gate, `fact_log` critic, `adversarial_probe`, UCB1 + MemRL + RSI (`--evolve`) |
-| **Telemetry & observability** | Plain log file | Pure-Rust **`ferrum tui`**, 4-tab SVG **Web Studio**, Prometheus `/metrics` (`ferrum:*`), SFT/DPO/GRPO dataset collector |
+| **Telemetry & observability** | Plain log file | Pure-Rust 4-tab **`ferrum tui`** (OS CPU/RAM/RSS, `<5 MB`), 4-tab SVG **Web Studio**, Prometheus `/metrics` (`ferrum:*`), SFT/DPO/GRPO dataset collector |
 
 ---
 
@@ -229,7 +229,9 @@ flowchart TB
 | **Agent Harness** | `rust_backend/src/agent.rs` | 7,769 | Full loop: ledger, `ThinkRouter`, masking/compaction, gate, critic, RL/RSI, MCP/A2A, datasets |
 | | `rust_backend/src/agent_tools.rs` | 1,679 | Sandboxed FS, SSH, SSRF-guarded HTTP, archives, data query, BM25 memory, Keep-Alive client |
 | | `rust_backend/src/llm_shell.rs` | 2,173 | Stateful cross-platform `lsh` (`ferrum sh`), 18 zero-spawn POSIX built-ins, condenser, spill logs |
-| | `rust_backend/src/tui.rs` | 426 | Pure-Rust ANSI live dashboard (`ferrum tui` / `--once`) |
+| | `rust_backend/src/fast_index.rs` | ~470 | In-memory + disk-cached 2048-bit trigram Bloom filter, literal grep, `repo_map`, `symbol_impact` |
+| | `rust_backend/src/ssh_mux.rs` | ~460 | Persistent framed SSH multiplexer pool (single-RTT remote ops, auto-recovery, warm across tasks) |
+| | `rust_backend/src/tui.rs` | ~470 | Pure-Rust 4-tab interactive ANSI dashboard (`ferrum tui`, OS CPU/RAM/RSS, `--pid-file`) |
 | | `rust_backend/src/installer.rs` | 860 | Interactive & CLI installer/uninstaller (`full` vs `backend`, port check, CSPRNG API keys) |
 | | `rust_backend/src/os.rs` | 469 | Headless process flags, mmap, `BCryptGenRandom` / `/dev/urandom` CSPRNG |
 | **Companions** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | Optional Python 3.10+ stdlib-only harness, 4-tab SVG Web GUI & ANSI TUI |
@@ -259,7 +261,7 @@ flowchart TB
 | :--- | :--- |
 | **Ledger & Memory** | `todo`, `note`, `memory_append`, `memory_search` (Okapi BM25 + recency + $Q$-utility) |
 | **Code & Filesystem** | `list_dir`, `find_files`, `read_file`, `grep`, `write_file`, `edit_file`, `multi_edit`, `fs_manage`, `repo_map`, `symbol_impact`, `git`, `git_commit` |
-| **Shell & Execution** | `llm_shell` (`lsh` / `ferrum sh`), `run_command`, `bg_process`, `system_info`, `ask_user` |
+| **Shell & Execution** | `llm_shell` (`lsh` / `ferrum sh`), `run_command` (auto-bg on timeout), `bg_process` (`start`/`status`/`logs`/`wait`/`wait_any`/`stop`/`list`, local & remote), `system_info`, `ask_user` |
 | **Data, Network & Archives** | `data_query` (JSON/JSONL/CSV), `http_request` (SSRF-guarded), `archive_tool` (Zip/Tar-Slip guarded) |
 | **Web (0 MB idle)** | `web_search` (Tavily / DDG / GitHub / SO / HN / Wiki), `web_browse` (`MicroEngine` + lazy CDP) |
 | **Subagents & Federation** | `delegate_subtasks` (slot/KV-aware parallel read/probe), `a2a_send`, `a2a_get`, `a2a_card`, `mcp__<server>__<tool>` |

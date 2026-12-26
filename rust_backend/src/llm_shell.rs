@@ -805,6 +805,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
 }
 
 // ---------- LlmShell Runtime ----------
+pub struct HandedOffChild {
+    pub command: String,
+    pub child: std::process::Child,
+    pub out_path: PathBuf,
+    pub err_path: PathBuf,
+    pub elapsed_s: f64,
+}
+
 pub struct LlmShell {
     pub write_root: PathBuf,
     pub roots: BTreeMap<String, PathBuf>,
@@ -819,6 +827,9 @@ pub struct LlmShell {
     pub allow_all_commands: bool,
     pub quiet_io: bool,
     pub has_remote: bool,
+    pub bg_dir: Option<PathBuf>,
+    pub auto_bg_on_timeout: bool,
+    pub handed_off: Vec<HandedOffChild>,
 }
 
 impl LlmShell {
@@ -851,6 +862,9 @@ impl LlmShell {
             allow_all_commands,
             quiet_io,
             has_remote,
+            bg_dir: None,
+            auto_bg_on_timeout: false,
+            handed_off: Vec::new(),
         }
     }
 
@@ -1216,6 +1230,70 @@ impl LlmShell {
         }
         for (k, v) in &sc.assignments {
             cmd_proc.env(k, v);
+        }
+        if stdin.is_none() && self.auto_bg_on_timeout && !self.is_subagent {
+            if let Some(ref bg_dir) = self.bg_dir {
+                let _ = fs::create_dir_all(bg_dir);
+                self.cmd_seq += 1;
+                let tag = format!("lsh-{}-{}", std::process::id(), self.cmd_seq);
+                let out_path = bg_dir.join(format!("{}.out", tag));
+                let err_path = bg_dir.join(format!("{}.err", tag));
+                if let (Ok(of), Ok(ef)) = (fs::File::create(&out_path), fs::File::create(&err_path)) {
+                    cmd_proc
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::from(of))
+                        .stderr(std::process::Stdio::from(ef));
+                    match cmd_proc.spawn() {
+                        Ok(mut child) => {
+                            let t_start = Instant::now();
+                            let deadline = t_start + Duration::from_secs(timeout_s.max(1));
+                            loop {
+                                match child.try_wait() {
+                                    Ok(Some(st)) => {
+                                        let code = st.code().unwrap_or(1);
+                                        let out_s = fs::read(&out_path)
+                                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                            .unwrap_or_default();
+                                        let err_s = fs::read(&err_path)
+                                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                                            .unwrap_or_default();
+                                        let _ = fs::remove_file(&out_path);
+                                        let _ = fs::remove_file(&err_path);
+                                        return (code, out_s, err_s);
+                                    }
+                                    Ok(None) if Instant::now() >= deadline => {
+                                        let idx = self.handed_off.len();
+                                        let disp = if args.is_empty() {
+                                            exe.clone()
+                                        } else {
+                                            format!("{} {}", exe, args.join(" "))
+                                        };
+                                        self.handed_off.push(HandedOffChild {
+                                            command: disp,
+                                            child,
+                                            out_path,
+                                            err_path,
+                                            elapsed_s: t_start.elapsed().as_secs_f64(),
+                                        });
+                                        return (0, format!("[LSH_AUTO_BG_PLACEHOLDER idx={}]", idx), String::new());
+                                    }
+                                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                                    Err(e) => {
+                                        let _ = fs::remove_file(&out_path);
+                                        let _ = fs::remove_file(&err_path);
+                                        return (127, String::new(), format!("wait error ({}): {}", exe, e));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&out_path);
+                            let _ = fs::remove_file(&err_path);
+                            return (127, String::new(), format!("command failed ({}): {}", exe, e));
+                        }
+                    }
+                }
+            }
         }
         match run_process_with_timeout(cmd_proc, stdin, timeout_s) {
             Ok((code, out, err)) => (code, out, err),

@@ -786,6 +786,9 @@ pub const TOOL_ALIASES: &[(&str, &str)] = &[
     ("daemon", "bg_process"),
     ("background", "bg_process"),
     ("process", "bg_process"),
+    ("remote_bg", "bg_process"),
+    ("bg_job", "bg_process"),
+    ("wait_job", "bg_process"),
     ("curl", "http_request"),
     ("fetch", "http_request"),
     ("http", "http_request"),
@@ -967,6 +970,8 @@ pub fn normalize_tool_args(name: &str, mut args: BTreeMap<String, json::Val>) ->
         "run_command" | "remote_exec" => {
             remap(&mut args, "argv", &["cmd", "command", "args", "script", "input"]);
             remap(&mut args, "cwd", &["workdir", "dir"]);
+            remap(&mut args, "background", &["bg", "async"]);
+            remap(&mut args, "wait_s", &["wait", "soft_timeout"]);
             if let Some(json::Val::Str(cmd_s)) = args.get("argv").cloned() {
                 let parts = split_simple_words(&cmd_s);
                 args.insert(
@@ -1023,6 +1028,8 @@ pub fn normalize_tool_args(name: &str, mut args: BTreeMap<String, json::Val>) ->
         "llm_shell" => {
             remap(&mut args, "command", &["cmd", "argv", "script", "input"]);
             remap(&mut args, "cwd", &["workdir", "dir"]);
+            remap(&mut args, "background", &["bg", "async"]);
+            remap(&mut args, "wait_s", &["wait", "soft_timeout"]);
             if let Some(json::Val::Arr(arr)) = args.get("command").cloned() {
                 let joined: Vec<String> = arr
                     .iter()
@@ -1051,6 +1058,15 @@ pub fn normalize_tool_args(name: &str, mut args: BTreeMap<String, json::Val>) ->
             remap(&mut args, "command", &["cmd", "script"]);
             remap(&mut args, "job_id", &["id", "name", "pid"]);
             remap(&mut args, "cwd", &["workdir", "dir"]);
+            remap(&mut args, "action", &["op"]);
+            remap(&mut args, "target", &["host", "where"]);
+            remap(&mut args, "daemon", &["is_daemon", "persistent"]);
+            if !args.contains_key("argv") {
+                if let Some(json::Val::Arr(arr)) = args.get("command").cloned() {
+                    args.remove("command");
+                    args.insert("argv".to_string(), json::Val::Arr(arr));
+                }
+            }
         }
         "http_request" => {
             remap(&mut args, "url", &["href", "endpoint"]);
@@ -1291,6 +1307,7 @@ pub fn edit_mismatch_hint(text: &str, old: &str, count: usize) -> String {
 }
 
 // ---------- Codebase Symbol Extraction (`repo_map` & `symbol_impact`) ----------
+#[allow(dead_code)]
 pub fn extract_symbols_from_text(rel_path: &str, text: &str) -> Vec<(usize, String, String)> {
     let mut out = Vec::new();
     for (idx, raw_ln) in text.lines().enumerate() {
