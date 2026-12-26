@@ -9185,6 +9185,7 @@ mod tests {
             let mut p_c = cols as i32;
             let mut p_r = rows as i32;
             let mut p_b = 1i32;
+            let mut p_os = rows as i32;
             let mut g_params = [
                 &mut p_w as *mut _ as *mut core::ffi::c_void,
                 &mut p_xq as *mut _ as *mut core::ffi::c_void,
@@ -9192,6 +9193,7 @@ mod tests {
                 &mut p_c as *mut _ as *mut core::ffi::c_void,
                 &mut p_r as *mut _ as *mut core::ffi::c_void,
                 &mut p_b as *mut _ as *mut core::ffi::c_void,
+                &mut p_os as *mut _ as *mut core::ffi::c_void,
             ];
             assert_eq!(dev.raw_launch(fn_gemm, ((rows as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut g_params), 0);
             dev.raw_stream_sync().unwrap();
