@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "3.18.0";
+pub const HARNESS_RS_VERSION: &str = "3.18.1";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -744,6 +744,7 @@ pub struct AgentSession {
     pub active_rl_tactic: String,
     pub active_episode_ids: Vec<String>,
     pub active_rule_ids: Vec<String>,
+    pub remote_cwd: String,
     pub write_root: PathBuf,
     pub roots: BTreeMap<String, PathBuf>,
     pub state_dir: PathBuf,
@@ -881,6 +882,14 @@ impl AgentSession {
             stats.insert(k.to_string(), 0);
         }
 
+        let remote_cwd = cfg
+            .get("remote")
+            .and_then(|r| r.get("root"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_posix)
+            .unwrap_or_else(|| "/tmp/qwen-agent".to_string());
+
         Self {
             cfg,
             cfg_dir,
@@ -890,6 +899,7 @@ impl AgentSession {
             active_rl_tactic: String::new(),
             active_episode_ids: Vec::new(),
             active_rule_ids: Vec::new(),
+            remote_cwd,
             write_root,
             roots,
             state_dir,
@@ -1103,6 +1113,83 @@ impl AgentSession {
             .filter(|s| !s.trim().is_empty())
     }
 
+    pub fn is_remote_primary(&self) -> bool {
+        self.remote_host().is_some()
+            && self
+                .cfg
+                .get("remote")
+                .and_then(|r| r.get("primary"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+    }
+
+    fn is_explicit_remote_target(&self, s: &str) -> bool {
+        if self.remote_host().is_none() {
+            return false;
+        }
+        let t = s.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if let Some(remote) = self.cfg.get("remote") {
+            if let Some(json::Val::Obj(aliases)) = remote.get("aliases") {
+                for k in aliases.keys() {
+                    if t.starts_with(&format!("{}:", k)) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(json::Val::Obj(bins)) = remote.get("bin_aliases") {
+                let head = t.split_whitespace().next().unwrap_or("");
+                if bins.contains_key(head) {
+                    return true;
+                }
+            }
+            if cfg!(windows) && t.starts_with('/') {
+                let mut roots = Vec::new();
+                if let Some(r) = remote.get("root").and_then(|v| v.as_str()) {
+                    roots.push(normalize_posix(r));
+                }
+                for key in ["read_roots", "write_roots"] {
+                    if let Some(arr) = remote.get(key).and_then(|v| v.as_arr()) {
+                        for item in arr {
+                            if let Some(rs) = item.as_str() {
+                                roots.push(normalize_posix(rs));
+                            }
+                        }
+                    }
+                }
+                if roots.iter().any(|r| t == r.as_str() || t.starts_with(&format!("{}/", r.trim_end_matches('/')))) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn args_target_remote(&self, args: &BTreeMap<String, json::Val>) -> bool {
+        if self.is_remote_primary() {
+            return true;
+        }
+        for key in ["path", "cwd", "workdir", "command", "cmd"] {
+            if let Some(v) = args.get(key).and_then(|x| x.as_str()) {
+                if self.is_explicit_remote_target(v) {
+                    return true;
+                }
+            }
+        }
+        if let Some(json::Val::Arr(arr)) = args.get("argv") {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if self.is_explicit_remote_target(s) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn ensure_mcp_loaded(&mut self) {
         if self.mcp_loaded || self.is_subagent {
             return;
@@ -1127,6 +1214,7 @@ impl AgentSession {
     }
 
     pub fn active_tool_schemas(&mut self) -> Vec<json::Val> {
+        let remote_primary = self.is_remote_primary();
         let mut s = vec![
             make_tool_schema(
                 "todo",
@@ -1140,72 +1228,167 @@ impl AgentSession {
                 &[("kind", "string"), ("text", "string")],
                 &["kind", "text"],
             ),
-            make_tool_schema("list_dir", "List directory contents.", &[("path", "string")], &[]),
-            make_tool_schema(
+        ];
+
+        // When `remote.primary == true`, expose ONLY remote dev-server tools first so the
+        // model never wastes turns inspecting or executing on the local Windows host.
+        if remote_primary {
+            if !self.is_subagent {
+                if let Some(adp) = self.cfg.get("adapter") {
+                    if adp.get("enable_worktree").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        s.push(make_tool_schema(
+                            "worktree",
+                            "Manage remote git worktrees on the dev server (action=create|list|remove|gc).",
+                            &[("action", "string"), ("repo", "string"), ("name", "string"), ("type", "string")],
+                            &["action"],
+                        ));
+                    }
+                }
+            }
+            s.push(make_tool_schema(
+                "remote_exec",
+                "Run a command or shell pipeline on the remote Linux dev server (login bash with cargo/lake/git/gh/rg).",
+                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer")],
+                &["argv"],
+            ));
+            s.push(make_tool_schema(
+                "remote_list",
+                "List directory contents on the remote SSH dev server.",
+                &[("path", "string")],
+                &[],
+            ));
+            s.push(make_tool_schema(
+                "remote_read",
+                "Read a 1-based line range from a file on the remote dev server.",
+                &[("path", "string"), ("start", "integer"), ("end", "integer")],
+                &["path"],
+            ));
+            s.push(make_tool_schema(
+                "remote_grep",
+                "Search files on the remote dev server (top 50 matches, supports bare git repos).",
+                &[("pattern", "string"), ("path", "string"), ("glob", "string")],
+                &["pattern"],
+            ));
+            if !self.is_subagent {
+                s.push(make_tool_schema(
+                    "remote_write",
+                    "Write a file inside a writable remote root/worktree on the dev server.",
+                    &[("path", "string"), ("content", "string")],
+                    &["path", "content"],
+                ));
+                s.push(make_tool_schema(
+                    "remote_edit",
+                    "Exact single-occurrence replacement on the remote dev server.",
+                    &[("path", "string"), ("old", "string"), ("new", "string")],
+                    &["path", "old", "new"],
+                ));
+            }
+        } else {
+            s.push(make_tool_schema("list_dir", "List directory contents.", &[("path", "string")], &[]));
+            s.push(make_tool_schema(
                 "read_file",
                 "Read a 1-based line range from a local file.",
                 &[("path", "string"), ("start", "integer"), ("end", "integer")],
                 &["path"],
-            ),
-            make_tool_schema(
+            ));
+            s.push(make_tool_schema(
                 "grep",
                 "Search across files (top 50 matches).",
                 &[("pattern", "string"), ("path", "string"), ("glob", "string")],
                 &["pattern"],
-            ),
-        ];
-        if !self.is_subagent {
+            ));
+            if !self.is_subagent {
+                s.push(make_tool_schema(
+                    "write_file",
+                    "Write a file inside write_root.",
+                    &[("path", "string"), ("content", "string")],
+                    &["path", "content"],
+                ));
+                s.push(make_tool_schema(
+                    "edit_file",
+                    "Exact single-occurrence replacement inside write_root.",
+                    &[("path", "string"), ("old", "string"), ("new", "string")],
+                    &["path", "old", "new"],
+                ));
+                s.push(make_tool_schema(
+                    "multi_edit",
+                    "Atomic multi-hunk/multi-file edit inside write_root. Validates all hunks before writing any file.",
+                    &[("path", "string"), ("edits", "array_obj"), ("dry_run", "boolean")],
+                    &["edits"],
+                ));
+            }
             s.push(make_tool_schema(
-                "write_file",
-                "Write a file inside write_root.",
-                &[("path", "string"), ("content", "string")],
-                &["path", "content"],
+                "find_files",
+                "Find files or directories by glob pattern across workspace.",
+                &[("pattern", "string"), ("path", "string"), ("file_type", "string"), ("max_depth", "integer"), ("max_results", "integer"), ("include_hidden", "boolean")],
+                &[],
             ));
             s.push(make_tool_schema(
-                "edit_file",
-                "Exact single-occurrence replacement inside write_root.",
-                &[("path", "string"), ("old", "string"), ("new", "string")],
-                &["path", "old", "new"],
+                "fs_manage",
+                "Manage files/dirs. action=stat|tree|mkdir|copy|move|delete (mutations write_root-only).",
+                &[("action", "string"), ("path", "string"), ("dst", "string"), ("max_depth", "integer")],
+                &["action", "path"],
             ));
             s.push(make_tool_schema(
-                "multi_edit",
-                "Atomic multi-hunk/multi-file edit inside write_root. Validates all hunks before writing any file.",
-                &[("path", "string"), ("edits", "array_obj"), ("dry_run", "boolean")],
-                &["edits"],
+                "llm_shell",
+                "Local-LLM-optimized persistent shell (lsh). Keeps cwd/env across calls, supports POSIX built-ins + &&/||/|/> on Windows & Linux, strips ANSI/repeats, spills long output.",
+                &[("command", "string"), ("cwd", "string"), ("timeout", "integer"), ("max_chars", "integer"), ("reset", "boolean")],
+                &["command"],
+            ));
+            s.push(make_tool_schema(
+                "run_command",
+                "Run a local command or shell pipeline. Pass argv ['exe','arg1',...] or ['cmd1 && cmd2 | grep x']. Defaults to lsh.",
+                &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("shell", "string")],
+                &["argv"],
+            ));
+            if !self.is_subagent {
+                s.push(make_tool_schema(
+                    "bg_process",
+                    "Manage background jobs/servers. action=start|status|logs|wait|stop|list.",
+                    &[("action", "string"), ("command", "string"), ("argv", "array_str"), ("cwd", "string"), ("job_id", "string"), ("tail_lines", "integer"), ("timeout", "integer")],
+                    &["action"],
+                ));
+            }
+            s.push(make_tool_schema(
+                "archive_tool",
+                "Inspect, extract, or create .tar/.tar.gz/.zip archives safely (Zip-Slip/Tar-Slip & bomb guarded).",
+                &[("action", "string"), ("path", "string"), ("dest", "string"), ("sources", "array_str"), ("format", "string")],
+                &["action", "path"],
+            ));
+            s.push(make_tool_schema(
+                "system_info",
+                "Probe OS, CPU/memory, disk, installed toolchains, local TCP ports, and safe env summary.",
+                &[("section", "string"), ("ports", "array_int")],
+                &[],
+            ));
+            s.push(make_tool_schema(
+                "git",
+                "Run git commands locally.",
+                &[("args", "array_str"), ("path", "string")],
+                &["args"],
+            ));
+            if !self.is_subagent {
+                s.push(make_tool_schema(
+                    "git_commit",
+                    "Stage explicit paths and create a git commit.",
+                    &[("message", "string"), ("paths", "array_str"), ("path", "string")],
+                    &["message", "paths"],
+                ));
+            }
+            s.push(make_tool_schema(
+                "repo_map",
+                "Lightweight symbol & file map across workspace.",
+                &[("path", "string"), ("query", "string"), ("max_files", "integer")],
+                &[],
+            ));
+            s.push(make_tool_schema(
+                "symbol_impact",
+                "Trace definitions, callers, and related tests for symbols.",
+                &[("symbols", "array_str"), ("path", "string")],
+                &[],
             ));
         }
-        s.push(make_tool_schema(
-            "find_files",
-            "Find files or directories by glob pattern across workspace.",
-            &[("pattern", "string"), ("path", "string"), ("file_type", "string"), ("max_depth", "integer"), ("max_results", "integer"), ("include_hidden", "boolean")],
-            &[],
-        ));
-        s.push(make_tool_schema(
-            "fs_manage",
-            "Manage files/dirs. action=stat|tree|mkdir|copy|move|delete (mutations write_root-only).",
-            &[("action", "string"), ("path", "string"), ("dst", "string"), ("max_depth", "integer")],
-            &["action", "path"],
-        ));
-        s.push(make_tool_schema(
-            "llm_shell",
-            "Local-LLM-optimized persistent shell (lsh). Keeps cwd/env across calls, supports POSIX built-ins + &&/||/|/> on Windows & Linux, strips ANSI/repeats, spills long output.",
-            &[("command", "string"), ("cwd", "string"), ("timeout", "integer"), ("max_chars", "integer"), ("reset", "boolean")],
-            &["command"],
-        ));
-        s.push(make_tool_schema(
-            "run_command",
-            "Run a local command or shell pipeline. Pass argv ['exe','arg1',...] or ['cmd1 && cmd2 | grep x']. Defaults to lsh.",
-            &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("shell", "string")],
-            &["argv"],
-        ));
-        if !self.is_subagent {
-            s.push(make_tool_schema(
-                "bg_process",
-                "Manage background jobs/servers. action=start|status|logs|wait|stop|list.",
-                &[("action", "string"), ("command", "string"), ("argv", "array_str"), ("cwd", "string"), ("job_id", "string"), ("tail_lines", "integer"), ("timeout", "integer")],
-                &["action"],
-            ));
-        }
+
         s.push(make_tool_schema(
             "http_request",
             "Structured REST/HTTP client with SSRF protection (GET/HEAD in read-only subagent).",
@@ -1213,21 +1396,9 @@ impl AgentSession {
             &["url"],
         ));
         s.push(make_tool_schema(
-            "archive_tool",
-            "Inspect, extract, or create .tar/.tar.gz/.zip archives safely (Zip-Slip/Tar-Slip & bomb guarded).",
-            &[("action", "string"), ("path", "string"), ("dest", "string"), ("sources", "array_str"), ("format", "string")],
-            &["action", "path"],
-        ));
-        s.push(make_tool_schema(
             "data_query",
             "Query structured JSON/JSONL/CSV files or inline data with dot-path, filter, select, and summary.",
             &[("path", "string"), ("data", "string"), ("format", "string"), ("query", "string"), ("filter", "string"), ("select", "array_str"), ("limit", "integer"), ("summary", "boolean")],
-            &[],
-        ));
-        s.push(make_tool_schema(
-            "system_info",
-            "Probe OS, CPU/memory, disk, installed toolchains, local TCP ports, and safe env summary.",
-            &[("section", "string"), ("ports", "array_int")],
             &[],
         ));
         if !self.is_subagent {
@@ -1251,20 +1422,6 @@ impl AgentSession {
                     &["tasks"],
                 ));
             }
-        }
-        s.push(make_tool_schema(
-            "git",
-            "Run git commands locally.",
-            &[("args", "array_str"), ("path", "string")],
-            &["args"],
-        ));
-        if !self.is_subagent {
-            s.push(make_tool_schema(
-                "git_commit",
-                "Stage explicit paths and create a git commit.",
-                &[("message", "string"), ("paths", "array_str"), ("path", "string")],
-                &["message", "paths"],
-            ));
             s.push(make_tool_schema(
                 "memory_append",
                 "Append a durable lesson/convention to MEMORY.md.",
@@ -1277,18 +1434,6 @@ impl AgentSession {
             "Search long-term MEMORY.md and AGENTS.md.",
             &[("query", "string"), ("limit", "integer")],
             &["query"],
-        ));
-        s.push(make_tool_schema(
-            "repo_map",
-            "Lightweight symbol & file map across workspace.",
-            &[("path", "string"), ("query", "string"), ("max_files", "integer")],
-            &[],
-        ));
-        s.push(make_tool_schema(
-            "symbol_impact",
-            "Trace definitions, callers, and related tests for symbols.",
-            &[("symbols", "array_str"), ("path", "string")],
-            &[],
         ));
 
         let web_on = self
@@ -1312,12 +1457,18 @@ impl AgentSession {
             ));
         }
 
-        if self.remote_host().is_some() {
+        if self.remote_host().is_some() && !remote_primary {
             s.push(make_tool_schema(
                 "remote_exec",
                 "Run a command or shell pipeline on the configured SSH remote host.",
                 &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer")],
                 &["argv"],
+            ));
+            s.push(make_tool_schema(
+                "remote_list",
+                "List directory contents on the remote SSH host.",
+                &[("path", "string")],
+                &[],
             ));
             s.push(make_tool_schema(
                 "remote_read",
@@ -1370,7 +1521,8 @@ impl AgentSession {
 
             // Optional adapter tools configured dynamically via `adapter` config block
             if let Some(adp) = self.cfg.get("adapter") {
-                if adp.get("enable_worktree").and_then(|v| v.as_bool()).unwrap_or(false)
+                if !remote_primary
+                    && adp.get("enable_worktree").and_then(|v| v.as_bool()).unwrap_or(false)
                     && self.remote_host().is_some()
                 {
                     s.push(make_tool_schema(
@@ -1469,13 +1621,21 @@ impl AgentSession {
 
     fn resolve_remote_path(&self, raw_path: &str, write: bool) -> Result<String, String> {
         let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?;
-        let root = remote
+        let base_root = if !self.remote_cwd.is_empty() {
+            self.remote_cwd.as_str()
+        } else {
+            remote
+                .get("root")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/tmp/qwen-agent")
+        };
+        let fallback_root = remote
             .get("root")
             .and_then(|v| v.as_str())
             .unwrap_or("/tmp/qwen-agent");
         let mut p = raw_path.trim().to_string();
         if p.is_empty() || p == "." {
-            p = root.to_string();
+            p = base_root.to_string();
         } else if let Some((alias, rest)) = p.split_once(':') {
             if let Some(target) = remote
                 .get("aliases")
@@ -1489,10 +1649,10 @@ impl AgentSession {
                 };
             }
         } else if !p.starts_with('/') {
-            p = format!("{}/{}", root.trim_end_matches('/'), p);
+            p = format!("{}/{}", base_root.trim_end_matches('/'), p);
         }
         let norm = normalize_posix(&p);
-        let mut write_roots = vec![normalize_posix(root)];
+        let mut write_roots = vec![normalize_posix(fallback_root)];
         if let Some(arr) = remote.get("write_roots").and_then(|v| v.as_arr()) {
             for r in arr {
                 if let Some(s) = r.as_str() {
@@ -1565,7 +1725,7 @@ impl AgentSession {
         if let Some(port) = remote.get("port").and_then(|v| v.as_usize()) {
             cmd.arg("-p").arg(port.to_string());
         }
-        cmd.arg(host).arg("bash -s");
+        cmd.arg(host).arg("bash -ls");
         run_process_with_timeout(cmd, Some(remote_script.as_bytes()), timeout_s)
     }
 
@@ -1684,18 +1844,40 @@ impl AgentSession {
             }
         }
 
+        let route_remote = self.args_target_remote(args);
         match name {
             "todo" => self.tool_todo(args).map(|o| (o, false, false)),
             "note" => self.tool_note(args).map(|o| (o, false, false)),
+            "remote_list" => self.tool_remote_list(args).map(|o| (o, false, false)),
+            "list_dir" if route_remote => self.tool_remote_list(args).map(|o| (o, false, false)),
             "list_dir" => self.tool_list_dir(args).map(|o| (o, false, false)),
+            "find_files" if route_remote => self.tool_remote_find_files(args).map(|o| (o, false, false)),
             "find_files" => self.tool_find_files(args).map(|o| (o, false, false)),
+            "read_file" if route_remote => self.tool_remote_read(args).map(|o| (o, false, false)),
             "read_file" => self.tool_read_file(args).map(|o| (o, false, false)),
+            "grep" if route_remote => self.tool_remote_grep(args).map(|o| (o, false, false)),
             "grep" => self.tool_grep(args).map(|o| (o, false, false)),
+            "write_file" if route_remote => self.tool_remote_write(args),
             "write_file" => self.tool_write_file(args),
+            "edit_file" if route_remote => self.tool_remote_edit(args),
             "edit_file" => self.tool_edit_file(args),
+            "multi_edit" if route_remote => self.tool_remote_multi_edit(args),
             "multi_edit" => self.tool_multi_edit(args),
             "fs_manage" => self.tool_fs_manage(args),
+            "llm_shell" if route_remote => {
+                let mut ra = BTreeMap::new();
+                let cmd_s = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                ra.insert("argv".to_string(), json::Val::Arr(vec![jstr(cmd_s)]));
+                if let Some(c) = args.get("cwd") {
+                    ra.insert("cwd".to_string(), c.clone());
+                }
+                if let Some(t) = args.get("timeout") {
+                    ra.insert("timeout".to_string(), t.clone());
+                }
+                self.tool_remote_exec(&ra).map(|o| (o, false, false))
+            }
             "llm_shell" => self.tool_llm_shell(args).map(|o| (o, false, false)),
+            "run_command" if route_remote => self.tool_remote_exec(args).map(|o| (o, false, false)),
             "run_command" => self.tool_run_command(args).map(|o| (o, false, false)),
             "bg_process" => self.tool_bg_process(args).map(|o| (o, false, false)),
             "http_request" => self.tool_http_request(args).map(|o| (o, false, false)),
@@ -1704,11 +1886,38 @@ impl AgentSession {
             "system_info" => self.tool_system_info(args).map(|o| (o, false, false)),
             "ask_user" => self.tool_ask_user(args).map(|o| (o, false, false)),
             "delegate_subtasks" => self.tool_delegate_subtasks(args).map(|o| (o, false, false)),
+            "git" if route_remote => {
+                let mut argv = vec![jstr("git"), jstr("--no-pager")];
+                if let Some(json::Val::Arr(ga)) = args.get("args") {
+                    argv.extend(ga.iter().cloned());
+                }
+                let mut ra = BTreeMap::new();
+                ra.insert("argv".to_string(), json::Val::Arr(argv));
+                if let Some(p) = args.get("path") {
+                    ra.insert("cwd".to_string(), p.clone());
+                }
+                self.tool_remote_exec(&ra).map(|o| (o, false, false))
+            }
             "git" => self.tool_git(args).map(|o| (o, false, false)),
             "git_commit" => self.tool_git_commit(args).map(|o| (o, true, true)),
             "memory_append" => self.tool_memory_append(args).map(|o| (o, false, false)),
             "memory_search" => self.tool_memory_search(args).map(|o| (o, false, false)),
+            "repo_map" if route_remote => self.tool_remote_find_files(args).map(|o| (o, false, false)),
             "repo_map" => self.tool_repo_map(args).map(|o| (o, false, false)),
+            "symbol_impact" if route_remote => {
+                let syms: Vec<String> = args
+                    .get("symbols")
+                    .and_then(|v| v.as_arr())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                let pat = syms.join("|");
+                let mut ga = BTreeMap::new();
+                ga.insert("pattern".to_string(), jstr(pat));
+                if let Some(p) = args.get("path") {
+                    ga.insert("path".to_string(), p.clone());
+                }
+                self.tool_remote_grep(&ga).map(|o| (o, false, false))
+            }
             "symbol_impact" => self.tool_symbol_impact(args).map(|o| (o, false, false)),
             "web_search" => self.tool_web_search(args).map(|o| (o, false, false)),
             "web_browse" => self.tool_web_browse(args).map(|o| (o, false, false)),
@@ -2482,7 +2691,82 @@ impl AgentSession {
     }
 
     // ---------- Remote SSH Tools ----------
-    fn tool_remote_exec(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+    fn tool_remote_list(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let full = self.resolve_remote_path(raw, false)?;
+        let script = format!("ls -1ap -- {} | head -n 200", shell_quote_posix(&full));
+        let (code, out, err) = self.run_ssh(&script, 30)?;
+        if code != 0 {
+            return Err(format_stdio(code, &out, &err));
+        }
+        let mut res = format!("[remote {}]\n{}", full, if out.trim().is_empty() { "(empty)" } else { out.trim_end() });
+        let root_norm = self
+            .cfg
+            .get("remote")
+            .and_then(|r| r.get("root"))
+            .and_then(|v| v.as_str())
+            .map(normalize_posix)
+            .unwrap_or_default();
+        if !root_norm.is_empty() && full == root_norm {
+            res.push_str("\n[Remote Dev Server aliases: wt:<repo>/<slug>, repo:<name> — use worktree(action='list'|'create') or remote_exec]");
+        }
+        Ok(truncate_chars(&res, RESULT_CAP))
+    }
+
+    fn tool_remote_find_files(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
+        let max_d = args.get("max_depth").and_then(|v| v.as_usize()).unwrap_or(5).clamp(1, 12);
+        let max_r = args.get("max_results").and_then(|v| v.as_usize()).unwrap_or(80).clamp(1, 200);
+        let full = self.resolve_remote_path(raw, false)?;
+        let script = format!(
+            "find {} -maxdepth {} -name {} -not -path '*/.git/*' -not -path '*/target/*' | head -n {}",
+            shell_quote_posix(&full),
+            max_d,
+            shell_quote_posix(pat),
+            max_r
+        );
+        let (code, out, err) = self.run_ssh(&script, 30)?;
+        if code != 0 && out.trim().is_empty() {
+            return Err(format_stdio(code, &out, &err));
+        }
+        Ok(if out.trim().is_empty() { "(no matches)".to_string() } else { truncate_chars(out.trim_end(), RESULT_CAP) })
+    }
+
+    fn tool_remote_multi_edit(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
+        let p = args.get("path").and_then(|v| v.as_str()).ok_or("multi_edit requires 'path'")?;
+        let edits = args
+            .get("edits")
+            .and_then(|v| v.as_arr())
+            .ok_or("multi_edit requires 'edits' array")?;
+        let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+        let full = self.resolve_remote_path(p, true)?;
+        let (code, mut text, err) = self.run_ssh(&format!("cat -- {}", shell_quote_posix(&full)), 30)?;
+        if code != 0 {
+            return Err(format_stdio(code, &text, &err));
+        }
+        let mut applied = 0usize;
+        for (i, h) in edits.iter().enumerate() {
+            let old = h.get("old").and_then(|v| v.as_str()).ok_or_else(|| format!("edit #{} missing 'old'", i))?;
+            let new = h.get("new").and_then(|v| v.as_str()).ok_or_else(|| format!("edit #{} missing 'new'", i))?;
+            let cnt = text.matches(old).count();
+            if cnt != 1 {
+                return Err(format!("edit #{} failed: {}", i, edit_mismatch_hint(&text, old, cnt)));
+            }
+            text = text.replacen(old, new, 1);
+            applied += 1;
+        }
+        if dry_run {
+            return Ok((format!("dry_run ok: {} edit(s) validated for remote {}", applied, p), false, false));
+        }
+        let mut wargs = BTreeMap::new();
+        wargs.insert("path".to_string(), jstr(full));
+        wargs.insert("content".to_string(), jstr(text));
+        let (_, _, repo_mut) = self.tool_remote_write(&wargs)?;
+        Ok((format!("applied remote multi_edit ({} hunk(s)) to {}", applied, p), true, repo_mut))
+    }
+
+    fn tool_remote_exec(&mut self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let argv: Vec<String> = match args.get("argv") {
             Some(json::Val::Arr(arr)) => arr
                 .iter()
@@ -2496,34 +2780,74 @@ impl AgentSession {
         };
         self.check_command_allowed(&argv)?;
         let remote = self.cfg.get("remote").ok_or("remote not configured")?;
-        let cwd = self.resolve_remote_path(
-            args.get("cwd").and_then(|v| v.as_str()).unwrap_or("."),
-            false,
-        )?;
+        let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+        let cwd = self.resolve_remote_path(cwd_arg, false)?;
         let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(120).min(1800) as u64;
-        let cmd_str = if argv.len() == 1 {
+        let mut cmd_str = if argv.len() == 1 {
             argv[0].clone()
         } else {
             argv.iter().map(|a| shell_quote_posix(a)).collect::<Vec<_>>().join(" ")
         };
 
-        // Optional heavy-command queue wrapper (configured via remote.heavy_command_wrapper + remote.heavy_commands)
+        // Expand leading binary alias from `remote.bin_aliases` (e.g., `git-wt`, `job-queue`).
+        let first_tok = cmd_str.split_whitespace().next().unwrap_or("");
+        if !first_tok.is_empty() {
+            if let Some(mapped) = remote
+                .get("bin_aliases")
+                .and_then(|b| b.get(first_tok))
+                .and_then(|v| v.as_str())
+            {
+                cmd_str = format!("{}{}", mapped, &cmd_str[first_tok.len()..]);
+            }
+        }
+
+        // Track standalone `cd <dir>` calls when no explicit cwd override was given.
+        if cwd_arg == "." {
+            if let Some(rest) = cmd_str.trim().strip_prefix("cd ") {
+                let target_tok = rest.split("&&").next().unwrap_or("").split(';').next().unwrap_or("").trim().trim_matches(['"', '\'']);
+                if !target_tok.is_empty() && !target_tok.contains('$') {
+                    if let Ok(resolved) = self.resolve_remote_path(target_tok, false) {
+                        self.remote_cwd = resolved;
+                    }
+                }
+            }
+        }
+
+        // Optional heavy-command queue wrapper (omit `--mem` so server default applies cleanly).
         let wrapper = remote
             .get("heavy_command_wrapper")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let is_meta_flag = cmd_str.contains("--version") || cmd_str.contains(" -V") || cmd_str.contains("--help");
+        let wrapper_base = Path::new(wrapper)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
         let is_heavy = !wrapper.is_empty()
+            && !is_meta_flag
             && !cmd_str.contains(wrapper)
+            && (wrapper_base.is_empty() || !cmd_str.contains(wrapper_base))
             && (cmd_str.contains("check.sh")
                 || cmd_str.contains("cargo test")
                 || cmd_str.contains("cargo build")
                 || cmd_str.contains("cargo check")
                 || cmd_str.contains("cargo clippy")
-                || cmd_str.contains("lake build"));
+                || cmd_str.contains("lake build")
+                || cmd_str.contains("lake test"));
         let wrapped_cmd = if is_heavy {
-            format!("{} --name agent-job --mem 4096 -- bash -lc {}", shell_quote_posix(wrapper), shell_quote_posix(&cmd_str))
+            format!(
+                "{} --name qwen-verify -- bash -lc {}",
+                shell_quote_posix(wrapper),
+                shell_quote_posix(&cmd_str)
+            )
         } else {
             cmd_str
+        };
+        let ops_bin = remote.get("ops_bin").and_then(|v| v.as_str()).unwrap_or("");
+        let path_export = if ops_bin.is_empty() {
+            String::new()
+        } else {
+            format!("export PATH={}:$PATH; ", shell_quote_posix(ops_bin))
         };
         let env_file = remote.get("env_file").and_then(|v| v.as_str()).unwrap_or("");
         let env_load = if env_file.is_empty() {
@@ -2531,7 +2855,7 @@ impl AgentSession {
         } else {
             format!("[ -f {} ] && source {} >/dev/null 2>&1 || true; ", shell_quote_posix(env_file), shell_quote_posix(env_file))
         };
-        let script = format!("cd {} && {}{}", shell_quote_posix(&cwd), env_load, wrapped_cmd);
+        let script = format!("cd {} && {}{}{}", shell_quote_posix(&cwd), path_export, env_load, wrapped_cmd);
         let (code, out, err) = self.run_ssh(&script, timeout_s)?;
         Ok(format_stdio(code, &out, &err))
     }
@@ -2621,7 +2945,7 @@ impl AgentSession {
     }
 
     // ---------- Dynamic Adapter & A2A Tools ----------
-    fn tool_worktree(&self, adp: &json::Val, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+    fn tool_worktree(&mut self, adp: &json::Val, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let wt_bin = adp.get("wt_bin").and_then(|v| v.as_str()).unwrap_or("git-wt");
         let slug_tag = adp.get("wt_slug_tag").and_then(|v| v.as_str()).unwrap_or("agent");
@@ -2670,6 +2994,9 @@ impl AgentSession {
             return Err("action must be create|list|remove|gc".to_string());
         };
         let (code, out, err) = self.run_ssh(&script, 180)?;
+        if action == "create" && code == 0 {
+            self.remote_cwd = normalize_posix(&dst);
+        }
         Ok(format_stdio(code, &out, &err))
     }
 
@@ -4280,25 +4607,36 @@ fn select_rl_context(
         }
     }
 
-    // Active evolved self-improvement rules
+    // Active evolved self-improvement rules (supports both `{generation, rules: [...]}` and `[...]`)
     let rules_path = h.state_dir.join("evolved_rules.json");
     if let Ok(txt) = fs::read_to_string(&rules_path) {
-        if let Ok(json::Val::Arr(rules)) = json::parse(&txt) {
-            let active: Vec<(String, String)> = rules
-                .iter()
-                .filter(|r| r.get("active").and_then(|v| v.as_bool()).unwrap_or(true))
-                .filter_map(|r| {
-                    let id = r.get("id").and_then(|v| v.as_str())?.to_string();
-                    let text = r.get("rule").and_then(|v| v.as_str())?.to_string();
-                    Some((id, text))
-                })
-                .take(4)
-                .collect();
-            if !active.is_empty() {
-                sections.push("[Evolved Harness Rules]".to_string());
-                for (id, text) in active {
-                    h.active_rule_ids.push(id);
-                    sections.push(format!("- {}", text));
+        if let Ok(parsed) = json::parse(&txt) {
+            let arr_opt = match &parsed {
+                json::Val::Arr(a) => Some(a.as_slice()),
+                json::Val::Obj(m) => m.get("rules").and_then(|r| r.as_arr()),
+                _ => None,
+            };
+            if let Some(rules) = arr_opt {
+                let active: Vec<(String, String)> = rules
+                    .iter()
+                    .filter(|r| {
+                        r.get("active")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| r.get("fitness").and_then(|f| f.as_f64()).map(|f| f >= -0.25).unwrap_or(true))
+                    })
+                    .filter_map(|r| {
+                        let id = r.get("id").and_then(|v| v.as_str())?.to_string();
+                        let text = r.get("rule").and_then(|v| v.as_str())?.to_string();
+                        Some((id, text))
+                    })
+                    .take(4)
+                    .collect();
+                if !active.is_empty() {
+                    sections.push("[Evolved Harness Rules]".to_string());
+                    for (id, text) in active {
+                        h.active_rule_ids.push(id);
+                        sections.push(format!("- {}", text));
+                    }
                 }
             }
         }
@@ -4393,11 +4731,21 @@ fn update_rl_and_rsi_after_run(h: &AgentSession, task: &str, phase: &str, reward
     }
     if !triggered.is_empty() || !h.active_rule_ids.is_empty() {
         let rules_path = h.state_dir.join("evolved_rules.json");
-        let mut rules: Vec<json::Val> = fs::read_to_string(&rules_path)
+        let parsed_rules = fs::read_to_string(&rules_path)
             .ok()
-            .and_then(|s| json::parse(&s).ok())
-            .and_then(|v| if let json::Val::Arr(a) = v { Some(a) } else { None })
-            .unwrap_or_default();
+            .and_then(|s| json::parse(&s).ok());
+        let (wrapper_obj, mut rules): (Option<BTreeMap<String, json::Val>>, Vec<json::Val>) =
+            match parsed_rules {
+                Some(json::Val::Obj(mut m)) => {
+                    let arr = match m.remove("rules") {
+                        Some(json::Val::Arr(a)) => a,
+                        _ => Vec::new(),
+                    };
+                    (Some(m), arr)
+                }
+                Some(json::Val::Arr(a)) => (None, a),
+                _ => (None, Vec::new()),
+            };
         for (rid, rtext) in triggered {
             let mut found = false;
             for rv in &mut rules {
@@ -4441,7 +4789,13 @@ fn update_rl_and_rsi_after_run(h: &AgentSession, task: &str, phase: &str, reward
                 }
             }
         }
-        let _ = atomic_write_str(&rules_path, &json::Val::Arr(rules).to_json());
+        let out_val = if let Some(mut wm) = wrapper_obj {
+            wm.insert("rules".to_string(), json::Val::Arr(rules));
+            json::Val::Obj(wm)
+        } else {
+            json::Val::Arr(rules)
+        };
+        let _ = atomic_write_str(&rules_path, &out_val.to_json());
     }
 }
 
@@ -4922,13 +5276,22 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
         .iter()
         .filter_map(|s| s.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).map(|x| x.to_string()))
         .collect();
+    // Include canonical local names during XML/JSON rescue so any hallucinated local call is
+    // still parsed and transparently redirected to the remote dev server when `remote.primary`.
+    let mut rescue_known_names = known_tool_names.clone();
+    if h.is_remote_primary() {
+        for extra in [
+            "run_command", "llm_shell", "list_dir", "read_file", "grep",
+            "write_file", "edit_file", "multi_edit", "find_files", "git",
+            "repo_map", "symbol_impact", "remote_list",
+        ] {
+            if !rescue_known_names.iter().any(|n| n == extra) {
+                rescue_known_names.push(extra.to_string());
+            }
+        }
+    }
     let schema_chars: usize = tool_schemas.iter().map(|t| t.to_json().len()).sum();
 
-    let roots_str: Vec<String> = h
-        .roots
-        .iter()
-        .map(|(k, v)| format!("{}={}", k, v.display()))
-        .collect();
     let extra_sys = h.cfg.get("system_prompt_append").and_then(|v| v.as_str()).unwrap_or("").trim();
     let mem_ctx = if h.is_subagent { String::new() } else { h.memory_prompt_context(&req.task) };
 
@@ -4937,31 +5300,64 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
         sys_prompt.push('\n');
         sys_prompt.push_str(ADVERSARIAL_PROMPT);
     }
-    sys_prompt.push_str(&format!(
-        "\nDefault local shell: {} (built-in stateful cross-platform POSIX shell)\nAllowed roots: {}",
-        h.default_shell,
-        roots_str.join(", ")
-    ));
-    let mut exec_list = vec![
-        "llm_shell (stateful POSIX-normalized local shell — works identically on Windows & Linux)",
-        "run_command",
-        "git",
-        "find_files",
-        "fs_manage",
-    ];
-    if !h.is_subagent {
-        exec_list.push("bg_process");
-        exec_list.push("multi_edit");
+    if h.is_remote_primary() {
+        let rh = h.remote_host().unwrap_or("");
+        let aliases_desc: Vec<String> = h
+            .cfg
+            .get("remote")
+            .and_then(|r| r.get("aliases"))
+            .and_then(|a| if let json::Val::Obj(m) = a { Some(m.iter().map(|(k, v)| format!("{}={}", k, v.as_str().unwrap_or(""))).collect()) } else { None })
+            .unwrap_or_default();
+        let bins_desc: Vec<String> = h
+            .cfg
+            .get("remote")
+            .and_then(|r| r.get("bin_aliases"))
+            .and_then(|a| if let json::Val::Obj(m) = a { Some(m.keys().cloned().collect()) } else { None })
+            .unwrap_or_default();
+        sys_prompt.push_str(&format!(
+            "\n[PRIMARY WORKSPACE: REMOTE SSH DEV SERVER — DO NOT USE LOCAL WINDOWS HOST]\n\
+             Remote host: {} (login bash with cargo/lake/gh/rg/git)\n\
+             Remote cwd: {}\n\
+             Remote aliases: {}\n\
+             Remote bins: {}\n\
+             [Execution & Standalone Tools]: worktree, remote_exec (SSH login bash), remote_read, remote_grep, remote_list, remote_edit, remote_write",
+            rh,
+            h.remote_cwd,
+            if aliases_desc.is_empty() { "(none)".to_string() } else { aliases_desc.join(", ") },
+            if bins_desc.is_empty() { "(none)".to_string() } else { bins_desc.join(", ") }
+        ));
+    } else {
+        let roots_str: Vec<String> = h
+            .roots
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v.display()))
+            .collect();
+        sys_prompt.push_str(&format!(
+            "\nDefault local shell: {} (built-in stateful cross-platform POSIX shell)\nAllowed roots: {}",
+            h.default_shell,
+            roots_str.join(", ")
+        ));
+        let mut exec_list = vec![
+            "llm_shell (stateful POSIX-normalized local shell — works identically on Windows & Linux)",
+            "run_command",
+            "git",
+            "find_files",
+            "fs_manage",
+        ];
+        if !h.is_subagent {
+            exec_list.push("bg_process");
+            exec_list.push("multi_edit");
+        }
+        if let Some(rh) = h.remote_host() {
+            sys_prompt.push_str(&format!("\nRemote host: {}", rh));
+            exec_list.push("remote_exec (SSH)");
+            exec_list.push("worktree");
+        }
+        sys_prompt.push_str(&format!(
+            "\n[Execution & Standalone Tools]: {}",
+            exec_list.join(", ")
+        ));
     }
-    if let Some(rh) = h.remote_host() {
-        sys_prompt.push_str(&format!("\nRemote host: {}", rh));
-        exec_list.push("remote_exec (SSH)");
-        exec_list.push("worktree");
-    }
-    sys_prompt.push_str(&format!(
-        "\n[Execution & Standalone Tools]: {}",
-        exec_list.join(", ")
-    ));
     sys_prompt.push_str(&format!(
         "\nBound tools ({}): {}",
         known_tool_names.len(),
@@ -5346,7 +5742,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                 &model,
                 &send_msgs,
                 Some(&tool_schemas),
-                &known_tool_names,
+                &rescue_known_names,
                 call_max_tok,
                 enable_thinking,
                 effort_str,
@@ -6322,11 +6718,21 @@ fn cmd_evolve(cfg: &json::Val, cfg_dir: &Path) -> i32 {
 
     let mut promoted = 0usize;
     let mut pruned = 0usize;
-    let mut rules: Vec<json::Val> = fs::read_to_string(&rules_p)
+    let parsed_rules = fs::read_to_string(&rules_p)
         .ok()
-        .and_then(|s| json::parse(&s).ok())
-        .and_then(|v| if let json::Val::Arr(a) = v { Some(a) } else { None })
-        .unwrap_or_default();
+        .and_then(|s| json::parse(&s).ok());
+    let (wrapper_obj, mut rules): (Option<BTreeMap<String, json::Val>>, Vec<json::Val>) =
+        match parsed_rules {
+            Some(json::Val::Obj(mut m)) => {
+                let arr = match m.remove("rules") {
+                    Some(json::Val::Arr(a)) => a,
+                    _ => Vec::new(),
+                };
+                (Some(m), arr)
+            }
+            Some(json::Val::Arr(a)) => (None, a),
+            _ => (None, Vec::new()),
+        };
     for rv in &mut rules {
         if let json::Val::Obj(ref mut rm) = rv {
             let hits = rm.get("hits").and_then(|v| v.as_usize()).unwrap_or(0);
@@ -6344,7 +6750,22 @@ fn cmd_evolve(cfg: &json::Val, cfg_dir: &Path) -> i32 {
         }
     }
     let _ = fs::create_dir_all(&sd);
-    let _ = atomic_write_str(&rules_p, &json::Val::Arr(rules.clone()).to_json());
+    let active_rules = rules
+        .iter()
+        .filter(|r| {
+            r.get("active")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| r.get("fitness").and_then(|f| f.as_f64()).map(|f| f >= -0.25).unwrap_or(true))
+        })
+        .count();
+    let rules_total = rules.len();
+    let out_val = if let Some(mut wm) = wrapper_obj {
+        wm.insert("rules".to_string(), json::Val::Arr(rules));
+        json::Val::Obj(wm)
+    } else {
+        json::Val::Arr(rules)
+    };
+    let _ = atomic_write_str(&rules_p, &out_val.to_json());
     let ep_count = fs::read_to_string(&ep_p)
         .ok()
         .and_then(|s| json::parse(&s).ok())
@@ -6355,16 +6776,12 @@ fn cmd_evolve(cfg: &json::Val, cfg_dir: &Path) -> i32 {
         .and_then(|s| json::parse(&s).ok())
         .and_then(|v| v.get("buckets").and_then(|b| if let json::Val::Obj(m) = b { Some(m.len()) } else { None }))
         .unwrap_or(0);
-    let active_rules = rules
-        .iter()
-        .filter(|r| r.get("active").and_then(|v| v.as_bool()).unwrap_or(false))
-        .count();
     println!(
         "ferrum agent --evolve: state_dir={} buckets={} episodes={} rules_total={} active={} promoted={} pruned={}",
         sd.display(),
         bucket_count,
         ep_count,
-        rules.len(),
+        rules_total,
         active_rules,
         promoted,
         pruned
@@ -7298,6 +7715,51 @@ mod tests {
         assert_eq!(m_rep.get("runs").unwrap().as_usize().unwrap(), 1);
         assert_eq!(m_rep.get("completion_rate").unwrap().as_f64().unwrap(), 100.0);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remote_primary_prunes_local_schemas_and_preserves_evolved_rules_obj() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_remote_prim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = json::parse(&format!(
+            r#"{{"write_root":"{}","remote":{{"host":"dev@example","primary":true,"root":"/srv/ws","aliases":{{"wt":"/srv/wt","repo":"/srv/git"}},"bin_aliases":{{"git-wt":"/srv/ops/git-wt"}}}},"adapter":{{"enable_worktree":true,"wt_root":"/srv/wt","repos_root":"/srv/git","wt_slug_tag":"agent"}}}}"#,
+            tmp.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap();
+        let mut sess = AgentSession::new(cfg, tmp.clone());
+        assert!(sess.is_remote_primary());
+        assert_eq!(sess.remote_cwd, "/srv/ws");
+        let schemas = sess.active_tool_schemas();
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|s| s.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()))
+            .collect();
+        for want in ["worktree", "remote_exec", "remote_list", "remote_read", "remote_grep", "remote_write", "remote_edit"] {
+            assert!(names.contains(&want), "missing {} in {:?}", want, names);
+        }
+        for forbid in ["list_dir", "read_file", "grep", "write_file", "edit_file", "run_command", "llm_shell", "git"] {
+            assert!(!names.contains(&forbid), "unexpected local tool {} in {:?}", forbid, names);
+        }
+        assert!(sess.is_explicit_remote_target("wt:demo/feat"));
+        assert!(sess.is_explicit_remote_target("git-wt ls"));
+
+        // Verify `evolved_rules.json` object schema (`{generation, episodes_seen, rules: [...]}`)
+        let rules_p = sess.state_dir.join("evolved_rules.json");
+        fs::write(
+            &rules_p,
+            r#"{"generation":30,"episodes_seen":59,"rules":[{"id":"r1","rule":"use remote_exec","fitness":0.1}]}"#,
+        )
+        .unwrap();
+        let rl_ctx = select_rl_context(&mut sess, "verify crate", "verify", false);
+        assert!(rl_ctx.contains("use remote_exec"), "got: {}", rl_ctx);
+        sess.inc_stat("parse_failures", 1);
+        update_rl_and_rsi_after_run(&sess, "verify crate", "completed", 0.9);
+        let after = json::parse(&fs::read_to_string(&rules_p).unwrap()).unwrap();
+        assert_eq!(after.get("generation").unwrap().as_usize().unwrap(), 30);
+        assert_eq!(after.get("episodes_seen").unwrap().as_usize().unwrap(), 59);
+        assert!(after.get("rules").unwrap().as_arr().unwrap().len() >= 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

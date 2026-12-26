@@ -87,7 +87,7 @@ import zipfile
 import zlib
 import tarfile
 
-VERSION = "3.18.0"
+VERSION = "3.18.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -4517,9 +4517,54 @@ class Harness:
         "delegate_subtasks",
     )
 
+    def _is_remote_primary(self) -> bool:
+        return bool(self.remote.get("host") and self.remote.get("primary"))
+
+    def _is_explicit_remote_args(self, args: dict) -> bool:
+        if not self.remote.get("host"):
+            return False
+        aliases = self.remote.get("aliases") or {}
+        bin_aliases = self.remote.get("bin_aliases") or {}
+        for k in ("path", "cwd", "command", "argv"):
+            val = args.get(k)
+            cand = " ".join(str(x) for x in val) if isinstance(val, list) else str(val or "")
+            cand = cand.strip()
+            if not cand:
+                continue
+            if any(cand.startswith(f"{a}:") for a in aliases):
+                return True
+            if cand.split()[0] in bin_aliases:
+                return True
+        return False
+
     def call(self, name: str, args: dict, attempt: int = 1) -> str:
         if isinstance(args, dict):
             name, args = _resolve_tool_alias(name, args, has_remote=bool(self.remote.get("host")))
+            if self._is_remote_primary() or self._is_explicit_remote_args(args):
+                if name == "read_file":
+                    name = "remote_read"
+                elif name == "grep":
+                    name = "remote_grep"
+                elif name == "write_file":
+                    name = "remote_write"
+                elif name == "edit_file":
+                    name = "remote_edit"
+                elif name == "run_command":
+                    name = "remote_exec"
+                elif name == "llm_shell":
+                    name = "remote_exec"
+                    args = {
+                        "argv": [str(args.get("command") or "")],
+                        "cwd": str(args.get("cwd") or "."),
+                        "timeout": int(args.get("timeout") or 120),
+                    }
+                elif name == "git":
+                    gargs = [str(x) for x in (args.get("args") or [])]
+                    name = "remote_exec"
+                    args = {
+                        "argv": ["git", "--no-pager", *gargs],
+                        "cwd": str(args.get("path") or "."),
+                    }
         self.stats["tool_calls"] += 1
         self.set_status(phase=f"tool {name}")
         if name in self.TOOL_NAMES and isinstance(args, dict):
@@ -11133,8 +11178,15 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
             + (f"\n\n{mem_block}" if mem_block else "")
         )
     ) + (
-        f"\nDefault local shell: {h.default_shell} (built-in stateful cross-platform POSIX shell)\nAllowed roots: {roots_str}"
-        + (f"\nRemote host: {h.remote['host']}" if h.remote.get("host") else "")
+        (
+            f"\n[PRIMARY WORKSPACE: REMOTE SSH DEV SERVER — DO NOT USE LOCAL WINDOWS HOST]\n"
+            f"Remote host: {h.remote['host']} (login bash)\n"
+            f"Remote root: {h.remote.get('root', '/tmp/qwen-agent')}\n"
+            f"Remote aliases: {', '.join(f'{k}={v}' for k, v in (h.remote.get('aliases') or {}).items())}"
+            if h._is_remote_primary()
+            else f"\nDefault local shell: {h.default_shell} (built-in stateful cross-platform POSIX shell)\nAllowed roots: {roots_str}"
+            + (f"\nRemote host: {h.remote['host']}" if h.remote.get("host") else "")
+        )
         + f"\n[Execution & Standalone Tools]: {', '.join(exec_tools_desc)}"
         + f"\nBound tools ({len(bound_tool_names)}): {', '.join(bound_tool_names)}"
         + ("" if is_subagent else (f"\n\n{extra_sys}" if extra_sys else ""))
