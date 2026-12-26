@@ -1,6 +1,6 @@
 [package]
 name = "ferrum"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Ultra-lightweight zero-dependency Rust LLM inference engine (CUDA, ROCm/HIP, Vulkan, Hybrid GPU+CPU)"
 license = "MIT"

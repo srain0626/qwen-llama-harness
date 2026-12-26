@@ -165,7 +165,7 @@ See [config.example.json](config.example.json) (minimal) and [examples/config.fu
 | `write_root` | `.` | Sandbox root for writes/edits |
 | `read_roots` | `{}` | Optional read-only path aliases (e.g. `{"docs": "~/docs"}` → `docs:README.md`) |
 | `think` | `high` | `off` / `low` / `med` / `high` (`allow_think_override: false` locks it) |
-| `default_shell` | `auto` | Windows: `fastsh` → `pwsh` → `powershell` → `direct`; Unix: `bash` → `sh` → `direct` |
+| `default_shell` | `auto` | Resolves `"auto"` to built-in stateful **`lsh`** (`llm_shell` / `ferrum sh`); explicit: `powershell`/`pwsh`/`cmd`/`bash`/`sh`/`direct` |
 | `quality.mode` | `strict` | `strict` / `standard` / `fast` |
 | `context.n_ctx` | `0` | `0` = auto-detect from llama.cpp `/props` (fallback `65536`) |
 | `context.mask_at_tokens` | `0` | `0` = 72% of usable prompt budget (`n_ctx - max_tokens`) |
@@ -176,13 +176,22 @@ See [config.example.json](config.example.json) (minimal) and [examples/config.fu
 | `mcp_servers` | `{}` | HTTP+SSE (`url`) or stdio (`command`) MCP servers (`mcp__<server>__<tool>`) |
 | `a2a` | `{}` | Optional A2A endpoint (`url`, `token_env`/`token_file`) |
 
-## Built-in Tools
+## Built-in Tools (25+ Standalone Suite, Python + Rust Parity)
 
-- **Local** (always enabled): `todo`, `note`, `list_dir`, `read_file`, `grep`, `write_file`, `edit_file`, `run_command`, `git`, `git_commit`, `memory_append`, `memory_search`, `repo_map`, `symbol_impact`
+- **Local Files & Code** (always enabled): `todo`, `note`, `list_dir`, `find_files`, `read_file`, `grep`, `write_file`, `edit_file`, `multi_edit`, `fs_manage`, `git`, `git_commit`, `memory_append`, `memory_search`, `repo_map`, `symbol_impact`
+- **Local-LLM-Optimized Shell (`lsh`)**: `llm_shell` (stateful persistent `cwd`/`env`/`$?`, cross-platform `;`/`&&`/`||`/`|`/`>`/`>>` pipelines on Windows & Linux, zero-spawn POSIX built-ins, ANSI/CR stripping, repeat-line folding, spill-to-file log, structured `[lsh exit=<code> | cwd=<rel> | <ms>ms]` footer; also standalone CLI **`ferrum sh -c "..."`**), `run_command` (defaults to `lsh`), `bg_process` (managed headless background jobs with Drop/close cleanup)
+- **Network, Data, Archives, System & Interaction**: `http_request` (SSRF-guarded REST client), `archive_tool` (Zip-Slip/Tar-Slip & bomb-guarded `.tar`/`.tar.gz`/`.zip`), `data_query` (JSON/JSONL/CSV dot-path, filter, select, summary), `system_info` (OS, CPU, disk, toolchains, local TCP ports, secret-filtered env), `ask_user` (interactive prompt with autonomous fallback), `delegate_subtasks` (parallel read-only subagents)
 - **Web** (enabled when `web.enabled` is `true`, zero idle cost): `web_search`, `web_browse`
 - **Remote** (enabled when `remote.host` is set): `remote_exec`, `remote_read`, `remote_grep`, `remote_write`, `remote_edit`
 - **A2A** (enabled when `a2a.url` is set): `a2a_send`, `a2a_get`, `a2a_card`
 - **MCP** (dynamic): `mcp__<server>__<tool>`
+
+## `v3.17.0` / `ferrum 0.5.1` — `no-exec-tool` Elimination, `llm_shell` (`ferrum sh`), and Standalone Tool Suite
+
+- **Single-block Qwen4 `<|im_start|>system` rendering (`rust_backend/src/chat.rs`)**: merges leading `system`/`developer` messages with `Reasoning effort` and `# Tools` into ONE `<|im_start|>system` block (matching Qwen4's official chat template so later system turns never shadow `<tools>`).
+- **Root-cause elimination of false `no-exec-tool` claims**: shell-builtin head protection in `normalize_tool_args`, explicit `[Execution & Standalone Tools]` stamping in `sys_prompt`, untrusted historical peer-context warning label, **PL2 top+tail `evidence_field_gaps`** (scans top 18 + tail 24 lines outside code fences), and explicit false `no-exec-tool` rejection in `quality_gaps`.
+- **Zero-dependency Local-LLM-Optimized Shell (`rust_backend/src/llm_shell.rs`, Python `LlmShell`)**: persistent `cwd`/`env` (`cd`, `export`, `source .env`), lazy per-statement `$VAR` expansion, PowerShell `$env:FOO` idiom support, zero-spawn POSIX built-ins (`ls`, `cat -n file:s:e`, `head`, `tail`, `wc`, `grep`, `find`, `jq`, `diff`, `sha256sum`, `stat`, `which`, `mkdir`, `cp`, `mv`, `rm`), headless external passthrough, ANSI/repeat condensing + spill-to-file log, and standalone **`ferrum sh`** CLI.
+- **Full Python + Rust parity across 9 new standalone built-in tools + pure-Rust `delegate_subtasks`**.
 
 ## MCP & A2A Examples
 

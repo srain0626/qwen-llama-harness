@@ -637,6 +637,13 @@ fn https_request_via_curl(
 
 // ---------- Tool Aliases & Arg Normalization ----------
 pub const TOOL_ALIASES: &[(&str, &str)] = &[
+    ("lsh", "llm_shell"),
+    ("llm_sh", "llm_shell"),
+    ("local_shell", "llm_shell"),
+    ("shell_session", "llm_shell"),
+    ("sh_session", "llm_shell"),
+    ("terminal_session", "llm_shell"),
+    ("fastsh", "llm_shell"),
     ("bash", "run_command"),
     ("sh", "run_command"),
     ("shell", "run_command"),
@@ -665,19 +672,64 @@ pub const TOOL_ALIASES: &[(&str, &str)] = &[
     ("file.edit", "edit_file"),
     ("fs.edit", "edit_file"),
     ("file.patch", "edit_file"),
+    ("apply_edits", "multi_edit"),
+    ("batch_edit", "multi_edit"),
+    ("replace_multi", "multi_edit"),
     ("rg", "grep"),
     ("search", "grep"),
     ("find_in_files", "grep"),
     ("search.grep", "grep"),
     ("code.grep", "grep"),
     ("fs.grep", "grep"),
+    ("glob", "find_files"),
+    ("find", "find_files"),
+    ("fd", "find_files"),
+    ("file_search", "find_files"),
+    ("fs.find", "find_files"),
     ("ls", "list_dir"),
     ("dir", "list_dir"),
     ("file.list", "list_dir"),
     ("fs.list", "list_dir"),
+    ("mkdir", "fs_manage"),
+    ("mv", "fs_manage"),
+    ("cp", "fs_manage"),
+    ("rm", "fs_manage"),
+    ("stat", "fs_manage"),
+    ("tree", "fs_manage"),
+    ("fs", "fs_manage"),
+    ("bg", "bg_process"),
+    ("daemon", "bg_process"),
+    ("background", "bg_process"),
+    ("process", "bg_process"),
+    ("curl", "http_request"),
+    ("fetch", "http_request"),
+    ("http", "http_request"),
+    ("rest", "http_request"),
+    ("zip", "archive_tool"),
+    ("unzip", "archive_tool"),
+    ("tar", "archive_tool"),
+    ("archive", "archive_tool"),
+    ("jq", "data_query"),
+    ("csv", "data_query"),
+    ("json_query", "data_query"),
+    ("query_data", "data_query"),
+    ("sysinfo", "system_info"),
+    ("env_info", "system_info"),
+    ("host_info", "system_info"),
+    ("ask", "ask_user"),
+    ("confirm", "ask_user"),
+    ("prompt_user", "ask_user"),
     ("web.search", "web_search"),
     ("web.browse", "web_browse"),
     ("browser.open", "web_browse"),
+];
+
+pub const SHELL_BUILTIN_HEADS: &[&str] = &[
+    "cd", "pwd", "ls", "dir", "cat", "type", "head", "tail", "wc", "grep",
+    "find", "export", "set", "unset", "source", ".", "mkdir", "cp", "copy",
+    "mv", "move", "rm", "del", "rmdir", "touch", "echo", "which", "where",
+    "stat", "sha256sum", "diff", "env", "sleep", "true", "false", "jq", "json",
+    "history",
 ];
 
 fn looks_remote_posix_target(s: &str) -> bool {
@@ -724,7 +776,7 @@ pub fn resolve_tool_alias(
             .unwrap_or_default();
         if looks_remote_posix_target(&probe) {
             mapped = match mapped {
-                "run_command" => "remote_exec",
+                "run_command" | "llm_shell" => "remote_exec",
                 "read_file" => "remote_read",
                 "write_file" => "remote_write",
                 "edit_file" => "remote_edit",
@@ -736,8 +788,29 @@ pub fn resolve_tool_alias(
     (mapped.to_string(), args)
 }
 
+pub fn needs_shell_routing(s: &str) -> bool {
+    let t = s.trim();
+    if t.chars().any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '\n' | '>' | '<' | '*' | '?' | '~')) {
+        return true;
+    }
+    let first = t.split_whitespace().next().unwrap_or("");
+    if first.is_empty() {
+        return false;
+    }
+    if let Some((k, _)) = first.split_once('=') {
+        if !k.is_empty()
+            && (k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return true;
+        }
+    }
+    let fl = first.to_ascii_lowercase();
+    SHELL_BUILTIN_HEADS.contains(&fl.as_str())
+}
+
 pub fn split_simple_words(s: &str) -> Vec<String> {
-    if s.chars().any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '\n' | '>' | '<')) {
+    if needs_shell_routing(s) {
         return vec![s.to_string()];
     }
     let mut out = Vec::new();
@@ -862,6 +935,57 @@ pub fn normalize_tool_args(name: &str, mut args: BTreeMap<String, json::Val>) ->
             remap(&mut args, "source", &["provider", "engine"]);
             remap(&mut args, "limit", &["max_results", "top_k", "count"]);
         }
+        "llm_shell" => {
+            remap(&mut args, "command", &["cmd", "argv", "script", "input"]);
+            remap(&mut args, "cwd", &["workdir", "dir"]);
+            if let Some(json::Val::Arr(arr)) = args.get("command").cloned() {
+                let joined: Vec<String> = arr
+                    .iter()
+                    .map(|x| match x {
+                        json::Val::Str(s) => s.clone(),
+                        other => other.to_json(),
+                    })
+                    .collect();
+                args.insert("command".to_string(), json::Val::Str(joined.join(" ")));
+            }
+        }
+        "find_files" => {
+            remap(&mut args, "pattern", &["glob", "name", "query"]);
+            remap(&mut args, "path", &["dir", "root"]);
+            remap(&mut args, "file_type", &["type"]);
+        }
+        "multi_edit" => {
+            remap(&mut args, "path", &["file_path", "filepath", "file"]);
+        }
+        "fs_manage" => {
+            remap(&mut args, "path", &["src", "source", "file_path", "target"]);
+            remap(&mut args, "dst", &["dest", "destination", "to", "target_path"]);
+            remap(&mut args, "action", &["op", "cmd"]);
+        }
+        "bg_process" => {
+            remap(&mut args, "command", &["cmd", "script"]);
+            remap(&mut args, "job_id", &["id", "name", "pid"]);
+            remap(&mut args, "cwd", &["workdir", "dir"]);
+        }
+        "http_request" => {
+            remap(&mut args, "url", &["href", "endpoint"]);
+            remap(&mut args, "method", &["verb"]);
+        }
+        "archive_tool" => {
+            remap(&mut args, "path", &["archive", "file", "file_path"]);
+            remap(&mut args, "dest", &["dst", "target", "output", "out_dir"]);
+            remap(&mut args, "sources", &["files", "paths", "items"]);
+        }
+        "data_query" => {
+            remap(&mut args, "path", &["file", "file_path"]);
+            remap(&mut args, "query", &["jq", "expr", "key"]);
+        }
+        "delegate_subtasks" => {
+            remap(&mut args, "tasks", &["subtasks", "prompts", "queries"]);
+            if let Some(json::Val::Str(t)) = args.get("tasks").cloned() {
+                args.insert("tasks".to_string(), json::Val::Arr(vec![json::Val::Str(t)]));
+            }
+        }
         "web_browse" => {
             remap(&mut args, "url", &["href", "link"]);
             remap(&mut args, "ref", &["id", "index"]);
@@ -870,7 +994,11 @@ pub fn normalize_tool_args(name: &str, mut args: BTreeMap<String, json::Val>) ->
         }
         _ => {}
     }
-    for ik in ["start", "end", "timeout", "index", "ref", "limit", "max_files", "message_id", "lease_seconds"] {
+    for ik in [
+        "start", "end", "timeout", "index", "ref", "limit", "max_files",
+        "max_chars", "max_depth", "max_results", "tail_lines", "message_id",
+        "lease_seconds",
+    ] {
         if let Some(json::Val::Str(s)) = args.get(ik).cloned() {
             if let Ok(n) = s.trim().parse::<i64>() {
                 args.insert(ik.to_string(), json::Val::Num(n as f64));

@@ -11,6 +11,7 @@ mod chat;
 mod gguf;
 mod hybrid;
 mod kv_cache;
+mod llm_shell;
 mod model;
 mod os;
 mod quant;
@@ -31,7 +32,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.5.0";
+pub const FERRUM_VERSION: &str = "0.5.1";
 
 fn print_help() {
     println!(
@@ -42,6 +43,7 @@ fn print_help() {
            ferrum --list-devices\n\
            ferrum serve -m <model.gguf> [options]\n\
            ferrum agent \"<task>\" [-c qwen-harness.json] [--think auto|low|med|high|xhigh] [--doctor|--chat|--init]\n\
+           ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -93,6 +95,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(|s| s.as_str()), Some("agent" | "harness")) {
         std::process::exit(agent::run_cli(&args[1..]));
+    }
+    if matches!(args.first().map(|s| s.as_str()), Some("sh" | "lsh" | "shell")) {
+        std::process::exit(llm_shell::run_cli_sh(&args[1..]));
     }
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();

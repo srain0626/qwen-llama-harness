@@ -673,10 +673,34 @@ pub fn format_chat_prompt(
             Some(true) | None => norm_eff.unwrap_or("high"),
         };
 
+        // Merge leading system/developer messages into ONE `<|im_start|>system` block alongside
+        // Reasoning effort + `# Tools` so Qwen4 never sees a second system turn after `<tools>`.
+        let mut lead_end = 0usize;
+        let mut sys_body = String::new();
+        while lead_end < messages.len() {
+            let r = messages[lead_end].get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if r == "system" || r == "developer" {
+                let c = msg_content_str(&messages[lead_end]);
+                if !c.trim().is_empty() {
+                    if !sys_body.is_empty() {
+                        sys_body.push_str("\n\n");
+                    }
+                    sys_body.push_str(c.trim());
+                }
+                lead_end += 1;
+            } else {
+                break;
+            }
+        }
+
         let mut prompt = String::new();
         prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
         prompt.push_str(effort);
         prompt.push('.');
+        if !sys_body.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&sys_body);
+        }
         if let Some(ts) = tools {
             if !ts.is_empty() {
                 prompt.push_str(
@@ -696,17 +720,6 @@ pub fn format_chat_prompt(
         }
         prompt.push_str("<|im_end|>\n");
 
-        let is_synthetic_harness_user = |m: &json::Val| -> bool {
-            let c = msg_content_str(m);
-            let t = c.trim_start();
-            t.starts_with("[Quality Gate]")
-                || t.starts_with("[System]")
-                || t.starts_with("[Periodic Reflection]")
-                || t.starts_with("[Auto-Resume")
-                || t.starts_with("[Evaluator Critique]")
-                || t.starts_with("[Adversarial Probe")
-        };
-
         let last_user_idx = if !preserve_thinking {
             messages
                 .iter()
@@ -724,6 +737,9 @@ pub fn format_chat_prompt(
         };
 
         for (idx, m) in messages.iter().enumerate() {
+            if idx < lead_end {
+                continue;
+            }
             let raw_role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
             let role = if raw_role == "developer" { "system" } else { raw_role };
             if role == "system" || role == "user" {
@@ -1479,6 +1495,23 @@ mod tests {
         assert!(p_keep.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
         assert!(p_keep.contains("<think>old thought</think>"));
         assert!(p_keep.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        // Leading system message MUST be merged into the SINGLE `<|im_start|>system` block alongside `<tools>`
+        let sys_msgs = json::parse(
+            r#"[
+              {"role":"system","content":"You are an autonomous engineering agent."},
+              {"role":"developer","content":"Always verify with tools."},
+              {"role":"user","content":"Run tests"}
+            ]"#,
+        ).unwrap();
+        let (p_merged, _) = format_chat_prompt("qwen4exp", true, false, sys_msgs.as_arr().unwrap(), tools, None, Some("high"), false);
+        assert_eq!(p_merged.matches("<|im_start|>system").count(), 1);
+        let sys_end = p_merged.find("<|im_end|>").unwrap();
+        let sys_block = &p_merged[..sys_end];
+        assert!(sys_block.contains("Reasoning effort is set to high."));
+        assert!(sys_block.contains("You are an autonomous engineering agent."));
+        assert!(sys_block.contains("Always verify with tools."));
+        assert!(sys_block.contains("<tools>"));
     }
 
     #[test]

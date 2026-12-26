@@ -3118,6 +3118,78 @@ class PublicHarnessTests(unittest.TestCase):
         s2 = tel.poll(force=True, agent_ctx_tokens=2048)
         self.assertGreater(tel.hist_tg[-1], 60.0)  # No 0.0 t/s sawtooth drop during brief tool execution!
 
+    def test_llm_shell_standalone_tools_and_no_exec_guard(self):
+        h = harness.Harness(self.cfg)
+        try:
+            # 1. Default shell is now `lsh` (Local-LLM-Optimized Shell)
+            self.assertEqual(h.default_shell, "lsh")
+            sub = os.path.join(self.tmp.name, "sub")
+            os.makedirs(sub, exist_ok=True)
+            with open(os.path.join(sub, "data.txt"), "w", encoding="utf-8") as f:
+                f.write("alpha\nbeta needle\ngamma\ndelta needle\nepsilon\n")
+            with open(os.path.join(sub, ".env"), "w", encoding="utf-8") as f:
+                f.write("export APP_ENV=staging\nMY_PORT=9090\n")
+            with open(os.path.join(self.tmp.name, "rows.jsonl"), "w", encoding="utf-8") as f:
+                f.write('{"name":"alice","score":10}\n{"name":"bob","score":20}\n')
+
+            # Persistent cd, lazy source .env && export expansion, pipes, cat slice, jq, sha256sum
+            r1 = h.call("llm_shell", {"command": "cd sub && source .env && export EXTRA=ok && echo $APP_ENV:$MY_PORT:$EXTRA"})
+            self.assertIn("staging:9090:ok", r1)
+            self.assertIn("cwd=sub", r1)
+            r2 = h.call("llm_shell", {"command": "cat -n data.txt:2:4 | grep needle | wc -l"})
+            self.assertTrue(r2.startswith("2"), r2)
+            r3 = h.call("run_command", {"argv": ["echo '{\"a\":{\"b\":42}}' | jq a.b"]})
+            self.assertTrue(r3.startswith("42"), r3)
+            r4 = h.call("llm_shell", {"command": "cd .. && sha256sum rows.jsonl"})
+            self.assertIn("  rows.jsonl", r4)
+
+            # 2. find_files & multi_edit transactional rollback + commit
+            ff = h.call("find_files", {"pattern": "*.jsonl"})
+            self.assertIn("rows.jsonl", ff)
+            bad_me = h.call("multi_edit", {
+                "path": "sub/data.txt",
+                "edits": [{"old": "alpha", "new": "ALPHA"}, {"old": "MISSING", "new": "X"}],
+            })
+            self.assertTrue(bad_me.startswith("error:"))
+            with open(os.path.join(sub, "data.txt"), encoding="utf-8") as f:
+                self.assertTrue(f.read().startswith("alpha"))
+            ok_me = h.call("multi_edit", {
+                "path": "sub/data.txt",
+                "edits": [{"old": "alpha", "new": "ALPHA"}, {"old": "gamma", "new": "GAMMA"}],
+            })
+            self.assertIn("applied multi_edit", ok_me)
+
+            # 3. fs_manage & archive_tool roundtrip + Zip-Slip guard
+            self.assertIn("created dir", h.call("fs_manage", {"action": "mkdir", "path": "out"}))
+            self.assertIn("copied", h.call("fs_manage", {"action": "copy", "path": "sub/data.txt", "dst": "out/d.txt"}))
+            self.assertIn("refused to delete protected path", h.call("fs_manage", {"action": "delete", "path": "."}))
+            self.assertIn("created archive", h.call("archive_tool", {"action": "create", "path": "b.tar.gz", "sources": ["out/d.txt"]}))
+            self.assertIn("out/d.txt", h.call("archive_tool", {"action": "list", "path": "b.tar.gz"}))
+            self.assertIn("extracted", h.call("archive_tool", {"action": "extract", "path": "b.tar.gz", "dest": "unpacked"}))
+            self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "unpacked", "out", "d.txt")))
+
+            # 4. data_query, http_request SSRF block, bg_process, system_info, ask_user
+            dq = h.call("data_query", {"path": "rows.jsonl", "filter": "bob", "select": ["name"]})
+            self.assertIn("bob", dq)
+            self.assertNotIn("alice", dq)
+            ssrf = h.call("http_request", {"url": "http://127.0.0.1:8080/health"})
+            self.assertIn("blocked", ssrf.lower())
+            self.assertIn("started job=tpy", h.call("bg_process", {"action": "start", "job_id": "tpy", "command": "echo bg_py_ok"}))
+            bw = h.call("bg_process", {"action": "wait", "job_id": "tpy", "timeout": 5})
+            self.assertIn("bg_py_ok", bw)
+            si = h.call("system_info", {"section": "all"})
+            self.assertIn("cpu_threads=", si)
+            self.assertIn("Autonomous non-interactive session", h.call("ask_user", {"question": "Proceed?", "default": "yes"}))
+
+            # 5. PL2 top-header evidence_field_gaps + false `no-exec-tool` rejection
+            pl2_long = "PL2 result agent>lead re=99\nhead: n/a\nev: verify read_file app.py => 1 line ok\n"
+            pl2_long += "".join(f"| row {i} | ok |\n" for i in range(35))
+            self.assertEqual(harness.evidence_field_gaps(pl2_long), [])
+            gaps = harness.quality_gaps(h, mode="strict", draft="PL2 result agent>lead re=1\nstate:BLK cause:no-exec-tool\nhead: n/a")
+            self.assertTrue(any("false 'no-exec-tool' claim" in g for g in gaps), gaps)
+        finally:
+            h.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
