@@ -22,8 +22,8 @@ sys.path.insert(0, PKG_DIR)
 import harness  # noqa: E402
 
 
-class MockLlamaServer:
-    """Tiny OpenAI-compatible + llama.cpp /health /props mock server."""
+class MockFerrumServer:
+    """Tiny OpenAI-compatible + Ferrum /health /props mock server."""
 
     def __init__(self, responses, n_ctx=32768, model="mock-qwen-35b"):
         self.responses = list(responses)
@@ -149,7 +149,7 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertLess(b65["compact_at_tokens"], 53248)
         self.assertGreater(b131["mask_at_tokens"], 80000)
 
-    def test_end_to_end_mock_llama_server(self):
+    def test_end_to_end_mock_ferrum_server(self):
         with open(os.path.join(self.tmp.name, "app.py"), "w", encoding="utf-8") as f:
             f.write("VALUE = 1\n")
         responses = [
@@ -175,7 +175,7 @@ class PublicHarnessTests(unittest.TestCase):
             {"usage": {"prompt_tokens": 500, "completion_tokens": 10},
              "choices": [{"finish_reason": "stop", "message": {"content": "**PASS**\nAll claims verified."}}]},
         ]
-        srv = MockLlamaServer(responses, n_ctx=32768, model="qwen3-test").start()
+        srv = MockFerrumServer(responses, n_ctx=32768, model="qwen3-test").start()
         try:
             self.cfg["api_base"] = srv.base_url
             self.cfg["model"] = "auto"
@@ -354,7 +354,7 @@ class PublicHarnessTests(unittest.TestCase):
         time.sleep(0.2)
         try:
             card = harness.a2a_fetch_card(f"http://127.0.0.1:{port}")
-            self.assertEqual(card["name"], "qwen-llama-harness")
+            self.assertEqual(card["name"], "ferrum")
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/a2a", data=b"{bad", method="POST",
                 headers={"Content-Type": "application/json", "Authorization": "Bearer wrong"})
@@ -1792,7 +1792,7 @@ class PublicHarnessTests(unittest.TestCase):
         try:
             # 1. HTML served on / without token
             html_txt = urllib.request.urlopen(base + "/", timeout=5).read().decode("utf-8")
-            self.assertIn("qwen-<span>harness</span>", html_txt)
+            self.assertIn("ferrum <span>studio</span>", html_txt)
 
             # 2. /api/state requires X-Harness-Token
             with self.assertRaises(urllib.error.HTTPError) as e_unauth:
@@ -1808,7 +1808,7 @@ class PublicHarnessTests(unittest.TestCase):
 
             st = req_json("/api/state")
             self.assertEqual(st["version"], harness.VERSION)
-            self.assertIn("llama_key_configured", st["secret_status"])
+            self.assertIn("ferrum_key_configured", st["secret_status"])
 
             # 3. Settings save creates .bak, preserves unknown keys (remote.aliases), hot-reloads
             res = req_json("/api/settings", {"think": "med", "web.cdp_idle_s": "60", "search.git_threads": 4})
@@ -1889,7 +1889,7 @@ class PublicHarnessTests(unittest.TestCase):
         finally:
             ctrl.close()
 
-    def test_unified_llama_dash_telemetry_log_tail_and_once_snapshot(self):
+    def test_unified_ferrum_telemetry_log_tail_and_once_snapshot(self):
         import contextlib
         import io
         import harness_ui
@@ -1967,8 +1967,8 @@ class PublicHarnessTests(unittest.TestCase):
                 "log_file": log_path, "sensors_file": sensors_path,
             }
 
-            # Direct LlamaTelemetry verification
-            tel = harness_ui.LlamaTelemetry(dash_cfg, probe_network=True)
+            # Direct FerrumTelemetry verification
+            tel = harness_ui.FerrumTelemetry(dash_cfg, probe_network=True)
             try:
                 tel.poll(force=True)
                 time.sleep(0.25)
@@ -2059,7 +2059,7 @@ class PublicHarnessTests(unittest.TestCase):
                 "choices": [{"finish_reason": "stop", "message": {"reasoning_content": "ok", "content": "Alpha result done"}}],
             },
         ]
-        with mock.patch.object(harness, "probe_llama_server", return_value={
+        with mock.patch.object(harness, "probe_inference_server", return_value={
             "api_base": "http://127.0.0.1:1/v1", "root": "http://127.0.0.1:1", "healthy": True,
             "model": "model-alpha", "models": ["model-alpha"], "n_ctx": 65536, "total_slots": 2,
             "model_ftype": "IQ4_XS", "model_file": "alpha.gguf", "n_params": 35000000000, "model_size": 18000000000, "build_info": "b1",
@@ -2078,7 +2078,7 @@ class PublicHarnessTests(unittest.TestCase):
                 "choices": [{"finish_reason": "stop", "message": {"reasoning_content": "r" * 20, "content": "Beta result done"}}],
             },
         ]
-        with mock.patch.object(harness, "probe_llama_server", return_value={
+        with mock.patch.object(harness, "probe_inference_server", return_value={
             "api_base": "http://127.0.0.1:1/v1", "root": "http://127.0.0.1:1", "healthy": True,
             "model": "model-beta", "models": ["model-beta"], "n_ctx": 65536, "total_slots": 2,
             "model_ftype": "Q8_0", "model_file": "beta.gguf", "n_params": 32000000000, "model_size": 32000000000, "build_info": "b1",
@@ -2206,7 +2206,7 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertEqual(r_fix.effective_wire_level("low", 9000), ("low", ""))
 
         # Auto mode: KV-prefix protection + ephemeral suffix pacing (no in-place mutation)
-        caps = harness.normalize_backend_capabilities("llama.cpp", {"supports_reasoning_effort": True, "reasoning_effort_levels": ["low", "high", "xhigh"]})
+        caps = harness.normalize_backend_capabilities("ferrum", {"supports_reasoning_effort": True, "reasoning_effort_levels": ["low", "high", "xhigh"], "kv_prefix_mutates_on_effort_change": True})
         r_auto = harness.ThinkRouter(self.cfg, "auto", floor="low", ceiling="high", state_dir=self.h.state_dir, backend_caps=caps)
         lv1, rs1 = r_auto.decide(step=1, tier="fix", adversarial=False, task="Fix race condition and deadlock root cause")
         self.assertEqual(lv1, "high")
@@ -2289,7 +2289,7 @@ class PublicHarnessTests(unittest.TestCase):
                 "reasoning_content": "include marker", "content": "head: n/a\nverify: read_file ft_sample.txt => OK_CONTENT",
             }}]},
         ]
-        with mock.patch.object(harness, "probe_llama_server", return_value={
+        with mock.patch.object(harness, "probe_inference_server", return_value={
             "api_base": "http://127.0.0.1:1/v1", "root": "http://127.0.0.1:1", "healthy": True,
             "model": "qwen4-ft", "models": ["qwen4-ft"], "n_ctx": 65536, "total_slots": 2,
             "chat_template_caps": {"supports_reasoning_effort": True, "reasoning_effort_levels": ["low", "high", "xhigh"]},
@@ -2333,7 +2333,7 @@ class PublicHarnessTests(unittest.TestCase):
 
     def test_pluggable_inference_backend_capabilities_and_custom_module(self):
         # Qwen4 Jinja safety: 'med' must never emit rejected 'medium'
-        caps_qwen = harness.normalize_backend_capabilities("llama.cpp", {
+        caps_qwen = harness.normalize_backend_capabilities("ferrum", {
             "supports_reasoning_effort": True, "reasoning_effort_levels": ["low", "high", "xhigh"],
         })
         self.assertEqual(harness.map_level_to_backend_effort("low", caps_qwen), (True, "low"))
@@ -2341,7 +2341,7 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertEqual(harness.map_level_to_backend_effort("off", caps_qwen), (False, None))
         self.assertEqual(harness.map_level_to_backend_effort("xhigh", caps_qwen), (True, "xhigh"))
 
-        # OpenAICompatBackend omits llama.cpp-specific top_k and chat_template_kwargs
+        # OpenAICompatBackend omits Ferrum-specific top_k and chat_template_kwargs
         captured = {}
 
         class FakeResp:
@@ -2485,7 +2485,7 @@ class PublicHarnessTests(unittest.TestCase):
                 except Exception:
                     time.sleep(0.1)
             self.assertTrue(ok, "ferrum server failed to start")
-            info = harness.probe_llama_server(url + "/v1", "", backend_cfg={"provider": "ferrum"})
+            info = harness.probe_inference_server(url + "/v1", "", backend_cfg={"provider": "ferrum"})
             self.assertTrue(info["healthy"])
             self.assertEqual(info["model"], "ferrum-e2e-mini")
             self.assertEqual(info["total_slots"], 2)
@@ -2514,7 +2514,7 @@ class PublicHarnessTests(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
-    def test_tui_gui_server_power_toggle_and_engine_switch(self):
+    def test_tui_gui_server_power_toggle(self):
         import harness_ui
         import socket
         import urllib.request
@@ -2585,7 +2585,6 @@ class PublicHarnessTests(unittest.TestCase):
             self.assertIn("OFFLINE (o:켜기)", offline_frame)
             self.assertIn("[ferrum]", offline_frame)
             self.assertIn("o:On/Off", offline_frame)
-            self.assertIn("f:Engine", offline_frame)
 
             # Turn ON with 'o'
             self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "o"))
@@ -2606,20 +2605,7 @@ class PublicHarnessTests(unittest.TestCase):
             self.assertTrue(res_busy.get("busy"))
             ctrl.telemetry.busy_slots = 0
 
-            # Switch engine ferrum -> llama.cpp via 'f'
-            self.assertTrue(harness_ui.handle_tui_key(ctrl, ts, "f"))
-            deadline = time.monotonic() + 12.0
-            while time.monotonic() < deadline:
-                if ctrl.telemetry.online and ctrl.telemetry.server_engine == "llama.cpp" and not ctrl.server_power_status()["action"]:
-                    break
-                time.sleep(0.2)
-            self.assertTrue(ctrl.telemetry.online)
-            self.assertEqual(ctrl.telemetry.server_engine, "llama.cpp")
-            with open(cfg_file, encoding="utf-8") as cf:
-                disk_cfg = json.load(cf)
-            self.assertEqual(disk_cfg["backend"]["provider"], "llama.cpp")
-
-            # Web GUI endpoints /api/server/toggle & /api/server/switch respond cleanly
+            # Web GUI endpoint /api/server/toggle responds cleanly
             gui = harness_ui.HarnessGuiServer(ctrl, port=0)
             gui.start_background()
             hdr = {"Content-Type": "application/json", "X-Harness-Token": gui.token}
@@ -2960,7 +2946,7 @@ class PublicHarnessTests(unittest.TestCase):
             {"usage": {"prompt_tokens": 190, "completion_tokens": 8},
              "choices": [{"finish_reason": "stop", "message": {"content": "PASS"}}]},
         ]
-        srv = MockLlamaServer(responses).start()
+        srv = MockFerrumServer(responses).start()
         try:
             rcfg = dict(self.cfg)
             rcfg["api_base"] = srv.base_url
@@ -2979,7 +2965,7 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertTrue(harness.is_muse_glimmer_model("Muse-Glimmer-1.5-30B-Q4_K_M.gguf"))
         self.assertTrue(harness.is_muse_glimmer_model("meta/muse-glimmer-1.0"))
         self.assertFalse(harness.is_muse_glimmer_model("Qwen4-35B-A3B"))
-        caps = harness.normalize_backend_capabilities("llama.cpp", model_hint="Muse-Glimmer-1.5-30B")
+        caps = harness.normalize_backend_capabilities("ferrum", model_hint="Muse-Glimmer-1.5-30B")
         self.assertTrue(caps["is_muse_glimmer"])
         self.assertTrue(caps["supports_reasoning_effort"])
         self.assertEqual(caps["reasoning_effort_levels"], ["low", "medium", "high", "xhigh"])
@@ -3050,7 +3036,7 @@ class PublicHarnessTests(unittest.TestCase):
             return _FakeResp()
 
         with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-            be = harness.LlamaCppBackend(harness.default_config())
+            be = harness.FerrumBackend(harness.default_config())
             be.chat_completion(
                 {"max_tokens": 1024, "enable_thinking": True, "reasoning_effort": "medium", "backend_capabilities": caps},
                 "Muse-Glimmer-1.5-30B",
@@ -3083,7 +3069,7 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertEqual(p2, "concise")
 
         # 2. Telemetry prefill->decode transition subtraction & brief inter-step tool gap holdover
-        tel = harness_ui.LlamaTelemetry(dict(self.cfg), probe_network=False)
+        tel = harness_ui.FerrumTelemetry(dict(self.cfg), probe_network=False)
 
         class _StubClient:
             def __init__(self):
@@ -3189,6 +3175,16 @@ class PublicHarnessTests(unittest.TestCase):
             self.assertTrue(any("false 'no-exec-tool' claim" in g for g in gaps), gaps)
         finally:
             h.close()
+
+    def test_no_llamacpp_dependency_ties(self):
+        self.assertFalse(os.path.exists(os.path.join(PKG_DIR, "examples", "start-llama-server.ps1")))
+        self.assertFalse(os.path.exists(os.path.join(PKG_DIR, "examples", "start-llama-server.sh")))
+        self.assertTrue(os.path.isfile(os.path.join(PKG_DIR, "examples", "start-ferrum-server.ps1")))
+        self.assertTrue(os.path.isfile(os.path.join(PKG_DIR, "examples", "start-ferrum-server.sh")))
+        self.assertNotIn("llama.cpp", harness._BACKEND_REGISTRY)
+        self.assertEqual(harness.default_config()["backend"]["provider"], "ferrum")
+        self.assertFalse(hasattr(harness, "LlamaCppBackend"))
+        self.assertFalse(hasattr(harness, "find_llama_server_binary"))
 
 
 if __name__ == "__main__":

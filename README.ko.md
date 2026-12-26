@@ -1,8 +1,10 @@
-# qwen-llama-harness (한국어 안내)
+# Ferrum (`ferrum 0.7.0`, 한국어 안내)
 
 [English README](README.md)
 
-**Python 표준 라이브러리만**(및 외부 크레이트 0개 순수 Rust `std`)을 사용해 **llama.cpp** 또는 자체 **`ferrum`** 백엔드에서 구동되는 **Qwen3 / Qwen3.5 / Qwen4**와 **Meta Muse Glimmer (`Muse-Glimmer-1.0` / `Muse-Glimmer-1.5-30B`)**(및 OpenAI 호환 추론 모델)를 실제 코딩·조사 에이전트로 만들어 주는 초경량 하네스입니다.
+**Ferrum**은 외부 크레이트 0개 순수 Rust `std`와 **Python 3.10+ 표준 라이브러리만**으로 동작하는 하이브리드 CUDA/ROCm/Vulkan/CPU 추론 엔진 겸 통합 자율 에이전트 하네스입니다. **Qwen3 / Qwen3.5 / Qwen4**, **Meta Muse Glimmer (`Muse-Glimmer-1.0` / `Muse-Glimmer-1.5-30B`)** 및 OpenAI 호환 추론 모델을 지원합니다.
+
+> **v0.7.0 (`ferrum` 리브랜딩)**: 레포 이름을 `qwen-llama-harness`에서 **`ferrum`**으로 변경하고 `llama.cpp` / `llama-server` 런타임 의존성·실행 스크립트·엔진 전환 토글·`LLAMA_*` 환경변수를 모두 폐기했습니다.
 
 ## 주요 특징
 
@@ -12,10 +14,10 @@
   - **순수 Rust 기능 완전 이식**: 맥락형 UCB1 전술 밴딧(`rl_policy.json`), MemRL $Q$-값 에피소딕 은행(`episodic_memory.json`), 온라인 RSI 규칙 진화(`evolved_rules.json`·`--evolve`), 적대적 반증 프로브(`adversarial_probe`), `--export-dataset`(`openai-sft`/`sharegpt`/`dpo`/`grpo`), `--report`, 순수 Rust 대시보드(`ferrum tui` / `ferrum dash` / `--once`).
   - **백엔드 맞춤형 하네스 공동 최적화**: 시스템+도구 영역 BPE 프리픽스 토큰 캐시(특수 토큰 경계 100% 일치), `SlotRole`(`main`/`aux`) 멀티슬롯 격리로 `critic`/`probe`/하위 에이전트 호출 시 `slot 0` 핫 KV 캐시 100% 보존, 로컬호스트 HTTP/1.1 Keep-Alive 소켓 재사용, `ferrum_telemetry` 기반 Qwen4 Gated DeltaNet **체크포인트 정렬 관찰 마스킹**(`observe_mask_aligned`).
   - **크로스플랫폼 대화형/CLI 인스톨러(`install.ps1` / `install.sh` / `ferrum install` / `ferrum uninstall`)**: **백엔드+하네스 통합(`full`) vs 백엔드 전용(`backend`)** 선택, 바인드 호스트·**서버 포트** 선택(실시간 포트 점유 검사 및 빈 포트 추천), **OS CSPRNG API Key 자동 생성**(`fk-<40 hex>`, `BCryptGenRandom`/`/dev/urandom`, `api-key.txt` `0600` 권한 저장 및 `--api-key-file` 전달로 명령줄·로그 비밀정보 노출 원천 차단), 사용자 `PATH` 등록/제거 지원.
-- **llama.cpp 자동 감지**: `/health`, `/v1/models`, `/props`를 조회해 모델 ID와 `n_ctx`를 자동 감지합니다(16K / 32K / 65K / 131K+ 대응).
+- **Ferrum 자동 감지**: `/health`, `/v1/models`, `/props`를 조회해 모델 ID와 `n_ctx`를 자동 감지합니다(16K / 32K / 65K / 131K+ 대응).
 - **실측 토큰 기반 2단계 하이브리드 컨텍스트 관리**:
   - 매 스텝 `usage.prompt_tokens`로 실제 `chars/token` 비율(`1.8~5.0`, 초기 `3.0`)을 자동 보정합니다.
-  - **1단계 히스테리시스 배치 관찰 마스킹**(*The Complexity Trap*, [arXiv:2508.21433](https://arxiv.org/abs/2508.21433)): 가용 프롬프트 예산(`n_ctx - max_tokens`)의 약 72% 초과 시 최근 8개 도구 결과를 남기고 오래된 장문 관찰이 6건 이상 모였을 때만 한꺼번에 축약합니다. LLM 호출 없이 llama.cpp KV 프리픽스 캐시를 유지합니다.
+  - **1단계 히스테리시스 배치 관찰 마스킹**(*The Complexity Trap*, [arXiv:2508.21433](https://arxiv.org/abs/2508.21433)): 가용 프롬프트 예산(`n_ctx - max_tokens`)의 약 72% 초과 시 최근 8개 도구 결과를 남기고 오래된 장문 관찰이 6건 이상 모였을 때만 한꺼번에 축약합니다. LLM 호출 없이 KV 프리픽스 캐시를 유지합니다.
   - **2단계 희소 LLM 요약 압축**: 가용 프롬프트 예산의 약 88% 초과 시에만 실행하며, `assistant(tool_calls)`/`tool` 쌍과 원장을 보존하고 비신뢰 데이터 경계 표기를 붙입니다.
 - **미마스킹 중복 읽기 생략**: 동일한 SHA-1 내용의 `read_file`/`remote_read` 결과가 아직 컨텍스트에 유지 중이면 중복을 생략합니다(마스킹·압축·파일 수정 후 자동 재열람).
 - **품질 게이트 & 평가자(`critic`) 루프**:
@@ -41,7 +43,7 @@
   - **재귀적 자기 개선(RSI)**: 온라인 다윈식 규칙 진화(`evolved_rules.json`)가 실제 도구·게이트·비평가 마찰에서 안전 검증을 통과한 규칙을 추출하고, 보상 기반 적합도 갱신·저적합 규칙 도태·`rule_archive.jsonl` 계보 보존을 수행합니다. `--evolve`(또는 `--chat`의 `/evolve`, `learning.auto_llm_evolve: true`)로 LLM 메타 최적화를 실행합니다.
 - **도구 호출 성공률 강화(v3.4.0)**: Qwen XML `<tool_call><function=...>`, 평탄 JSON, 빈 응답 시 추론 영역 말미 누출 도구 호출을 자동 복구하고, 인자 별칭 정규화·연속 파싱 실패 리셋·`todo(set)` 완료 상태 보존 및 `indices` 일괄 완료를 지원합니다. 안전한 읽기 전용 `git`(`--git-dir`, 표시 전용 `-c`, `for-each-ref`, `range-diff`, `describe`, `shortlog`, `cherry`, `name-rev`, `remote -v`/`show`), ACI 및 `git grep` 베어/BRE 복구 힌트, 읽기 전용 명령 중복 생략, 3연속 오류 `[Reasoning Pivot]`, 태스크별 체크포인트 격리(`checkpoints/ckpt-<id>.json`)를 추가했습니다.
 - **자율 KV-인지 하위 에이전트(v3.4.0)**:
-  - `delegate_subtasks`: 최대 4개의 읽기·프로브 전용 하위 에이전트(`read_file`/`grep`/읽기 전용 `git`/`python -c` 인라인 프로브만 허용, 수정·재귀 위임 차단)를 띄워 핵심 요약만 부모에게 반환합니다. `llama-server` `/props`의 `total_slots`와 부모 KV 여유(`kv_headroom_ratio`, 기본 `0.60`)를 자동 감지해 `total_slots >= 2`이고 여유가 있으면 `ThreadPoolExecutor` **병렬**, `-np 1`이거나 KV 점유가 높으면 컨텍스트 격리 **순차**로 자동 전환합니다.
+  - `delegate_subtasks`: 최대 4개의 읽기·프로브 전용 하위 에이전트(`read_file`/`grep`/읽기 전용 `git`/`python -c` 인라인 프로브만 허용, 수정·재귀 위임 차단)를 띄워 핵심 요약만 부모에게 반환합니다. `ferrum serve` `/props`의 `total_slots`와 부모 KV 여유(`kv_headroom_ratio`, 기본 `0.60`)를 자동 감지해 `total_slots >= 2`이고 여유가 있으면 `ThreadPoolExecutor` **병렬**, `-np 1`이거나 KV 점유가 높으면 컨텍스트 격리 **순차**로 자동 전환합니다.
   - **도구 장착형 적대적 반증 하위 에이전트**(`subagents.adversarial_probe: "auto"`): 적대적 리뷰·감사 과제의 최종 결론 직전 하네스가 자체 판단으로 1회 자동 기동해 실제 파일·명령으로 초안의 핵심 주장과 `0건` 검색을 직접 반증합니다.
 - **코드베이스 인덱싱 & 장기기억 2.0(v3.4.0)**:
   - `repo_map`(표준 라이브러리 `ast` + Rust/TS/JS/Go/C/C++/Java/Kotlin/Lean 시그니처 스캐너, 커밋 SHA/mtime 기준 `repo_index.json` 캐싱) 및 `symbol_impact`(로컬·원격·베어 git 레포 및 `base_rev..rev` diff 기반 정의/연관 테스트/호출자 분류 추적).
@@ -64,25 +66,18 @@
   - `<state_dir>/think-policy.jsonl`과 `think-stats.json`에 기록·보수적 학습(표본 `n >= 8`, 보상 상승, 완료율 하락 방지)을 수행합니다.
 - **파인튜닝 데이터셋 자동 수집 및 내보내기(`v3.11.0`)**:
   - 마스킹·중복 생략 이전의 원본 도구 출력과 `reasoning_content`를 포함한 멀티턴 궤적(`trajectories_sft.jsonl`, `gold`/`silver`/`rejected`, `skill_tags`), 오류·파싱·게이트·비평가 복구 DPO 쌍(`preference_dpo.jsonl`), 중복 제거 검증형 GRPO 프롬프트(`grpo_prompts.jsonl`)를 `<metrics_dir>/finetune`에 자동 저장합니다(비밀정보 자동 마스킹).
-  - `python harness.py --export-dataset ./export [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.35] [--only-gold] [--strip-reasoning]`로 Unsloth/TRL OpenAI JSONL, LLaMA-Factory ShareGPT JSONL + `dataset_info.json`, DPO, GRPO 형식으로 내보낼 수 있습니다(GUI·TUI 통계 탭 지원).
-- **플러그형 추론 백엔드 인터페이스(`v3.11.0`)**:
-  - `InferenceBackend` 및 `BackendCapabilities`로 `llama.cpp` 의존성을 분리했습니다(`backend.provider`: `"llama.cpp"`, `"ferrum"`, `"openai-compat"`, `"custom"` 모듈 로더 및 `register_backend()`).
-- **`ferrum` — 외부 크레이트 0개 순수 Rust CUDA/ROCm/Vulkan/CPU 하이브리드 자체 백엔드(`v3.12.0`~`v3.17.0`, `ferrum 0.5.0`)**:
-  - `rust_backend/`에 위치한 무의존성(`std` 전용, ~`1.9 MB` 스트립 바이너리) 추론 엔진 및 `llama.cpp` 호환 HTTP/SSE 서버(`/health`, `/v1/models`, `/props`, `/slots`, `/metrics`, `/tokenize`, `/detokenize`, `/v1/completions`, `/v1/chat/completions`)입니다.
+  - `python harness.py --export-dataset ./export [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.35] [--only-gold] [--strip-reasoning]`로 Unsloth/TRL OpenAI JSONL, ShareGPT JSONL + `dataset_info.json`, DPO, GRPO 형식으로 내보낼 수 있습니다(GUI·TUI 통계 탭 지원).
+- **플러그형 추론 백엔드 인터페이스**:
+  - `InferenceBackend` 및 `BackendCapabilities`로 추론 엔진 계층을 분리했습니다(`backend.provider`: `"ferrum"`, `"openai-compat"`, `"custom"` 모듈 로더 및 `register_backend()`).
+- **`ferrum` — 외부 크레이트 0개 순수 Rust CUDA/ROCm/Vulkan/CPU 하이브리드 자체 백엔드(`ferrum 0.7.0`)**:
+  - `rust_backend/`에 위치한 무의존성(`std` 전용, ~`2 MB` 스트립 바이너리) 추론 엔진 및 OpenAI 호환 HTTP/SSE 서버(`/health`, `/v1/models`, `/props`, `/slots`, `/metrics` `ferrum:*`/`ferrum_*`, `/tokenize`, `/detokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/agent/run`, `/v1/agent/status`, `/ui`)입니다.
   - **동적 NVIDIA CUDA (`nvcuda.dll`/`libcuda.so.1` + `nvrtc`/`nvcc`, `ferrum 0.5.0`)**: 컴파일 시 CUDA SDK 없이 실행 시 CUDA Driver API(Windows, Linux, WSL2 `/usr/lib/wsl/lib/libcuda.so.1`)와 `nvrtc` + `nvrtc-builtins`(시스템 CUDA 11~13 `bin\x64`, Conda, Python `site-packages/nvidia/cuda_nvrtc` 휠 및 `nvcc --ptx` 폴백)를 자동 탐색해 감지된 `sm_XX` 아키텍처용 헤더 없는 CUDA C++ 커널(`.cubin`/`.ptx` 캐시 및 상위 GPU용 PTX 스텝다운 호환)을 JIT 컴파일합니다. 11종 전체 양자화 GEMV(`cu_u32x2`/`cu_f32x4` 벡터 로드 + 공유 메모리 LUT)와 인라인 PTX 하드웨어 **`dp4a.s32.s32` / `dp4a.u32.s32`** 기반 60개 커널 단일 스트림 `qwen4exp` 엔진(`CU_MEMHOSTALLOC_DEVICEMAP` 제로카피 오버플로, 통합 페이징 KV, QSA 라이트닝 인덱서, MTP 추측 디코딩)을 모두 지원합니다.
   - **동적 ROCm/HIP (`amdhip64` + `hiprtc`)**: 컴파일 시 SDK 없이 실행 시 감지한 `gfx*` 아키텍처에 맞춰 배리어 없는 웨이브-행(`128`스레드 블록당 `4`행, `#pragma unroll`, `hipHostMallocMapped` 제로카피 스테이징 기본 + `FERRUM_ROCM_MAPPED=0` VRAM DMA 폴백, `max_y = 262144`) 양자화 GEMV 커널을 JIT 컴파일하고 `.hsaco`로 캐시합니다.
   - **순수 Rust Vulkan 1.2/1.3 (`vulkan-1.dll`/`libvulkan.so.1`)**: `glslc`/`shaderc` 없이 메모리에서 직접 **SPIR-V 1.3 바이트코드**(`F32`/`F16`/`BF16`/`Q4_0`/`Q4_1`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`/`IQ4_XS`)를 생성하고 서브블록 병렬 리덕션(블록당 4/16스레드, `max_y = 262144`)으로 실행합니다.
   - **GPU + CPU 동시 연산 & 자동 백엔드 슛아웃**: 비동기 GPU 스트림/`VkFence`와 AVX2+FMA CPU 스레드풀(`IQ4_NL`/`IQ4_XS` `_mm256_shuffle_epi8` LUT, `Q4_K`/`Q5_K`/`Q6_K`, Gated DeltaNet 벡터화)이 밀집 행 분할(`--hybrid-auto`/`--cpu-gpu-split F`) 및 MoE 전문가 분할(`--n-cpu-moe N`, `--vram-reserve-mb N`, `-ot PATTERN=CPU|GPU`)을 병렬로 수행합니다. `--backend auto`에서 ROCm과 Vulkan이 모두 탐지되면 `IQ4_XS` 슛아웃을 수행해 더 빠른 백엔드를 자동 선택합니다.
   - **정확한 `qwen4exp` 호환 & MTP(`v3.13.0`)**: `llama`/`mistral`, `qwen2`/`qwen2moe`, `qwen3`/`qwen3moe`, 정확한 `Qwen4-35B-A3B`(`qwen4exp`: `down_inject`/`output_hc` 4-스트림 HC, CPU mmap Engram PLE XOR n-gram 해시 + 확장 깊이별 인과 conv, `attn_qkv_gate`/`ssm_beta_alpha` Gated DeltaNet, IMRoPE + sigmoid-gated GQA, 재귀 레이어 KV를 생략해 ~75% KV RAM을 절감하는 레이어별 `KvPool`, top-K MoE + 공유 전문가, `blk.40.nextn` MTP 드래프팅), 멀티 샤드 GGUF v2/v3, 멀티 슬롯 `-np`/`-kvu` LCP 프리픽스 재사용, N-gram 폴백 추측 디코딩을 지원합니다. `/props`에 `supports_per_request_thinking_budget: true` 및 `kv_prefix_mutates_on_effort_change: false`를 알리고 샘플러 단계에서 `</think>`를 주입해 사고 예산을 바꿔도 KV 캐시가 유지됩니다.
-  - **단일 스트림 ROCm/HIP `qwen4exp` 엔진(`ferrum 0.3.0`, `v3.14.0`)**: `rust_backend/src/rocm_qwen4.rs`는 40개 트렁크 레이어와 `blk.40` MTP를 하나의 끊기지 않는 HIP 스트림에서 실행합니다. RDNA3/4(`gfx11*`/`gfx12*`) 하드웨어 `sudot4`(`__builtin_amdgcn_sudot4`)와 이식성 `dp4a` 폴백, GPU 내 `Q8_1` 활성화 양자화, 우선순위 기반 VRAM 적재 + MoE 전문가 제로카피 `HIP_HOST_MALLOC_MAPPED` PCIe 5.0 오버플로, 비겹침 GPU 스크래치 아레나, CSR 고유 전문가 배치 MoE(`B_TILE=8`, `FERRUM_MOE_GZ`), 퓨전 `HC-Q8_1`, 레지스터 상주 VGPR Gated DeltaNet, GPU `Q8_0`/`F16` KV 캐시 + split-K Flash-Decoding, KV 전용 MTP 프리필/리프레시 + 무동기 2-드래프트 GPU 체이닝 및 `B=3` 배치 검증(`snap_bufs[2]` 롤백), 무지연 매핑 `N-1` 재귀 프리픽스 체크포인트를 지원합니다. `Qwen4-35B-A3B-UD-IQ4_XS`(`AMD Radeon RX 9070 XT 16 GB gfx1201, ROCm 7.2, PCIe 5.0 x16`) 연속 비교 측정에서 `llama.cpp`(`llama-server` Vulkan, `-c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2`)를 전 구간 총 시간·프리필·웜/장문 생성에서 앞섰습니다:
-    | 워크로드 (`temp=0`, thinking off) | 항목 | `llama.exe` (Vulkan, `65K`) | `ferrum 0.3.0` (ROCm, `16K`) | `ferrum 0.3.0` (ROCm, `65K`) |
-    | --- | --- | ---: | ---: | ---: |
-    | 단문 콜드 (`24–34 tok`, `gen=64`) | wall / `pp` / `tg` | `1.492s` / `82.6 t/s` (`411.5ms`) / `59.4 t/s` | `1.431s` / `135.8 t/s` (`176.7ms`) / `54.9 t/s` | `1.433s` / `135.0 t/s` (`177.8ms`) / `55.1 t/s` |
-    | 단문 웜 (프리픽스 재사용) | wall / `pp` / `tg` | `0.971s` / `59.0ms` (`cache_n=30`) / `71.9 t/s` | `0.888s` / `21.2ms` (`cache_n=23`) / `77.8 t/s` | `0.929s` / `22.1ms` (`cache_n=23`) / `74.1 t/s` |
-    | 장문 콜드 (`249–252 tok`, `gen=128`) | wall / `pp` / `tg` | `3.588s` / `171.7 t/s` (`1450.4ms`) / `59.7 t/s` | `3.333s` / `189.0 t/s` (`1333.3ms`) / `66.0 t/s` | `3.412s` / `184.6 t/s` (`1365.0ms`) / `64.1 t/s` |
-    | 장문 웜 (프리픽스 재사용) | wall / `pp` / `tg` | `1.897s` / `56.1ms` (`cache_n=245`) / `69.1 t/s` | `1.808s` / `26.2ms` (`cache_n=251`) / `73.6 t/s` | `1.886s` / `27.0ms` (`cache_n=251`) / `70.6 t/s` |
-    모델 로딩은 `36.2s`(`ferrum 0.2.0`)에서 `12.2s`(`16K`) / `13.1s`(`65K`)로 단축됐습니다. 같은 세션의 피크 클럭 구간에서는 `pp 387–392 t/s`(`643–651ms`), `tg 89.7 t/s`(`2.129s` wall)까지 기록했습니다.
-  - **실운영 `llama-server` 호환(`ferrum 0.3.1`, `v3.14.1`)**: `temperature > 0`(`0.6`) 무손실 확률적 MTP 추측 샘플링(Leviathan et al. 2023) 및 `O(V)` top-K 샘플러, 공식 Qwen4 XML 도구/사고 템플릿(`<|im_start|>tool`, `<function=...><parameter=...>`, `--no-reasoning-preserve`), `stream_options.include_usage`를 포함한 실시간 SSE `delta.reasoning_content` / `delta.content` / `delta.tool_calls` 분리, 쉼표 다중 `--alias`, `llama-server` 호환 `/slots`·로그 포맷, `harness_ui.py` `ferrum` 프로세스 모니터링(Windows PDH 및 Linux `/proc`)을 지원합니다.
+  - **단일 스트림 ROCm/HIP `qwen4exp` 엔진**: `rust_backend/src/rocm_qwen4.rs`는 40개 트렁크 레이어와 `blk.40` MTP를 하나의 끊기지 않는 HIP 스트림에서 실행합니다. RDNA3/4(`gfx11*`/`gfx12*`) 하드웨어 `sudot4`(`__builtin_amdgcn_sudot4`)와 이식성 `dp4a` 폴백, GPU 내 `Q8_1` 활성화 양자화, 우선순위 기반 VRAM 적재 + MoE 전문가 제로카피 `HIP_HOST_MALLOC_MAPPED` PCIe 5.0 오버플로, 비겹침 GPU 스크래치 아레나, CSR 고유 전문가 배치 MoE(`B_TILE=8`, `FERRUM_MOE_GZ`), 퓨전 `HC-Q8_1`, 레지스터 상주 VGPR Gated DeltaNet, GPU `Q8_0`/`F16` KV 캐시 + split-K Flash-Decoding, KV 전용 MTP 프리필/리프레시 + 무동기 2-드래프트 GPU 체이닝 및 `B=3` 배치 검증(`snap_bufs[2]` 롤백), 무지연 매핑 `N-1` 재귀 프리픽스 체크포인트를 지원합니다. `Qwen4-35B-A3B-UD-IQ4_XS`(`AMD Radeon RX 9070 XT 16 GB gfx1201, ROCm 7.2, PCIe 5.0 x16`)에서 모델 로딩 `12.2s`(`16K`) / `13.1s`(`65K`), `pp 135–189 t/s`(피크 `387–392 t/s`), `tg 64–78 t/s`(피크 `89.7 t/s`)를 기록했습니다.
+  - **실운영 OpenAI 호환 서버 & SSE**: `temperature > 0`(`0.6`) 무손실 확률적 MTP 추측 샘플링(Leviathan et al. 2023) 및 `O(V)` top-K 샘플러, 공식 Qwen4 XML 도구/사고 템플릿(`<|im_start|>tool`, `<function=...><parameter=...>`, `--no-reasoning-preserve`), `stream_options.include_usage`를 포함한 실시간 SSE `delta.reasoning_content` / `delta.content` / `delta.tool_calls` 분리, 쉼표 다중 `--alias`, `/slots`·로그 포맷, `harness_ui.py` `ferrum` 프로세스 모니터링(Windows PDH 및 Linux `/proc`)을 지원합니다.
   - **`O(1)` 64K QSA 라이트닝 인덱서, 통합 페이징 KV & GPU Top-K(`ferrum 0.4.0`, `v3.16.0`)**: 실제 통합 페이징 KV 풀(`-kvu`, 256토큰 페이지 + 34바이트 `Q8_0` 블록 + 유휴 슬롯 꼬리 페이지 LRU 퇴거로 약 `792 MiB` VRAM과 `1.58 GiB` 미사용 호스트 RAM을 회수해 추가 MoE 레이어를 VRAM에 적재), 10개 트렁크 어텐션 레이어 및 `blk.40` MTP 전체에 적용된 정확한 GPU QSA 라이트닝 인덱서(`kpool=4`, `top_k=2048`로 64K 장문에서도 평탄한 `O(1)` 어텐션 유지), `8:1` GQA 공유 KV 더블버퍼 LDS Split-K Flash-Attention(디코드 `split_k=16` / 프리필 `split_k=4` + `q4_gemm_bf16_b8`), `temp > 0`에서 `3 MB` 로짓 복사 대신 `480 B`만 매핑 전달하는 단일 동기화 GPU 정확 Top-K(`K <= 64`), 멀티스레드 병렬 프리필 임베딩/PLE 역양자화, 정확한 Qwen4 `tiktoken` BPE 프리토크나이저(`<function`, `<parameter`, `_exec`, 단일 숫자 `\p{N}`, UTF-16 서로게이트 쌍)를 지원합니다.
   - **Meta Muse Glimmer (`muse-glimmer` / `Muse-Glimmer-1.0` & `Muse-Glimmer-1.5-30B`) 전용 최적화(`ferrum 0.5.1`, `v3.18.0`)**:
     - **추론 백엔드(`ferrum`)**: `muse-glimmer` GGUF 아키텍처 네이티브 지원(`16:1` / `32:2` GQA, `head_dim = 128`, `rope_theta = 500,000`, 최대 1M 컨텍스트), **링버퍼 슬라이딩 윈도우 어텐션(Ring-Buffer SWA) KV 캐시**(52층 중 39개 SWA 레이어에 `W = 2048`, `ring_cap = min(2W, n_ctx) = 4096` 원형 버퍼를 적용해 64K~1M 장문 KV 메모리를 약 70~75% 절감하고 SWA 디코드 연산량을 $O(1)$ 2,048 토큰으로 고정하면서 멀티턴 LCP 되감기 시 최대 `2,048` 토큰까지 덮어쓰기 오염 완벽 방지), SWA 레이어 선택적 인터리브 **NORM RoPE** + 전역 풀 어텐션 레이어 **NoPE**, QK-Norm(`attn_q_norm`/`attn_k_norm`), 이중 포스트 정규화(`attn_post_norm`/`ffn_post_norm`), 퓨전 `ffn_gate_up` SwiGLU, 채널 분리 추론(`<|start|>assistant to=self<|message|>...<|eom|>`) 및 ATEM(`<atem:tools>` / `<atem:function_calls>`) 네이티브 채팅 템플릿·실시간 `ChatSseSplitter`, `<|eom|>`(채널 경계, 절대 생성 중단 금지) vs `<|eot|>`(턴 종료) 정지 토큰 분리, 예산 도달 시 `<|eom|><|start|>assistant `를 주입하는 KV-불변 `ThinkingGuard`, 4단계 추론 강도(`low`/`medium`/`high`/`xhigh`) `/props` 광고를 지원합니다.
@@ -94,12 +89,12 @@
   - 매 에이전트 작업과 LLM 호출을 마스킹된 append-only 형식으로 `<metrics_dir>/agent_runs.jsonl`, 엑셀/스프레드시트용 `agent_runs.csv`, 저수준 `llm_calls.jsonl`(프리필/생성 `t/s`, TTFT, KV hit %, LCP 유사도, MTP draft 수락률·평균 길이, VRAM/GPU/CPU/RAM/전력 스냅샷), 집계 파일 `model_comparison.json`에 저장합니다(`metrics.enabled`, `metrics.dir`, `metrics.export_csv`, `metrics.log_llm_calls`).
   - 모델×양자화별 완료율·보상·스텝 중앙값·도구 1회 성공률·게이트 반려/비평가 수정·사고 토큰 비율·완료당 토큰 수·생성 속도(`p50`/`p95`/`max`)·컨텍스트 깊이별 속도 변화(`<8k`~`64k+`)·피크 VRAM·`tok/W`·동일 과제(`task_hash`) 1:1 비교를 자동 집계합니다.
   - `python harness.py --report [--output-format json]`으로 비교 리포트를 출력하고, GUI `Analytics` 탭·TUI `[3] Statistics` 탭(`b` 키로 갱신)에서도 바로 확인할 수 있습니다.
-  - `llama-server` `-np 2+` 환경에서 슬롯별(`S0`/`S1`) 상태 표시 및 동시 생성 총 처리량(`t/s`) 합산을 지원합니다.
-- **통합 `llama.cpp` 대시보드 · GUI · TUI (v3.8.0)**:
-  - 외부 의존성 0개(`harness_ui.py`, `--gui`/`--tui`/`--dash`/`--once`/`qwen-harness-ui` 실행 시에만 지연 로드). 기존 `llama-dash` 실시간 서버·하드웨어 모니터링과 하네스 에이전트 스튜디오를 하나로 통합했습니다.
-  - **무서브프로세스 텔레메트리(`LlamaTelemetry`)**: `/slots`·`/props`·`/v1/models` keep-alive 소켓 클라이언트, `server.err.log` 증분 tail(프롬프트/생성 `t/s`, MTP draft 수락률·mean len, 그래프 재사용/realloc, 최근 완료 작업 이력), Windows PDH(`ctypes`) / Linux `/proc`·`/sys/class/drm` 하드웨어 수집(GPU 엔진·VRAM·CPU 전체/코어별·RAM/커밋·`llama` PID/WS/Private·디스크/네트워크 IO·선택적 `sensors.json`), 240샘플 링 버퍼 및 `now`/`avg`/`p50`/`p95`/`max` 통계.
-  - **4탭 ANSI TUI (`--tui` / `--dash [--interval S] [--log PATH] [--pid-file PATH]`, `--once [--width W --height H]`)**: `curses` 없는 크로스플랫폼 UI, `color`/`mono` 테마(`v`), CJK 정렬 박스, 2배 해상도 반블록 면적 그래프·스파크라인·접기 지원 스트림, **비동기 추론 서버 제어(`v3.15.0`)** — **`o`** 키로 서버 켜기/끄기(실행 중 강제 종료는 **`Shift+O`**), **`f`** 키로 `ferrum` ↔ `llama.cpp` 엔진 전환(`backend.provider` 저장, 포트·실행 파일 검증 후 안전 종료, `backend.model_path`/`start_cmd`/`stop_cmd` 지원). **`[1] Live Dash`**(스트림·에이전트·슬롯/KV·최근 LLM/MTP·Throughput/KV/MTP/GPU/CPU/코어/RAM/IO), **`[2] Workspace`**(단독 작업 실행·`/` 장기기억 검색), **`[3] Statistics`**(대형 추론·MTP·KV 그래프, 최근 LLM 작업 표, 도구별 호출/오류 수평 막대, RL 보상 추세, UCB1/RSI, `--doctor`, `/evolve`), **`[4] Settings`**(그룹별 즉시 반영·`.bak` 백업).
-  - **4탭 SVG 그래프 Web GUI (`--gui [--ui-port PORT] [--no-open]`)**: `127.0.0.1` 전용 `ThreadingHTTPServer`, `#token=` + `X-Harness-Token` 인증, SSE 실시간 갱신, 서버 `ON/OFF`·`Engine` 전환 버튼, 일시정지/주기/그래프 초기화 버튼, RSS 표시, CDN 없는 인라인 SVG 차트(생성·프리필 `t/s`, KV hit·MTP 수락률, GPU·VRAM, CPU·RAM·코어 그리드, 72%/88% 기준선 포함 컨텍스트 궤적, 도구별 분포, RL reward/$Q$ 추세).
+  - `ferrum serve -np 2+` 환경에서 슬롯별(`S0`/`S1`) 상태 표시 및 동시 생성 총 처리량(`t/s`) 합산을 지원합니다.
+- **통합 Ferrum 대시보드 · GUI · TUI**:
+  - 외부 의존성 0개(`harness_ui.py`, `--gui`/`--tui`/`--dash`/`--once`/`ferrum-ui` 실행 시에만 지연 로드). 실시간 Ferrum 서버·하드웨어 모니터링과 하네스 에이전트 스튜디오를 하나로 통합했습니다.
+  - **무서브프로세스 텔레메트리(`FerrumTelemetry`)**: `/slots`·`/props`·`/v1/models` keep-alive 소켓 클라이언트, `server.err.log` 증분 tail(프롬프트/생성 `t/s`, MTP draft 수락률·mean len, 그래프 재사용/realloc, 최근 완료 작업 이력), Windows PDH(`ctypes`) / Linux `/proc`·`/sys/class/drm` 하드웨어 수집(GPU 엔진·VRAM·CPU 전체/코어별·RAM/커밋·`ferrum` PID/WS/Private·디스크/네트워크 IO·선택적 `sensors.json`), 240샘플 링 버퍼 및 `now`/`avg`/`p50`/`p95`/`max` 통계.
+  - **4탭 ANSI TUI (`--tui` / `--dash [--interval S] [--log PATH] [--pid-file PATH]`, `--once [--width W --height H]`)**: `curses` 없는 크로스플랫폼 UI, `color`/`mono` 테마(`v`), CJK 정렬 박스, 2배 해상도 반블록 면적 그래프·스파크라인·접기 지원 스트림, **비동기 `ferrum serve` 제어** — **`o`** 키로 서버 켜기/끄기(실행 중 강제 종료는 **`Shift+O`**, `backend.model_path`/`start_cmd`/`stop_cmd` 지원). **`[1] Live Dash`**(스트림·에이전트·슬롯/KV·최근 LLM/MTP·Throughput/KV/MTP/GPU/CPU/코어/RAM/IO), **`[2] Workspace`**(단독 작업 실행·`/` 장기기억 검색), **`[3] Statistics`**(대형 추론·MTP·KV 그래프, 최근 LLM 작업 표, 도구별 호출/오류 수평 막대, RL 보상 추세, UCB1/RSI, `--doctor`, `/evolve`), **`[4] Settings`**(그룹별 즉시 반영·`.bak` 백업).
+  - **4탭 SVG 그래프 Web GUI (`--gui [--ui-port PORT] [--no-open]`)**: `127.0.0.1` 전용 `ThreadingHTTPServer`, `#token=` + `X-Harness-Token` 인증, SSE 실시간 갱신, 서버 `ON/OFF` 버튼, 일시정지/주기/그래프 초기화 버튼, RSS 표시, CDN 없는 인라인 SVG 차트(생성·프리필 `t/s`, KV hit·MTP 수락률, GPU·VRAM, CPU·RAM·코어 그리드, 72%/88% 기준선 포함 컨텍스트 궤적, 도구별 분포, RL reward/$Q$ 추세).
 - **작업 중 업데이트 무중단 재개(`checkpoint_schema: 2`)**: 매 도구 실행·품질 게이트 반려·`critic` 지적 시마다 마스킹된 전체 대화 `messages`, `read_records`, `seen_calls`, 재시도 횟수, 토큰 보정치를 원자적으로 저장합니다. 도구 호출 도중 재시작돼도 미응답 `tool_calls`를 자동 복구하며, 완료된 체크포인트는 재실행하지 않고 구형 체크포인트도 요약 재개로 호환됩니다.
 - **최소 도구 노출**: SSH 원격 도구와 A2A 도구는 설정했을 때만 모델 스키마에 포함되어 작은 모델의 토큰 낭비를 줄입니다.
 - **MCP / A2A 지원**: HTTP+SSE 및 stdio MCP 클라이언트, A2A 클라이언트 및 선택 실행 A2A 서버(`ThreadingHTTPServer`, Bearer 상수 시간 인증, 태스크별 체크포인트 격리).
@@ -126,14 +121,14 @@ ferrum agent -m /path/to/model.gguf "실패하는 테스트를 찾아 수정해�
 ferrum tui
 ```
 
-### 1. `llama-server` 실행
+### 1. `ferrum serve` 실행
 
 ```bash
 # Linux / macOS
-./examples/start-llama-server.sh /path/to/Qwen3.5-35B-A3B.gguf
+./examples/start-ferrum-server.sh /path/to/Qwen4-35B-A3B.gguf
 
 # Windows PowerShell
-.\examples\start-llama-server.ps1 -ModelPath C:\models\Qwen3.5-35B-A3B.gguf
+.\examples\start-ferrum-server.ps1 -ModelPath C:\models\Qwen4-35B-A3B.gguf
 ```
 
 ### 2. 실행
@@ -142,7 +137,7 @@ ferrum tui
 # 연결·모델·n_ctx·쉘·MCP 진단
 python harness.py --doctor
 
-# 선택: ~/.qwen-harness/config.json 생성
+# 선택: ~/.ferrum-harness/config.json 생성 (또는 ferrum agent --init)
 python harness.py --init
 
 # 현재 디렉터리에서 단일 작업 수행
@@ -156,7 +151,7 @@ python harness.py --gui
 python harness.py --tui   # 또는 --dash
 python harness.py --once  # 일반 텍스트 스냅샷 1프레임 출력
 # 또는 pip install . 후:
-qwen-harness-ui
+ferrum-ui
 
 # 빠른 모드 (게이트·critic 생략)
 python harness.py --mode fast "src/main.py 구조 요약해줘"
@@ -167,7 +162,7 @@ pip install .
 
 ## 설정 파일
 
-탐색 순서: `--config <경로>` → `./qwen-harness.json` → `~/.qwen-harness/config.json` → 스크립트 폴더 `qwen-harness.json` → 내장 기본값.
+탐색 순서: `--config <경로>` → `./ferrum-harness.json`(폴백 `./qwen-harness.json`) → `~/.ferrum-harness/config.json`(폴백 `~/.qwen-harness/config.json`) → 스크립트 폴더 `ferrum-harness.json` → 내장 기본값.
 
 - 최소 예제: [config.example.json](config.example.json)
 - 전체 옵션 예제(원격 SSH, 읽기 별칭, MCP, A2A, 무거운 명령 래퍼): [examples/config.full.json](examples/config.full.json)
@@ -187,7 +182,7 @@ pip install .
 python -m unittest discover -s tests -v
 ```
 
-모의 `llama-server` 종단 간 실행, 실제 stdio MCP 연동, A2A 인증/오류 처리, 토큰 예산 자동 스케일링·히스테리시스 마스킹, 체크포인트 게이트 보존, 표준 라이브러리 전용 여부 및 개인정보·내부 정보 미포함 감사를 포함합니다.
+모의 Ferrum 서버 종단 간 실행, 실제 stdio MCP 연동, A2A 인증/오류 처리, 토큰 예산 자동 스케일링·히스테리시스 마스킹, 체크포인트 게이트 보존, `llama.cpp` 의존성 폐기 검증, 표준 라이브러리 전용 여부 및 개인정보·내부 정보 미포함 감사를 포함합니다.
 
 ## 라이선스
 

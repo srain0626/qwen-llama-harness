@@ -1,6 +1,6 @@
 {
   "api_base": "http://127.0.0.1:8080/v1",
-  "api_key_env": "LLAMA_API_KEY",
+  "api_key_env": "FERRUM_API_KEY",
   "model": "auto",
   "write_root": ".",
   "max_steps": 0,
@@ -116,7 +116,7 @@
     "max_obs_chars": 8000
   },
   "backend": {
-    "provider": "llama.cpp",
+    "provider": "ferrum",
     "api_base": "",
     "protocol": "openai-chat",
     "module_path": "",

@@ -497,7 +497,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<json::Val, String> {
         {
             atomic_write_str(
                 &bin_dir.join("ferrum-agent.cmd"),
-                "@echo off\r\n\"%~dp0ferrum.exe\" agent -c \"%~dp0..\\qwen-harness.json\" %*\r\n",
+                "@echo off\r\n\"%~dp0ferrum.exe\" agent -c \"%~dp0..\\ferrum-harness.json\" %*\r\n",
             )?;
             atomic_write_str(
                 &bin_dir.join("ferrum-sh.cmd"),
@@ -505,7 +505,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<json::Val, String> {
             )?;
             atomic_write_str(
                 &bin_dir.join("ferrum-tui.cmd"),
-                "@echo off\r\n\"%~dp0ferrum.exe\" tui -c \"%~dp0..\\qwen-harness.json\" %*\r\n",
+                "@echo off\r\n\"%~dp0ferrum.exe\" tui -c \"%~dp0..\\ferrum-harness.json\" %*\r\n",
             )?;
             installed_files.extend([
                 "bin/ferrum-agent.cmd".to_string(),
@@ -516,9 +516,9 @@ pub fn execute_install(opts: &InstallOptions) -> Result<json::Val, String> {
         #[cfg(not(windows))]
         {
             for (name, sub) in [
-                ("ferrum-agent", "agent -c \"$ROOT/qwen-harness.json\""),
+                ("ferrum-agent", "agent -c \"$ROOT/ferrum-harness.json\""),
                 ("ferrum-sh", "sh"),
-                ("ferrum-tui", "tui -c \"$ROOT/qwen-harness.json\""),
+                ("ferrum-tui", "tui -c \"$ROOT/ferrum-harness.json\""),
             ] {
                 let sp = bin_dir.join(name);
                 let body = format!(
@@ -542,7 +542,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<json::Val, String> {
         );
         hcfg.insert("backend".to_string(), json::Val::Obj(backend_obj));
         hcfg.insert("model".to_string(), json::Val::Str("auto".to_string()));
-        hcfg.insert("state_dir".to_string(), json::Val::Str(".qwen-harness".to_string()));
+        hcfg.insert("state_dir".to_string(), json::Val::Str(".ferrum-harness".to_string()));
         hcfg.insert("default_shell".to_string(), json::Val::Str("lsh".to_string()));
         hcfg.insert("think".to_string(), json::Val::Str("auto".to_string()));
         hcfg.insert("allow_all_commands".to_string(), json::Val::Bool(true));
@@ -551,8 +551,8 @@ pub fn execute_install(opts: &InstallOptions) -> Result<json::Val, String> {
             json::parse(r#"{"mode":"strict","evidence_fields":true,"critic_rounds":1,"adversarial_probe":true,"gate_retries":6,"reflect_every":10}"#).unwrap(),
         );
         hcfg.insert("rl".to_string(), json::parse(r#"{"enabled":true}"#).unwrap());
-        atomic_write_str(&install_dir.join("qwen-harness.json"), &json::Val::Obj(hcfg).to_json())?;
-        installed_files.push("qwen-harness.json".to_string());
+        atomic_write_str(&install_dir.join("ferrum-harness.json"), &json::Val::Obj(hcfg).to_json())?;
+        installed_files.push("ferrum-harness.json".to_string());
 
         let agents_md = install_dir.join("AGENTS.md");
         if !agents_md.exists() {
@@ -565,6 +565,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<json::Val, String> {
     } else {
         // Switching an existing dir from `full` -> `backend`: remove harness shims cleanly.
         for rm in [
+            "ferrum-harness.json",
             "qwen-harness.json",
             "bin/ferrum-agent.cmd",
             "bin/ferrum-sh.cmd",
@@ -806,6 +807,7 @@ mod tests {
         let sc_be = json::parse(&fs::read_to_string(dir_be.join("ferrum-server.json")).unwrap()).unwrap();
         assert_eq!(sc_be.get("no_agent").unwrap().as_bool().unwrap(), true);
         assert_eq!(sc_be.get("port").unwrap().as_usize().unwrap(), 18481);
+        assert!(!dir_be.join("ferrum-harness.json").exists());
         assert!(!dir_be.join("qwen-harness.json").exists());
         assert!(!dir_be.join("bin/ferrum-agent.cmd").exists() && !dir_be.join("bin/ferrum-agent").exists());
 
@@ -835,10 +837,10 @@ mod tests {
         let sc_f = json::parse(&fs::read_to_string(dir_full.join("ferrum-server.json")).unwrap()).unwrap();
         assert_eq!(sc_f.get("no_agent").unwrap().as_bool().unwrap(), false);
         assert_eq!(sc_f.get("parallel").unwrap().as_usize().unwrap(), 2);
-        let hc_f = json::parse(&fs::read_to_string(dir_full.join("qwen-harness.json")).unwrap()).unwrap();
+        let hc_f = json::parse(&fs::read_to_string(dir_full.join("ferrum-harness.json")).unwrap()).unwrap();
         assert_eq!(hc_f.get("api_base").unwrap().as_str().unwrap(), "http://127.0.0.1:18482/v1");
         assert_eq!(hc_f.get("api_key_file").unwrap().as_str().unwrap(), "api-key.txt");
-        assert!(hc_f.get("write_root").is_none(), "global qwen-harness.json must not pin write_root to install_dir");
+        assert!(hc_f.get("write_root").is_none(), "global ferrum-harness.json must not pin write_root to install_dir");
         assert!(dir_full.join("MEMORY.md").is_file());
         if cfg!(windows) {
             assert!(dir_full.join("bin/ferrum-agent.cmd").is_file());
@@ -851,7 +853,7 @@ mod tests {
         }
 
         execute_uninstall(&dir_full, false, true).unwrap();
-        assert!(!dir_full.join("qwen-harness.json").exists());
+        assert!(!dir_full.join("ferrum-harness.json").exists());
         assert!(dir_full.join("MEMORY.md").is_file());
         let _ = fs::remove_dir_all(&base);
     }

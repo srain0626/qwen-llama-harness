@@ -1,4 +1,4 @@
-//! Multi-threaded `llama.cpp`-compatible HTTP/1.1 + SSE inference server.
+//! Multi-threaded OpenAI-compatible HTTP/1.1 + SSE inference server for Ferrum.
 //! Endpoints: `/health`, `/v1/models`, `/props`, `/slots`, `/metrics`,
 //! `/tokenize`, `/detokenize`, `/v1/completions`, `/v1/chat/completions`.
 //!
@@ -571,16 +571,25 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             ("GET", "/metrics") => {
                 let busy = state.kv_pool.lock().unwrap().slots.iter().filter(|s| s.busy).count();
                 let body = format!(
-                    "# TYPE llamacpp:prompt_tokens_total counter\n\
-                     llamacpp:prompt_tokens_total {}\n\
-                     # TYPE llamacpp:tokens_predicted_total counter\n\
-                     llamacpp:tokens_predicted_total {}\n\
-                     # TYPE llamacpp:requests_processing gauge\n\
-                     llamacpp:requests_processing {}\n\
+                    "# TYPE ferrum:prompt_tokens_total counter\n\
+                     ferrum:prompt_tokens_total {}\n\
+                     # TYPE ferrum:tokens_predicted_total counter\n\
+                     ferrum:tokens_predicted_total {}\n\
+                     # TYPE ferrum:requests_processing gauge\n\
+                     ferrum:requests_processing {}\n\
+                     # TYPE ferrum_prompt_tokens_total counter\n\
+                     ferrum_prompt_tokens_total {}\n\
+                     # TYPE ferrum_tokens_predicted_total counter\n\
+                     ferrum_tokens_predicted_total {}\n\
+                     # TYPE ferrum_requests_processing gauge\n\
+                     ferrum_requests_processing {}\n\
                      # TYPE ferrum_requests_total counter\n\
                      ferrum_requests_total {}\n\
                      # TYPE ferrum_prefix_cache_hits_total counter\n\
                      ferrum_prefix_cache_hits_total {}\n",
+                    state.total_prompt_tokens.load(Ordering::Relaxed),
+                    state.total_gen_tokens.load(Ordering::Relaxed),
+                    busy,
                     state.total_prompt_tokens.load(Ordering::Relaxed),
                     state.total_gen_tokens.load(Ordering::Relaxed),
                     busy,
@@ -597,7 +606,11 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                     .clone()
                     .or_else(|| {
                         let base = state.agent_cfg_dir.clone().unwrap_or_else(|| std::path::PathBuf::from("."));
-                        let txt = std::fs::read_to_string(base.join(".qwen-harness").join("status.json")).ok()?;
+                        let p_new = base.join(".ferrum-harness").join("status.json");
+                        let p_old = base.join(".qwen-harness").join("status.json");
+                        let txt = std::fs::read_to_string(&p_new)
+                            .or_else(|_| std::fs::read_to_string(&p_old))
+                            .ok()?;
                         json::parse(&txt).ok()
                     })
                     .unwrap_or_else(|| {
@@ -618,7 +631,10 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                     continue;
                 }
                 let ws = v.get("workspace").and_then(|x| x.as_str());
-                let cfg_dir_hint = state.agent_cfg_dir.as_ref().map(|p| p.join("qwen-harness.json"));
+                let cfg_dir_hint = state.agent_cfg_dir.as_ref().map(|p| {
+                    let nf = p.join("ferrum-harness.json");
+                    if nf.is_file() { nf } else { p.join("qwen-harness.json") }
+                });
                 let (mut cfg, cfg_dir) = crate::agent::load_agent_config(
                     cfg_dir_hint.as_deref().and_then(|p| p.to_str()),
                     ws,
@@ -1220,7 +1236,7 @@ fn generate_for_prompt(
         })
     })();
 
-    // Print timing lines BEFORE `slot release` (matching llama-server ordering) and finalize `SlotLive`.
+    // Print timing lines BEFORE `slot release` so log tailers see final stats first, and finalize `SlotLive`.
     let n_past_final = slot.n_past;
     let ck_final = slot.checkpoint_positions();
     let n_ctx_final = slot.n_ctx;

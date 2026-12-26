@@ -1,6 +1,6 @@
 //! `ferrum agent` — ultra-lightweight zero-external-crate pure-Rust agent harness.
 //!
-//! Implements the full Qwen4 / llama.cpp / Ferrum agent loop in pure Rust `std`:
+//! Implements the unified Ferrum autonomous agent loop in pure Rust `std`:
 //!   - Structured ledger (`todo` + `note`: plan / hypothesis / evidence / verify / reflect / decision)
 //!   - KV-safe adaptive `ThinkRouter` (`auto` / `off` / `low` / `med` / `high` / `xhigh` + directives)
 //!   - 2-stage context management (Stage 1 hysteresis observation masking + Stage 2 compaction)
@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "3.18.1";
+pub const HARNESS_RS_VERSION: &str = "0.7.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -437,7 +437,7 @@ pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) ->
     let mut n_ctx = 0usize;
     let mut total_slots = 1usize;
     let mut provider = if configured_provider.is_empty() {
-        "llama.cpp".to_string()
+        "ferrum".to_string()
     } else {
         configured_provider.to_string()
     };
@@ -537,7 +537,7 @@ pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) ->
         supports_reasoning_effort = true;
         kv_prefix_mutates_on_effort = true;
         if reasoning_effort_levels.is_empty()
-            || (!reasoning_effort_levels.iter().any(|l| l == "medium") && provider == "llama.cpp")
+            || (!reasoning_effort_levels.iter().any(|l| l == "medium") && provider == "ferrum")
         {
             reasoning_effort_levels = vec![
                 "low".to_string(),
@@ -814,8 +814,8 @@ impl AgentSession {
         let state_dir = if sd_exp.is_absolute() { sd_exp } else { write_root.join(sd_exp) };
         let _ = fs::create_dir_all(&state_dir);
 
-        let live_path = std::env::var("QWEN_HARNESS_LIVE")
-            .or_else(|_| std::env::var("LLAMA_DASH_LIVE"))
+        let live_path = std::env::var("FERRUM_LIVE_FILE")
+            .or_else(|_| std::env::var("QWEN_HARNESS_LIVE"))
             .ok()
             .filter(|s| !s.is_empty())
             .map(|s| expand_tilde(&s))
@@ -4854,7 +4854,7 @@ fn call_chat_completion(
     payload.insert("max_tokens".to_string(), jnum(max_tokens as f64));
     payload.insert("temperature".to_string(), jnum(temp));
     payload.insert("top_p".to_string(), jnum(top_p));
-    if probe.provider == "ferrum" || probe.provider == "llama.cpp" {
+    if probe.provider == "ferrum" {
         payload.insert("top_k".to_string(), jnum(top_k as f64));
         let mut ct_kw = BTreeMap::new();
         ct_kw.insert("enable_thinking".to_string(), jbool(enable_thinking));
@@ -5175,7 +5175,7 @@ pub fn resolve_api_key(cfg: &json::Val, cfg_dir: &Path) -> String {
     if !k.is_empty() {
         return k;
     }
-    std::env::var("LLAMA_API_KEY")
+    std::env::var("FERRUM_API_KEY")
         .or_else(|_| std::env::var("QWEN_API_KEY"))
         .unwrap_or_default()
         .trim()
@@ -5197,7 +5197,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
         .get("backend")
         .and_then(|b| b.get("provider"))
         .and_then(|v| v.as_str())
-        .unwrap_or("llama.cpp")
+        .unwrap_or("ferrum")
         .to_string();
     let api_key = resolve_api_key(&h.cfg, &h.cfg_dir);
     let mut probe = if let Some(ref st) = h.inprocess_server {
@@ -6401,8 +6401,9 @@ pub fn default_agent_config() -> json::Val {
     json::parse(
         r#"{
   "api_base": "http://127.0.0.1:8080/v1",
-  "api_key_env": "LLAMA_API_KEY",
+  "api_key_env": "FERRUM_API_KEY",
   "api_key_file": "",
+  "backend": { "provider": "ferrum" },
   "model": "auto",
   "write_root": ".",
   "read_roots": {},
@@ -6454,9 +6455,12 @@ pub fn load_agent_config(explicit_path: Option<&str>, workspace: Option<&str>) -
         }
     }
     if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
+        candidates.push(expand_tilde(ws).join("ferrum-harness.json"));
         candidates.push(expand_tilde(ws).join("qwen-harness.json"));
     }
+    candidates.push(PathBuf::from("ferrum-harness.json"));
     candidates.push(PathBuf::from("qwen-harness.json"));
+    candidates.push(expand_tilde("~/.ferrum-harness/config.json"));
     candidates.push(expand_tilde("~/.qwen-harness/config.json"));
 
     let mut file_had_write_root = false;
@@ -6510,7 +6514,7 @@ pub fn load_agent_config(explicit_path: Option<&str>, workspace: Option<&str>) -
 fn cmd_init(dir: Option<&str>) -> i32 {
     let target = dir.map(expand_tilde).unwrap_or_else(|| PathBuf::from("."));
     let _ = fs::create_dir_all(&target);
-    let cfg_p = target.join("qwen-harness.json");
+    let cfg_p = target.join("ferrum-harness.json");
     if !cfg_p.exists() {
         let _ = atomic_write_str(&cfg_p, &default_agent_config().to_json());
     }
@@ -6541,7 +6545,7 @@ fn cmd_doctor(cfg: &json::Val, cfg_dir: &Path) -> i32 {
         .get("backend")
         .and_then(|b| b.get("provider"))
         .and_then(|v| v.as_str())
-        .unwrap_or("llama.cpp");
+        .unwrap_or("ferrum");
     let key = resolve_api_key(cfg, cfg_dir);
     let probe = probe_backend(api_url, &key, prov);
     let mut sess = AgentSession::new(cfg.clone(), cfg_dir.to_path_buf());
@@ -7006,17 +7010,17 @@ pub fn print_agent_help() {
          Usage:\n\
            ferrum agent \"<task>\" [options]\n\
            ferrum agent -m <model.gguf> \"<task>\" [backend options]   (zero-HTTP in-process fusion!)\n\
-           ferrum agent --doctor [-c qwen-harness.json]\n\
+           ferrum agent --doctor [-c ferrum-harness.json]\n\
            ferrum agent --init [DIR]\n\
-           ferrum agent --chat [-c qwen-harness.json]\n\
-           ferrum agent --evolve [-c qwen-harness.json]\n\
-           ferrum agent --report [--json] [-c qwen-harness.json]\n\
+           ferrum agent --chat [-c ferrum-harness.json]\n\
+           ferrum agent --evolve [-c ferrum-harness.json]\n\
+           ferrum agent --report [--json] [-c ferrum-harness.json]\n\
            ferrum agent --export-dataset <DIR> [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.55]\n\
-           ferrum agent --a2a-server <PORT> [-c qwen-harness.json]\n\
+           ferrum agent --a2a-server <PORT> [-c ferrum-harness.json]\n\
            ferrum agent --task-stdin [--json-out FILE | --json]\n\
          \n\
          Options:\n\
-           -c, --config PATH       Path to qwen-harness.json\n\
+           -c, --config PATH       Path to ferrum-harness.json\n\
            -w, --workspace DIR     Override workspace write_root\n\
            -m, --model-path PATH   Load GGUF model directly in-process (zero HTTP overhead)\n\
            --api-base URL          Override inference server URL (default: http://127.0.0.1:8080/v1)\n\

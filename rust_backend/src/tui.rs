@@ -1,6 +1,6 @@
 //! Built-in zero-dependency pure-Rust TUI & live monitoring dashboard (`ferrum tui` / `ferrum dash`).
 //!
-//! Polls `ferrum serve` / `llama-server` (`/props`, `/slots`) and the local agent harness
+//! Polls `ferrum serve` (`/props`, `/slots`) and the local agent harness
 //! (`status.json`, `live-output.txt`) with sparklines, slot KV bars, MTP acceptance, and
 //! active ledger state — zero Python or external terminal crate required.
 
@@ -273,7 +273,7 @@ pub fn print_tui_help() {
            ferrum tui [options]\n\
          \n\
          Options:\n\
-           -c, --config PATH     Load api_base/api_key_file/state_dir from qwen-harness.json\n\
+           -c, --config PATH     Load api_base/api_key_file/state_dir from ferrum-harness.json\n\
            --api-base URL        Inference server URL (default: http://127.0.0.1:8080/v1)\n\
            --status-file PATH    Agent harness status.json path\n\
            --live-file PATH      Agent harness live-output.txt path\n\

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""harness_ui: Unified ultra-lightweight stdlib-only Dashboard, GUI & TUI for qwen-llama-harness.
+"""harness_ui: Unified ultra-lightweight stdlib-only Dashboard, GUI & TUI for Ferrum.
 
 Zero external dependencies (Python 3.10+ standard library only).
-Unifies llama.cpp live telemetry (formerly llama-dash) and the standalone
-qwen-llama-harness Agent Studio into a single module:
-  - LlamaTelemetry: zero-subprocess Windows PDH / Linux /proc hardware monitor,
+Unifies live inference telemetry and the standalone Ferrum Agent Studio
+into a single module:
+  - FerrumTelemetry: zero-subprocess Windows PDH / Linux /proc hardware monitor,
     persistent keep-alive socket client for /slots, /props, /v1/models,
     incremental server.err.log tail (timing, MTP draft acceptance, graph reuse,
     recent task history), optional sensors.json, and 240-sample ring buffers.
@@ -94,7 +94,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("dashboard.interval_s", "Dash Poll Interval (s)", "float", (0.2, 10.0), "Dashboard"),
     ("dashboard.vram_gb", "GPU Total VRAM (GiB)", "float", (1.0, 512.0), "Dashboard"),
     ("dashboard.theme", "TUI Theme", "enum", ("color", "mono"), "Dashboard"),
-    ("dashboard.log_file", "llama-server Log Path", "str", None, "Dashboard"),
+    ("dashboard.log_file", "Ferrum Server Log Path", "str", None, "Dashboard"),
     ("dashboard.sensors_file", "Sensors JSON Path", "str", None, "Dashboard"),
     ("metrics.enabled", "Record Benchmark Metrics", "bool", None, "Metrics"),
     ("metrics.export_csv", "Export agent_runs.csv", "bool", None, "Metrics"),
@@ -107,7 +107,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
     ("finetune.collect_dpo", "Collect DPO Pairs", "bool", None, "Dataset & Backend"),
     ("finetune.dir", "Fine-Tuning Dataset Dir", "str", None, "Dataset & Backend"),
     ("harness_runtime", "Agent Harness Runtime", "enum", ("auto", "rust", "python"), "Dataset & Backend"),
-    ("backend.provider", "Inference Backend", "enum", ("llama.cpp", "ferrum", "openai-compat", "custom"), "Dataset & Backend"),
+    ("backend.provider", "Inference Backend", "enum", ("ferrum", "openai-compat", "custom"), "Dataset & Backend"),
     ("backend.ferrum_backend", "Ferrum GPU Backend", "enum", ("auto", "cuda", "rocm", "vulkan", "cpu"), "Dataset & Backend"),
     ("backend.spec_type", "Speculative Mode", "enum", ("auto", "draft-mtp", "draft-dflash", "draft-dflash2", "ngram", "none"), "Dataset & Backend"),
     ("backend.model_path", "Server GGUF Model Path", "str", None, "Dataset & Backend"),
@@ -119,7 +119,7 @@ SETTINGS_SCHEMA: list[tuple[str, str, str, object, str]] = [
 _EVENT_HDR_RE = re.compile(r"^@@(think|cmd|result|say|peer|sys)(?:\s+(.*))?$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
-# llama-server log regexes
+# Ferrum server log regexes
 _RE_TG = re.compile(r"task\s+(\d+)\s*\|\s+n_gen =\s+(\d+),\s+tg =\s+([\d.]+) t/s,\s+tg_3s =\s+([\d.]+) t/s")
 _RE_PP = re.compile(r"task\s+(\d+)\s*\|\s+prompt eval time =\s+([\d.]+) ms /\s+(\d+) tokens \(.*?([\d.]+) tokens per second\)")
 _RE_EV = re.compile(r"task\s+(\d+)\s*\|\s+eval time =\s+([\d.]+) ms /\s+(\d+) tokens \(.*?([\d.]+) tokens per second\)")
@@ -386,8 +386,8 @@ def _remove_pidfile(path: str | None) -> None:
         pass
 
 
-# ---------- Persistent Socket Client for llama.cpp ----------
-class LlamaSocketClient:
+# ---------- Persistent Socket Client for Ferrum ----------
+class FerrumSocketClient:
     """Lightweight keep-alive HTTP/HTTPS socket client (avoids http.client overhead)."""
 
     def __init__(self, base_url: str, api_key: str = ""):
@@ -495,13 +495,13 @@ class LlamaSocketClient:
             self.buf = b""
 
 
-# ---------- Incremental llama-server Log Tail ----------
+# ---------- Incremental Ferrum Server Log Tail ----------
 def _discover_log_path(cfg: dict) -> str:
     dash_cfg = cfg.get("dashboard") if isinstance(cfg.get("dashboard"), dict) else {}
     explicit = str(dash_cfg.get("log_file") or "").strip()
     if explicit:
         return os.path.normpath(os.path.expanduser(explicit))
-    env_p = os.environ.get("LLAMA_LOG", "").strip()
+    env_p = os.environ.get("FERRUM_LOG", "").strip()
     if env_p:
         return os.path.normpath(os.path.expanduser(env_p))
     bases: list[str] = []
@@ -510,7 +510,7 @@ def _discover_log_path(cfg: dict) -> str:
             ab = os.path.abspath(str(cand_base))
             if ab not in bases:
                 bases.append(ab)
-    names = ("server.err.log", "llama-server.log", "llama.log")
+    names = ("server.err.log", "ferrum-server.log", "ferrum.log")
     for b in bases:
         for fn in names:
             p = os.path.join(b, fn)
@@ -521,14 +521,14 @@ def _discover_log_path(cfg: dict) -> str:
         if not parent or parent == b:
             continue
         for fn in names:
-            for match in sorted(glob.glob(os.path.join(parent, "*llama*", fn))):
+            for match in sorted(glob.glob(os.path.join(parent, "*ferrum*", fn))):
                 if os.path.isfile(match):
                     return match
     return ""
 
 
-class LlamaLogTail:
-    """Incremental tail parser for llama-server timing, MTP draft, and graph reuse logs."""
+class FerrumLogTail:
+    """Incremental tail parser for Ferrum server timing, MTP draft, and graph reuse logs."""
 
     def __init__(self, path: str = "", on_task_release=None):
         self.path = path
@@ -760,12 +760,12 @@ class SysInfo:
         self.ram_avail: float | None = None
         self.ram_load: float | None = None
         self.committed_pct: float | None = None
-        self.llama_pid: int | None = None
+        self.ferrum_pid: int | None = None
         self.proc_name: str = ""
-        self.llama_ws: float | None = None
-        self.llama_private: float | None = None
-        self.llama_cpu: float | None = None
-        self.llama_elapsed: float | None = None
+        self.ferrum_ws: float | None = None
+        self.ferrum_private: float | None = None
+        self.ferrum_cpu: float | None = None
+        self.ferrum_elapsed: float | None = None
         self.gpu_util: float | None = None
         self.vram_ded: float | None = None
         self.vram_shared: float | None = None
@@ -789,12 +789,12 @@ class SysInfo:
             "ram_avail": self.ram_avail,
             "ram_load": round(self.ram_load, 1) if self.ram_load is not None else None,
             "committed_pct": round(self.committed_pct, 1) if self.committed_pct is not None else None,
-            "llama_pid": self.llama_pid,
+            "ferrum_pid": self.ferrum_pid,
             "proc_name": self.proc_name,
-            "llama_ws": self.llama_ws,
-            "llama_private": self.llama_private,
-            "llama_cpu": round(self.llama_cpu, 1) if self.llama_cpu is not None else None,
-            "llama_elapsed": self.llama_elapsed,
+            "ferrum_ws": self.ferrum_ws,
+            "ferrum_private": self.ferrum_private,
+            "ferrum_cpu": round(self.ferrum_cpu, 1) if self.ferrum_cpu is not None else None,
+            "ferrum_elapsed": self.ferrum_elapsed,
             "gpu_util": round(self.gpu_util, 1) if self.gpu_util is not None else None,
             "vram_ded": self.vram_ded,
             "vram_shared": self.vram_shared,
@@ -884,16 +884,6 @@ class WindowsPdhSys:
             "ferrum_cpu": r"\Process(ferrum)\% Processor Time",
             "ferrum_pid": r"\Process(ferrum)\ID Process",
             "ferrum_elapsed": r"\Process(ferrum)\Elapsed Time",
-            "llama_ws": r"\Process(llama)\Working Set",
-            "llama_private": r"\Process(llama)\Private Bytes",
-            "llama_cpu": r"\Process(llama)\% Processor Time",
-            "llama_pid": r"\Process(llama)\ID Process",
-            "llama_elapsed": r"\Process(llama)\Elapsed Time",
-            "ls_ws": r"\Process(llama-server)\Working Set",
-            "ls_private": r"\Process(llama-server)\Private Bytes",
-            "ls_cpu": r"\Process(llama-server)\% Processor Time",
-            "ls_pid": r"\Process(llama-server)\ID Process",
-            "ls_elapsed": r"\Process(llama-server)\Elapsed Time",
             "disk_r": r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
             "disk_w": r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
         }
@@ -987,23 +977,21 @@ class WindowsPdhSys:
                 self._open(self.gpu_pid)
             self.pdh.PdhCollectQueryData(self.query)
             v = {k: self._value(h) for k, h in self.counters.items()}
-            prefix = "ferrum" if v.get("ferrum_pid") else ("llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "ferrum"))
-            pid = int(v[f"{prefix}_pid"]) if v.get(f"{prefix}_pid") else None
+            pid = int(v["ferrum_pid"]) if v.get("ferrum_pid") else None
             if pid != self.gpu_pid:
                 self._open(pid)
                 self.pdh.PdhCollectQueryData(self.query)
                 v = {k: self._value(h) for k, h in self.counters.items()}
-                prefix = "ferrum" if v.get("ferrum_pid") else ("llama" if v.get("llama_pid") else ("ls" if v.get("ls_pid") else "ferrum"))
             info.cpu_total = v.get("cpu_total")
             info.committed_pct = v.get("committed_pct")
-            info.llama_pid = pid
-            info.proc_name = "ferrum" if (pid and prefix == "ferrum") else ("llama" if pid else "")
-            info.llama_ws = v.get(f"{prefix}_ws")
-            info.llama_private = v.get(f"{prefix}_private")
+            info.ferrum_pid = pid
+            info.proc_name = "ferrum" if pid else ""
+            info.ferrum_ws = v.get("ferrum_ws")
+            info.ferrum_private = v.get("ferrum_private")
             ncpu = os.cpu_count() or 1
-            raw_lcpu = v.get(f"{prefix}_cpu")
-            info.llama_cpu = (raw_lcpu / ncpu) if raw_lcpu is not None else None
-            info.llama_elapsed = v.get(f"{prefix}_elapsed")
+            raw_lcpu = v.get("ferrum_cpu")
+            info.ferrum_cpu = (raw_lcpu / ncpu) if raw_lcpu is not None else None
+            info.ferrum_elapsed = v.get("ferrum_elapsed")
             info.disk_r = v.get("disk_r")
             info.disk_w = v.get("disk_w")
             self._ram(info)
@@ -1052,7 +1040,7 @@ class PosixProcSys:
         self.prev_disk: tuple[int, int] | None = None
         self.prev_t: float | None = None
         self._proc_scan_t = 0.0
-        self._llama_pid: int | None = None
+        self._ferrum_pid: int | None = None
         self._proc_name: str = ""
         self._prev_pid_ticks: tuple[int, float] | None = None
         self._clk_tck = float(os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
@@ -1074,13 +1062,13 @@ class PosixProcSys:
         total = sum(cur) - sum(prev)
         return 100.0 * (1.0 - idle / total) if total > 0 else None
 
-    def _find_llama_pid(self, now: float) -> int | None:
-        if self._llama_pid and os.path.isdir(f"/proc/{self._llama_pid}") and (now - self._proc_scan_t) < 10.0:
-            return self._llama_pid
-        if (now - self._proc_scan_t) < 10.0 and self._llama_pid is None and self._proc_scan_t > 0:
+    def _find_ferrum_pid(self, now: float) -> int | None:
+        if self._ferrum_pid and os.path.isdir(f"/proc/{self._ferrum_pid}") and (now - self._proc_scan_t) < 10.0:
+            return self._ferrum_pid
+        if (now - self._proc_scan_t) < 10.0 and self._ferrum_pid is None and self._proc_scan_t > 0:
             return None
         self._proc_scan_t = now
-        self._llama_pid = None
+        self._ferrum_pid = None
         try:
             for name in os.listdir("/proc"):
                 if not name.isdigit():
@@ -1088,31 +1076,31 @@ class PosixProcSys:
                 try:
                     with open(f"/proc/{name}/comm", encoding="utf-8", errors="ignore") as f:
                         comm = f.read().strip().lower()
-                    if comm in ("ferrum", "llama-server", "llama", "llama-cli"):
-                        self._llama_pid = int(name)
-                        self._proc_name = "ferrum" if comm == "ferrum" else "llama"
-                        return self._llama_pid
+                    if comm == "ferrum":
+                        self._ferrum_pid = int(name)
+                        self._proc_name = "ferrum"
+                        return self._ferrum_pid
                 except OSError:
                     continue
         except OSError:
             pass
         return None
 
-    def _poll_llama_proc(self, info: SysInfo, now: float) -> None:
-        pid = self._find_llama_pid(now)
-        info.llama_pid = pid
+    def _poll_ferrum_proc(self, info: SysInfo, now: float) -> None:
+        pid = self._find_ferrum_pid(now)
+        info.ferrum_pid = pid
         info.proc_name = self._proc_name if pid else ""
         if not pid:
-            info.llama_ws = info.llama_private = info.llama_cpu = info.llama_elapsed = None
+            info.ferrum_ws = info.ferrum_private = info.ferrum_cpu = info.ferrum_elapsed = None
             self._prev_pid_ticks = None
             return
         try:
             with open(f"/proc/{pid}/status", encoding="utf-8") as f:
                 for line in f:
                     if line.startswith("VmRSS:"):
-                        info.llama_ws = float(int(line.split()[1]) * 1024)
+                        info.ferrum_ws = float(int(line.split()[1]) * 1024)
                     elif line.startswith("VmSize:"):
-                        info.llama_private = float(int(line.split()[1]) * 1024)
+                        info.ferrum_private = float(int(line.split()[1]) * 1024)
             with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
                 raw = f.read()
             rp = raw.rfind(")")
@@ -1125,11 +1113,11 @@ class PosixProcSys:
                 dt = now - prev_t
                 if dt > 0.1:
                     ncpu = os.cpu_count() or 1
-                    info.llama_cpu = max(0.0, ((total_ticks - prev_ticks) / self._clk_tck) / dt * 100.0 / ncpu)
+                    info.ferrum_cpu = max(0.0, ((total_ticks - prev_ticks) / self._clk_tck) / dt * 100.0 / ncpu)
             self._prev_pid_ticks = (total_ticks, now)
             with open("/proc/uptime", encoding="utf-8") as f:
                 uptime = float(f.read().split()[0])
-            info.llama_elapsed = max(0.0, uptime - starttime / self._clk_tck)
+            info.ferrum_elapsed = max(0.0, uptime - starttime / self._clk_tck)
         except (OSError, ValueError, IndexError):
             pass
 
@@ -1229,7 +1217,7 @@ class PosixProcSys:
                     info.disk_w = max(0.0, (w_sec - self.prev_disk[1]) * 512.0 / dt)
                 self.prev_disk = (r_sec, w_sec)
             self.prev_t = now
-            self._poll_llama_proc(info, now)
+            self._poll_ferrum_proc(info, now)
             self._poll_drm_and_hwmon(info)
             info.self_rss_mb = _self_rss_mb()
             info.error = None
@@ -1264,14 +1252,14 @@ def _read_sensors(info: SysInfo, paths: list[str]) -> None:
 
 
 # ---------- Unified Telemetry Aggregator ----------
-class LlamaTelemetry:
-    """Combines llama.cpp HTTP /slots·/props·/v1/models, server log tail, and OS hardware counters."""
+class FerrumTelemetry:
+    """Combines Ferrum HTTP /slots·/props·/v1/models, server log tail, and OS hardware counters."""
 
     def __init__(self, cfg: dict, probe_network: bool = True, live_path: str = ""):
         self.probe_network = probe_network
         self.lock = threading.Lock()
-        self.client: LlamaSocketClient | None = None
-        self.log = LlamaLogTail("", on_task_release=self._on_task_release)
+        self.client: FerrumSocketClient | None = None
+        self.log = FerrumLogTail("", on_task_release=self._on_task_release)
         self.sys = WindowsPdhSys() if IS_WIN else PosixProcSys()
         self.sysinfo = SysInfo()
         self.interval_s = 1.0
@@ -1342,7 +1330,7 @@ class LlamaTelemetry:
             except (TypeError, ValueError):
                 self.interval_s = 1.0
             try:
-                vram_gb = float(os.environ.get("LLAMA_DASH_VRAM_GB") or dash.get("vram_gb") or 16.0)
+                vram_gb = float(os.environ.get("FERRUM_VRAM_GB") or dash.get("vram_gb") or 16.0)
                 self.vram_total = max(1.0, vram_gb) * 1073741824.0
             except (TypeError, ValueError):
                 self.vram_total = 16.0 * 1073741824.0
@@ -1351,7 +1339,7 @@ class LlamaTelemetry:
             self.api_base = api_base
             if self.client is not None:
                 self.client.close()
-            self.client = LlamaSocketClient(api_base, api_key)
+            self.client = FerrumSocketClient(api_base, api_key)
             self.props_at = 0.0
             new_log_p = _discover_log_path(cfg)
             if new_log_p != self.log.path:
@@ -1360,7 +1348,7 @@ class LlamaTelemetry:
             sensors: list[str] = []
             for p in (
                 str(dash.get("sensors_file") or "").strip(),
-                os.environ.get("LLAMA_SENSORS_FILE", "").strip(),
+                os.environ.get("FERRUM_SENSORS_FILE", "").strip(),
                 os.path.join(os.path.dirname(live_path), "sensors.json") if live_path else "",
                 os.path.join(str(cfg.get("_config_dir") or ""), "sensors.json") if cfg.get("_config_dir") else "",
                 os.path.join(HERE, "sensors.json"),
@@ -1400,7 +1388,7 @@ class LlamaTelemetry:
                 "vram_ded_gb": round(si.vram_ded / 1073741824.0, 2) if si.vram_ded is not None else None,
                 "vram_shared_gb": round(si.vram_shared / 1073741824.0, 2) if si.vram_shared is not None else None,
                 "cpu_total": round(si.cpu_total, 1) if si.cpu_total is not None else None,
-                "llama_ws_gb": round(si.llama_ws / 1073741824.0, 2) if si.llama_ws is not None else None,
+                "ferrum_ws_gb": round(si.ferrum_ws / 1073741824.0, 2) if si.ferrum_ws is not None else None,
                 "ram_used_gb": ram_used_gb,
                 "gpu_temp": si.gpu_temp,
                 "gpu_power_w": si.gpu_power,
@@ -1440,7 +1428,7 @@ class LlamaTelemetry:
             if isinstance(props, dict):
                 self.model = props.get("model_alias") or self.model
                 self.model_path = str(props.get("model_path") or "") or self.model_path
-                self.server_engine = "ferrum" if props.get("ferrum_backend") else ("llama.cpp" if props else self.server_engine)
+                self.server_engine = "ferrum" if props.get("ferrum_backend") else (self.server_engine or "ferrum")
                 self.ftype = props.get("model_ftype") or self.ftype
                 ts = props.get("total_slots")
                 if isinstance(ts, int) and ts > 0:
@@ -1897,7 +1885,7 @@ class HarnessController:
         self._last_known_model_path = ""
         self._managed_proc: subprocess.Popen | None = None
         self._paths_from_cfg()
-        self.telemetry = LlamaTelemetry(self.cfg, probe_network=auto_probe, live_path=self.live_path)
+        self.telemetry = FerrumTelemetry(self.cfg, probe_network=auto_probe, live_path=self.live_path)
 
     def _paths_from_cfg(self) -> None:
         wr = self.cfg.get("write_root") or os.getcwd()
@@ -1905,7 +1893,7 @@ class HarnessController:
         self.state_dir = os.path.join(wr, sd_raw)
         self.live_path = os.path.normpath(os.path.expanduser(
             os.environ.get("QWEN_HARNESS_LIVE")
-            or os.environ.get("LLAMA_DASH_LIVE")
+            or os.environ.get("FERRUM_LIVE_FILE")
             or self.cfg.get("live_file")
             or os.path.join(self.state_dir, "live-output.txt")
         ))
@@ -1977,7 +1965,7 @@ class HarnessController:
 
     def _effective_provider(self) -> str:
         b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
-        return str(b_cfg.get("provider") or "llama.cpp").strip().lower() or "llama.cpp"
+        return str(b_cfg.get("provider") or "ferrum").strip().lower() or "ferrum"
 
     def _parse_local_api_endpoint(self) -> tuple[str, int, bool]:
         b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
@@ -1995,9 +1983,6 @@ class HarnessController:
         base = os.path.basename(str(name or "").replace("\\", "/")).strip().lower()
         return base in {
             "ferrum", "ferrum.exe",
-            "llama", "llama.exe",
-            "llama-server", "llama-server.exe",
-            "llama-cli", "llama-cli.exe",
         }
 
     @classmethod
@@ -2171,7 +2156,7 @@ class HarnessController:
         while time.monotonic() < deadline:
             still = self._find_local_server_pids(port) if (is_local and not stop_cmd) else []
             if not still:
-                info = harness.probe_llama_server(
+                info = harness.probe_inference_server(
                     self.cfg.get("api_base") or harness.DEFAULT_API, api_key, timeout=0.6,
                     backend_cfg=self.cfg.get("backend"),
                 )
@@ -2188,7 +2173,7 @@ class HarnessController:
         return True, "서버 종료됨 (OFF)"
 
     def _start_server_sync(self, provider: str) -> tuple[bool, str]:
-        prov = str(provider or self._effective_provider()).strip().lower() or "llama.cpp"
+        prov = str(provider or self._effective_provider()).strip().lower() or "ferrum"
         b_cfg = self.cfg.get("backend") if isinstance(self.cfg.get("backend"), dict) else {}
         start_cmd = str(b_cfg.get("start_cmd") or "").strip()
         host, port, is_local = self._parse_local_api_endpoint()
@@ -2210,9 +2195,9 @@ class HarnessController:
             model_path = os.path.expanduser(str(b_cfg.get("model_path") or self._last_known_model_path or "").strip())
             if not model_path or not os.path.isfile(model_path):
                 return False, "모델 경로 미설정 — [4] Settings에서 backend.model_path 또는 backend.start_cmd 설정"
-            bin_path = harness.find_ferrum_binary(self.cfg) if prov == "ferrum" else harness.find_llama_server_binary(self.cfg)
+            bin_path = harness.find_ferrum_binary(self.cfg)
             if not bin_path:
-                return False, f"{prov} 실행 파일을 찾을 수 없습니다"
+                return False, "ferrum 실행 파일을 찾을 수 없습니다"
             ctx_cfg = int(((self.cfg.get("context") or {}).get("n_ctx") or 0))
             n_ctx = ctx_cfg if ctx_cfg > 0 else (self.telemetry.n_ctx or 65536)
             api_key = harness._resolve_api_key(self.cfg)
@@ -2228,7 +2213,7 @@ class HarnessController:
             draft_path = os.path.expanduser(str(b_cfg.get("draft_model_path") or "").strip())
             spec_mode = str(b_cfg.get("spec_type") or "auto").strip().lower()
             is_muse_gguf = harness.is_muse_glimmer_model(model_path)
-            if prov == "ferrum":
+            if prov == "ferrum" or not prov:
                 fb = str(b_cfg.get("ferrum_backend") or "auto").strip().lower()
                 if fb not in ("auto", "cuda", "rocm", "vulkan", "cpu"):
                     fb = "auto"
@@ -2240,18 +2225,6 @@ class HarnessController:
                     args.extend(["--spec-type", spec_mode, "--spec-draft-n-max", "4"])
                 elif spec_mode == "draft-mtp" or (spec_mode == "auto" and not is_muse_gguf):
                     args.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"])
-            else:
-                args.extend(["-ngl", "99", "-fa", "on", "--jinja"])
-                if draft_path and os.path.isfile(draft_path) and spec_mode != "none":
-                    eff_spec = spec_mode
-                    if eff_spec == "auto":
-                        dlow = f"{model_path} {draft_path}".lower()
-                        eff_spec = "draft-dflash2" if ("1.5" in dlow or "dflash2" in dlow or "dflash-2" in dlow) else (
-                            "draft-dflash" if ("glimmer" in dlow or "dflash" in dlow) else ""
-                        )
-                    args.extend(["--spec-draft-model", draft_path, "--spec-draft-n-max", "12", "--spec-draft-ngl", "99"])
-                    if eff_spec and eff_spec != "auto":
-                        args.extend(["--spec-type", eff_spec])
             extra = b_cfg.get("extra_args")
             if isinstance(extra, list):
                 args.extend(str(x) for x in extra if x is not None)
@@ -2281,7 +2254,7 @@ class HarnessController:
             mp = self._managed_proc
             if mp is not None and mp.poll() is not None:
                 return False, f"{prov} 조기 종료 (rc={mp.returncode})"
-            info = harness.probe_llama_server(
+            info = harness.probe_inference_server(
                 self.cfg.get("api_base") or harness.DEFAULT_API, api_key, timeout=1.0,
                 backend_cfg=self.cfg.get("backend"),
             )
@@ -2353,32 +2326,6 @@ class HarnessController:
             return self.stop_backend_server(force=force)
         return self.start_backend_server()
 
-    def switch_backend_provider(self, target: str | None = None, restart_if_online: bool = True, force: bool = False) -> dict:
-        with self._srv_lock:
-            if self._srv_action:
-                return {"ok": False, "error": f"이미 {self._srv_action} 진행 중…"}
-        cur = self.telemetry.server_engine or self._effective_provider()
-        next_prov = str(target).strip().lower() if target else ("llama.cpp" if cur == "ferrum" else "ferrum")
-        if next_prov not in ("ferrum", "llama.cpp"):
-            return {"ok": False, "error": f"지원하지 않는 엔진: {next_prov}"}
-        online = bool(self.telemetry.online or self._probe_cache.get("healthy"))
-        if online and restart_if_online:
-            _, ext_running = self._read_disk_status()
-            if not force and (self.is_running or ext_running or self.telemetry.busy_slots > 0):
-                return {"ok": False, "busy": True, "error": "작업 실행 중 — 완료 후 전환하세요"}
-        self.save_settings({"backend.provider": next_prov})
-        if online and restart_if_online:
-            def _do_switch():
-                ok, msg = self._stop_server_sync()
-                if not ok:
-                    return False, msg
-                return self._start_server_sync(next_prov)
-            return self._spawn_srv_worker("switching", next_prov, _do_switch)
-        msg = f"엔진 설정됨: {next_prov} (o로 켜기)"
-        with self._srv_lock:
-            self._srv_last_msg = msg
-        return {"ok": True, "action": "", "target": next_prov, "message": msg}
-
     def reset_telemetry(self) -> dict:
         self.telemetry.reset_history()
         self._events.append({"kind": "sys", "label": "telemetry", "body": "graphs and session counters reset"})
@@ -2408,7 +2355,7 @@ class HarnessController:
             if snap.get("online"):
                 return dict(self._probe_cache)
         api_key = harness._resolve_api_key(self.cfg)
-        info = harness.probe_llama_server(
+        info = harness.probe_inference_server(
             self.cfg.get("api_base") or harness.DEFAULT_API, api_key, timeout=1.5
         )
         self._probe_cache = info
@@ -2566,7 +2513,7 @@ class HarnessController:
             base_dir=self.cfg.get("_config_dir") or HERE,
         )
         return {
-            "llama_key_configured": bool(harness._resolve_api_key(self.cfg)),
+            "ferrum_key_configured": bool(harness._resolve_api_key(self.cfg)),
             "tavily_key_configured": bool(tv),
             "remote_configured": bool((self.cfg.get("remote") or {}).get("host")),
         }
@@ -2656,7 +2603,7 @@ class HarnessController:
             return {
                 "started": False,
                 "conflict": True,
-                "error": f"external task #{ext_st.get('task_id')} is currently running on llama-server (pass force=true to override)",
+                "error": f"external task #{ext_st.get('task_id')} is currently running on ferrum server (pass force=true to override)",
             }
         self._task_seq += 1
         tid = f"ui-{self._task_seq}"
@@ -2875,7 +2822,7 @@ _GUI_HTML = r'''<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>qwen-llama-harness · llama-dash</title>
+<title>ferrum · studio</title>
 <style>
 :root{--bg:#0d1117;--panel:#161b22;--panel2:#1f2630;--line:#30363d;--fg:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922;--err:#f85149;--pur:#bc8cff;--cyan:#39c5cf}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -2934,13 +2881,12 @@ th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertic
 </head>
 <body>
 <header>
-  <div class="brand">qwen-<span>harness</span> · dash <small id="ver" style="color:var(--mut);font-weight:400"></small></div>
+  <div class="brand">ferrum <span>studio</span> · dash <small id="ver" style="color:var(--mut);font-weight:400"></small></div>
   <span id="srv-pill" class="pill">server…</span>
   <span id="run-pill" class="pill">idle</span>
   <span id="rss-pill" class="pill">RSS -</span>
   <div class="hdr-ctl">
-    <button id="btn-srv-pwr" title="Turn inference server ON/OFF (o)">Server</button>
-    <button id="btn-srv-eng" title="Switch ferrum ↔ llama.cpp (f)">Engine</button>
+    <button id="btn-srv-pwr" title="Turn Ferrum server ON/OFF (o)">Server</button>
     <button id="btn-pause" title="Pause telemetry">Pause</button>
     <select id="sel-int" title="Poll interval"><option value="0.5">0.5s</option><option value="1" selected>1s</option><option value="2">2s</option></select>
     <button id="btn-rst-tel" title="Reset graphs & counters">Reset Graphs</button>
@@ -3127,7 +3073,7 @@ async function api(path, opts={}){
 function renderSettings(rows, sec, cfgPath){
   $('cfg-path').textContent = 'Config: ' + cfgPath;
   $('sec-badges').innerHTML =
-    `<span class="pill ${sec.llama_key_configured?'ok':''}">LLAMA_KEY: ${sec.llama_key_configured?'set':'none'}</span>` +
+    `<span class="pill ${sec.ferrum_key_configured?'ok':''}">FERRUM_KEY: ${sec.ferrum_key_configured?'set':'none'}</span>` +
     `<span class="pill ${sec.tavily_key_configured?'ok':''}">TAVILY_KEY: ${sec.tavily_key_configured?'set':'none'}</span>` +
     `<span class="pill ${sec.remote_configured?'ok':''}">SSH: ${sec.remote_configured?'configured':'off'}</span>`;
   const groups = {};
@@ -3168,17 +3114,13 @@ function render(s){
   $('rss-pill').textContent = 'RSS ' + (s.rss_mb!=null ? s.rss_mb.toFixed(0)+'MB' : '-');
   $('btn-pause').textContent = s.paused ? 'Resume' : 'Pause';
   const sc = s.server_ctl || {};
-  const eng = tel.server_engine || sc.provider || 'llama.cpp';
+  const eng = tel.server_engine || sc.provider || 'ferrum';
   const bp = $('btn-srv-pwr');
-  const be = $('btn-srv-eng');
-  if (bp && be){
+  if (bp){
     bp.disabled = !!sc.action;
-    be.disabled = !!sc.action;
     if (sc.action === 'starting') bp.textContent = `Starting ${sc.elapsed_s||0}s…`;
     else if (sc.action === 'stopping') bp.textContent = 'Stopping…';
-    else if (sc.action === 'switching') bp.textContent = `Switch→${sc.target||eng}…`;
     else bp.textContent = online ? 'Server OFF' : 'Server ON';
-    be.textContent = `Engine: ${eng}`;
   }
   $('btn-start').disabled = !!s.running;
   $('btn-cancel').disabled = !s.running;
@@ -3223,7 +3165,7 @@ function render(s){
     ['Last Eval', lt.ev_tps!=null?`${lt.ev_tps.toFixed(1)} t/s (${lt.ev_tokens||0} tok · ${((lt.ev_ms||0)/1000).toFixed(2)}s)`:'-'],
     ['Graphs', `reused ${lt.graphs_reused??'-'} · realloc ${lt.reallocs??'-'}`],
     ['Session', `${ses.tasks_done||0} tasks · ${ses.tokens_done||0} tok`],
-    ['llama Proc', sys.llama_pid?`pid ${sys.llama_pid} · WS ${fmtGb(sys.llama_ws)} · Priv ${fmtGb(sys.llama_private)}`:'-'],
+    ['ferrum Proc', sys.ferrum_pid?`pid ${sys.ferrum_pid} · WS ${fmtGb(sys.ferrum_ws)} · Priv ${fmtGb(sys.ferrum_private)}`:'-'],
   ];
   $('ld-kv').innerHTML = kvRows.map(([k,v])=>`<span class="kl">${esc(k)}</span><span>${esc(v)}</span>`).join('');
   const todos = s.todos || [];
@@ -3329,7 +3271,6 @@ $('btn-cancel').onclick = async()=>{ try{ await api('/api/task/cancel',{method:'
 $('btn-reset').onclick = async()=>{ try{ await api('/api/task/reset',{method:'POST'}); toast('대화 초기화 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-pause').onclick = async()=>{ try{ const r=await api('/api/action/pause',{method:'POST'}); toast(r.paused?'일시정지':'재개'); }catch(e){ toast(e.message,true);} };
 if ($('btn-srv-pwr')) $('btn-srv-pwr').onclick = async()=>{ try{ const r=await api('/api/server/toggle',{method:'POST',body:JSON.stringify({})}); toast(r.message||r.error||'ok',!r.ok); }catch(e){ toast(e.message,true);} };
-if ($('btn-srv-eng')) $('btn-srv-eng').onclick = async()=>{ try{ const r=await api('/api/server/switch',{method:'POST',body:JSON.stringify({})}); toast(r.message||r.error||'ok',!r.ok); }catch(e){ toast(e.message,true);} };
 $('sel-int').onchange = async()=>{ try{ await api('/api/action/interval',{method:'POST',body:JSON.stringify({interval_s:Number($('sel-int').value)})}); toast('주기 변경: '+$('sel-int').value+'s'); }catch(e){ toast(e.message,true);} };
 $('btn-rst-tel').onclick = async()=>{ try{ await api('/api/action/reset_telemetry',{method:'POST'}); toast('그래프 초기화 완료'); }catch(e){ toast(e.message,true);} };
 $('btn-doctor').onclick = async()=>{ try{ toast('진단 중…'); await api('/api/action/doctor',{method:'POST'}); toast('진단 완료'); }catch(e){ toast(e.message,true);} };
@@ -3527,13 +3468,6 @@ class HarnessGuiServer:
                     if path == "/api/server/stop":
                         self._json(parent.ctrl.stop_backend_server(force=bool(data.get("force", False))))
                         return
-                    if path == "/api/server/switch":
-                        self._json(parent.ctrl.switch_backend_provider(
-                            target=data.get("target") or None,
-                            restart_if_online=bool(data.get("restart_if_online", True)),
-                            force=bool(data.get("force", False)),
-                        ))
-                        return
                     if path == "/api/settings":
                         self._json(parent.ctrl.save_settings(data))
                         return
@@ -3570,7 +3504,7 @@ def serve_gui(cfg: dict, port: int = 0, open_browser: bool = True, pid_file: str
     pf = _write_pidfile(pid_file)
     ctrl = HarnessController(cfg=cfg)
     srv = HarnessGuiServer(ctrl, port=port)
-    print(f"qwen-llama-harness GUI v{harness.VERSION}: {srv.url}", flush=True)
+    print(f"ferrum GUI v{harness.VERSION}: {srv.url}", flush=True)
     if open_browser:
         _open_gui_window(srv.url)
     try:
@@ -3983,7 +3917,7 @@ def _panel_gpu(tel: dict, width: int, height: int, pal: dict) -> list[str]:
     lw = 10
     bw = max(8, p.inner - lw - 5)
     util = sysi.get("gpu_util")
-    proc_lbl = "ferrum" if (sysi.get("proc_name") == "ferrum" or tel.get("server_engine") == "ferrum") else "llama"
+    proc_lbl = "ferrum"
     p.add(_sty(_fit_width(f"{proc_lbl} GPU", lw), pal, "dim") + _bar(util, bw, pal, "warn") + _sty(f" {util:3.0f}%" if util is not None else "   -", pal, "fg"))
     gr = max(1, height - 6)
     graph, _ = _area_graph(ser.get("gpu") or [], bw, gr, vmax=100.0)
@@ -4035,16 +3969,15 @@ def _panel_cpu_ram(tel: dict, width: int, height: int, pal: dict) -> list[str]:
             p.add(row_s, row_w)
     if inner_h >= 9:
         p.add(_sty(_fit_width("CPU 기록", lw), pal, "dim") + _sty(_spark(ser.get("cpu") or [], bw, vmax=100.0), pal, "ok"), lw + bw)
-    proc_lbl = "ferrum" if (sysi.get("proc_name") == "ferrum" or tel.get("server_engine") == "ferrum") else "llama"
-    l_cpu = f"{sysi['llama_cpu']:.0f}%" if sysi.get("llama_cpu") is not None else "-"
-    p.kv(proc_lbl, f"CPU {l_cpu}" + (f" · pid {sysi['llama_pid']}" if sysi.get("llama_pid") else "") + (f" · {_fmt_dur(sysi.get('llama_elapsed'))}" if sysi.get("llama_elapsed") else ""), label_w=lw)
+    l_cpu = f"{sysi['ferrum_cpu']:.0f}%" if sysi.get("ferrum_cpu") is not None else "-"
+    p.kv("ferrum", f"CPU {l_cpu}" + (f" · pid {sysi['ferrum_pid']}" if sysi.get("ferrum_pid") else "") + (f" · {_fmt_dur(sysi.get('ferrum_elapsed'))}" if sysi.get("ferrum_elapsed") else ""), label_w=lw)
     if sysi.get("ram_total"):
         used = sysi["ram_total"] - (sysi.get("ram_avail") or 0.0)
         pct = min(100.0, used * 100.0 / sysi["ram_total"])
         p.add(_sty(_fit_width("RAM", lw), pal, "dim") + _bar(pct, bw, pal, "err" if pct >= 92 else "cyan") + _sty(f" {pct:3.0f}%", pal, "fg"))
         p.kv("", f"{_fmt_gb(used)}/{_fmt_gb(sysi['ram_total'])} · 여유 {_fmt_gb(sysi.get('ram_avail'))}" + (f" · 커밋 {sysi['committed_pct']:.0f}%" if sysi.get("committed_pct") is not None else ""), label_w=lw)
-    if sysi.get("llama_ws") is not None:
-        p.kv("메모리", f"WS {_fmt_gb(sysi['llama_ws'])}" + (f" · Priv {_fmt_gb(sysi['llama_private'])}" if sysi.get("llama_private") is not None else ""), label_w=lw)
+    if sysi.get("ferrum_ws") is not None:
+        p.kv("메모리", f"WS {_fmt_gb(sysi['ferrum_ws'])}" + (f" · Priv {_fmt_gb(sysi['ferrum_private'])}" if sysi.get("ferrum_private") is not None else ""), label_w=lw)
     io_parts = []
     if sysi.get("disk_r") is not None:
         io_parts.append(f"R {_fmt_rate(sysi['disk_r'])} W {_fmt_rate(sysi.get('disk_w'))}")
@@ -4085,16 +4018,13 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
     # Header line
     clock = time.strftime("%H:%M:%S")
     sctl = s.get("server_ctl") or {}
-    eng = tel.get("server_engine") or sctl.get("provider") or "llama.cpp"
+    eng = tel.get("server_engine") or sctl.get("provider") or "ferrum"
     s_act = sctl.get("action") or ""
     if s_act == "starting":
         badge_txt = f" STARTING {eng} {sctl.get('elapsed_s', 0):.0f}s "
         badge = _sty(badge_txt, pal, "rev", "warn")
     elif s_act == "stopping":
         badge_txt = " STOPPING… "
-        badge = _sty(badge_txt, pal, "rev", "warn")
-    elif s_act == "switching":
-        badge_txt = f" SWITCH→{sctl.get('target') or eng} {sctl.get('elapsed_s', 0):.0f}s "
         badge = _sty(badge_txt, pal, "rev", "warn")
     elif not online:
         badge_txt = " OFFLINE (o:켜기) "
@@ -4125,7 +4055,7 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
     else:
         tg_txt = "- t/s"
     kv_txt = f"KV {tel['kv_hit_pct']:.0f}%" if tel.get("kv_hit_pct") is not None else "KV -"
-    hdr_left = f" QWEN-HARNESS · DASH v{s['version']}  {model}  {' · '.join(meta_parts)} "
+    hdr_left = f" FERRUM · STUDIO v{s['version']}  {model}  {' · '.join(meta_parts)} "
     hdr_right = f" {tg_txt} · {kv_txt} · {clock} "
     gap = max(1, w - _disp_width(hdr_left) - _disp_width(badge_txt) - _disp_width(hdr_right))
     lines.append(pal["hdr"] + _clip(hdr_left, w) + badge + (" " * gap) + _clip(hdr_right, max(0, w - _disp_width(hdr_left) - _disp_width(badge_txt))) + pal["rst"] + pal["bg"] + pal["fg"])
@@ -4334,13 +4264,13 @@ def render_tui_frame(ctrl: HarnessController, ts: TuiState, width: int = 120, he
     elif ts.input_mode == "memory":
         foot = f"MEMORY SEARCH> {ts.input_buf}_   (Enter=search, Esc=cancel)"
     elif ts.tab == 0:
-        foot = f"o:On/Off  f:Engine  n:Task  /:Mem  x:Cancel  p:Pause  r:Reset  v:Theme  +/-:{s.get('interval_s',1.0):.1f}s  Tab/1-4  q:Quit"
+        foot = f"o:On/Off  n:Task  /:Mem  x:Cancel  p:Pause  r:Reset  v:Theme  +/-:{s.get('interval_s',1.0):.1f}s  Tab/1-4  q:Quit"
     elif ts.tab == 1:
-        foot = "o:On/Off  f:Engine  n:Task  /:Mem  x:Cancel  c:Clear  m:Mode  t:Think  j/k:Scroll  v:Theme  Tab/1-4  q:Quit"
+        foot = "o:On/Off  n:Task  /:Mem  x:Cancel  c:Clear  m:Mode  t:Think  j/k:Scroll  v:Theme  Tab/1-4  q:Quit"
     elif ts.tab == 2:
-        foot = "o:On/Off  f:Engine  d:Doctor  e:Evolve  b:Bench  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4  q:Quit"
+        foot = "o:On/Off  d:Doctor  e:Evolve  b:Bench  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4  q:Quit"
     else:
-        foot = "o:On/Off  f:Engine  j/k:Move  Enter/Space:Edit  s:Save  R:Reload  v:Theme  Tab/1-4  q:Quit"
+        foot = "o:On/Off  j/k:Move  Enter/Space:Edit  s:Save  R:Reload  v:Theme  Tab/1-4  q:Quit"
     if ts.notice and not ts.input_mode:
         foot = f"{ts.notice} | {foot}"
     lines.append(_sty(_fit_width(" " + foot, w), pal, "dim"))
@@ -4402,10 +4332,6 @@ def handle_tui_key(ctrl: HarnessController, ts: TuiState, key: str) -> bool:
         return True
     if key in ("o", "O"):
         res = ctrl.toggle_backend_server(force=(key == "O"))
-        ts.notice = res.get("message") or res.get("error") or ""
-        return True
-    if key == "f":
-        res = ctrl.switch_backend_provider()
         ts.notice = res.get("message") or res.get("error") or ""
         return True
     if key in ("+", "="):
@@ -4659,16 +4585,16 @@ def run_tui(cfg: dict, pid_file: str | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="qwen-harness-ui", description="Unified llama-dash + standalone GUI/TUI for qwen-llama-harness")
+    ap = argparse.ArgumentParser(prog="ferrum-ui", description="Unified telemetry dashboard & standalone GUI/TUI for Ferrum")
     ap.add_argument("--config", help="Path to JSON config file")
     ap.add_argument("--workspace", help="Override write_root workspace directory")
-    ap.add_argument("--api", help="Override llama.cpp API base URL")
+    ap.add_argument("--api", help="Override Ferrum API base URL")
     ap.add_argument("--gui", action="store_true", help="Force GUI mode")
     ap.add_argument("--tui", action="store_true", help="Force TUI dashboard mode")
     ap.add_argument("--dash", action="store_true", help="Alias for --tui")
     ap.add_argument("--once", action="store_true", help="Print one plain-text dashboard snapshot and exit")
     ap.add_argument("--interval", type=float, default=0.0, help="Telemetry poll interval in seconds")
-    ap.add_argument("--log", help="Path to llama-server log file")
+    ap.add_argument("--log", help="Path to Ferrum server log file")
     ap.add_argument("--pid-file", help="Optional PID file path")
     ap.add_argument("--width", type=int, default=0, help="Width override for --once")
     ap.add_argument("--height", type=int, default=0, help="Height override for --once")

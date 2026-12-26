@@ -3,14 +3,14 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "qwen-llama-harness"
-version = "3.16.0"
-description = "Ultra-lightweight stdlib-only agent harness & unified llama.cpp telemetry dashboard/GUI/TUI for Qwen & llama.cpp."
+name = "ferrum"
+version = "0.7.0"
+description = "Ferrum: ultra-lightweight zero-dependency LLM inference engine & autonomous agent harness (GUI/TUI/MCP/A2A)."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = []
-keywords = ["qwen", "llama.cpp", "agent", "harness", "mcp", "a2a", "tool-calling"]
+keywords = ["ferrum", "qwen", "llm", "agent", "harness", "mcp", "a2a", "tool-calling"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -23,8 +23,8 @@ classifiers = [
 ]
 
 [project.scripts]
-qwen-harness = "harness:main"
-qwen-harness-ui = "harness_ui:main"
+ferrum-harness = "harness:main"
+ferrum-ui = "harness_ui:main"
 
 [tool.setuptools]
 py-modules = ["harness", "harness_ui"]

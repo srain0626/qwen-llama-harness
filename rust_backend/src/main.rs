@@ -1,5 +1,5 @@
 //! `ferrum` — zero-external-crate pure-Rust hybrid CUDA + ROCm + Vulkan + CPU LLM engine,
-//! `llama.cpp`-compatible HTTP/CLI server, and ultra-lightweight pure-Rust agent harness.
+//! OpenAI-compatible HTTP/SSE server & unified pure-Rust agent harness.
 
 mod agent;
 mod agent_tools;
@@ -36,7 +36,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.6.1";
+pub const FERRUM_VERSION: &str = "0.7.0";
 
 fn print_help() {
     println!(
@@ -49,8 +49,8 @@ fn print_help() {
            ferrum uninstall [--install-dir DIR] [--purge-data]\n\
            ferrum serve -m <model.gguf> [--server-config ferrum-server.json] [options]\n\
            ferrum agent -m <model.gguf> \"<task>\" [options]     (zero-HTTP in-process fusion)\n\
-           ferrum agent \"<task>\" [-c qwen-harness.json] [--evolve|--report|--export-dataset DIR]\n\
-           ferrum tui [-c qwen-harness.json] [--once]\n\
+           ferrum agent \"<task>\" [-c ferrum-harness.json] [--evolve|--report|--export-dataset DIR]\n\
+           ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\

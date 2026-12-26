@@ -1,10 +1,12 @@
-# qwen-llama-harness
+# Ferrum (`ferrum 0.7.0`)
 
 [한국어 가이드 (README.ko.md)](README.ko.md)
 
-An ultra-lightweight, **zero-dependency** (Python standard library only + zero-crate Rust `std`) agent harness and inference engine for running **Qwen3 / Qwen3.5 / Qwen4** and **Meta Muse Glimmer (`Muse-Glimmer-1.0` / `Muse-Glimmer-1.5-30B`)** (plus other OpenAI-compatible reasoning models) on **llama.cpp** or **`ferrum`** as a real coding and research agent.
+**Ferrum** is an ultra-lightweight, **zero-dependency** (zero-crate pure-Rust `std` + Python 3.10+ stdlib only) hybrid CUDA/ROCm/Vulkan/CPU LLM inference engine and unified autonomous agent harness for **Qwen3 / Qwen3.5 / Qwen4**, **Meta Muse Glimmer (`Muse-Glimmer-1.0` / `Muse-Glimmer-1.5-30B`)**, and OpenAI-compatible reasoning models.
 
-## Features
+> **v0.7.0 (`ferrum` rebrand)**: Repository renamed from `qwen-llama-harness` to **`ferrum`**. All `llama.cpp` / `llama-server` runtime dependencies, launchers, engine toggles, and `LLAMA_*` env vars have been removed; Ferrum serves GGUF models directly and pairs with the unified `ferrum agent` / `harness.py` loop.
+
+## Highlights
 
 - **Zero external dependencies**: single-file core (`harness.py`, Python 3.10+ stdlib only) + zero-crate pure-Rust `ferrum` single binary (~`2 MB`, `std` only), tens of MB RAM.
 - **Unified backend + harness fusion & installer (`v3.18.0` / `ferrum 0.6.0`)**:
@@ -12,10 +14,10 @@ An ultra-lightweight, **zero-dependency** (Python standard library only + zero-c
   - **Pure-Rust parity**: adds contextual UCB1 tactic bandit (`rl_policy.json`), MemRL $Q$-value episodic bank (`episodic_memory.json`), online RSI rule evolution (`evolved_rules.json` + `--evolve`), read/probe `adversarial_probe` subagent, `--export-dataset` (`openai-sft`/`sharegpt`/`dpo`/`grpo`), `--report`, and built-in pure-Rust terminal dashboard (`ferrum tui` / `ferrum dash` / `--once`).
   - **Backend-harness co-optimizations**: `server.rs` system+tools BPE prefix token cache (special-token-boundary exact), `SlotRole` (`main` vs `aux`) multi-slot affinity protecting `slot 0`'s hot KV cache, localhost HTTP/1.1 Keep-Alive connection reuse, and `ferrum_telemetry` piggybacking driving recurrent DeltaNet checkpoint-aligned observation masking (`observe_mask_aligned`).
   - **Interactive & CLI cross-platform installer (`install.ps1` / `install.sh` / `ferrum install` / `ferrum uninstall`)**: lets users choose **`full` (backend + harness + TUI + `lsh`)** vs **`backend` (inference server only)**, pick bind host and **port** (with live port-availability check & next-free suggestion), and configure **OS CSPRNG API keys** (`fk-<40 hex>` via Windows `BCryptGenRandom` / Unix `/dev/urandom`, saved to `api-key.txt` with restricted permissions and loaded via `--api-key-file` so secrets never leak onto process command lines or logs).
-- **Auto-discovery for llama.cpp**: probes `/health`, `/v1/models`, and `/props` to auto-detect the active model ID and `n_ctx` (works with 16K / 32K / 65K / 131K+ windows out of the box).
+- **Auto-discovery for Ferrum**: probes `/health`, `/v1/models`, and `/props` to auto-detect the active model ID and `n_ctx` (works with 16K / 32K / 65K / 131K+ windows out of the box).
 - **Token-calibrated 2-stage hybrid context management**:
   - Auto-calibrates `chars/token` from real `usage.prompt_tokens` (clamped `1.8–5.0`, seed `3.0`).
-  - **Stage 1 — Hysteresis batch observation masking** (*The Complexity Trap*, [arXiv:2508.21433](https://arxiv.org/abs/2508.21433) + *TokenPilot* cache stability): triggers at ~72% of usable prompt budget (`n_ctx - max_tokens`), keeps recent `8` tool results intact, and masks older verbose observations only once `6+` accumulate so llama.cpp KV prefix cache stays hot. Preserves first line and `exit=`/`[stderr]`/`error` lines.
+  - **Stage 1 — Hysteresis batch observation masking** (*The Complexity Trap*, [arXiv:2508.21433](https://arxiv.org/abs/2508.21433) + *TokenPilot* cache stability): triggers at ~72% of usable prompt budget (`n_ctx - max_tokens`), keeps recent `8` tool results intact, and masks older verbose observations only once `6+` accumulate so the KV prefix cache stays hot. Preserves first line and `exit=`/`[stderr]`/`error` lines.
   - **Stage 2 — Sparse LLM summarization**: triggers only at ~88% of usable prompt budget, preserves `assistant(tool_calls)`/`tool` pairs and the structured ledger, tags compacted summaries as untrusted historical data, tracks token usage, and falls back to extractive text if empty/unavailable.
 - **Unmasked-window read deduplication**: skips duplicate `read_file` / `remote_read` calls when the identical SHA-1 output is still unmasked in context; automatically re-reads after masking, compaction, or file edits.
 - **Quality gate & Evaluator-Optimizer critic loop**:
@@ -41,7 +43,7 @@ An ultra-lightweight, **zero-dependency** (Python standard library only + zero-c
   - **Recursive Self-Improvement**: online Darwinian rule evolution (`evolved_rules.json`) distills safety-validated heuristics from real tool/gate/critic friction, updates rule fitness from episode rewards, culls low-fitness rules, and archives lineage in `rule_archive.jsonl`. Run `--evolve` (or `/evolve` in `--chat`, or set `learning.auto_llm_evolve: true`) for LLM-driven meta-optimization.
 - **Tool-calling resilience (v3.4.0)**: rescues Qwen XML `<tool_call><function=...>` blocks, flat JSON calls, and trailing reasoning-content leakage; normalizes common argument aliases & plain string commands; resets `parse_retries` on valid calls; preserves `done` items on `todo(action='set')` and accepts batch `indices`; expands safe read-only `git` (`--git-dir`, safe display `-c`, `for-each-ref`, `range-diff`, `describe`, `shortlog`, `cherry`, `name-rev`, read-only `remote -v`/`show`); adds actionable ACI & `git grep` bare-repo/BRE recovery hints, read-only command dedup, 3-error `[Reasoning Pivot]`, and per-task checkpoint mirrors (`checkpoints/ckpt-<id>.json`).
 - **Autonomous KV-aware subagents (v3.4.0)**:
-  - `delegate_subtasks` spawns up to 4 read/probe-only subagents (`read_file`/`grep`/`git` read-only/`python -c` inline probes; writes and recursive delegation blocked). Auto-detects `llama-server` `/props` `total_slots` and checks parent KV headroom (`kv_headroom_ratio`, default `0.60`): runs **parallel** via `ThreadPoolExecutor` when `total_slots >= 2` and headroom permits, or **sequential** with isolated context on `-np 1` / high KV usage.
+  - `delegate_subtasks` spawns up to 4 read/probe-only subagents (`read_file`/`grep`/`git` read-only/`python -c` inline probes; writes and recursive delegation blocked). Auto-detects `ferrum serve` `/props` `total_slots` and checks parent KV headroom (`kv_headroom_ratio`, default `0.60`): runs **parallel** via `ThreadPoolExecutor` when `total_slots >= 2` and headroom permits, or **sequential** with isolated context on `-np 1` / high KV usage.
   - **Tool-equipped Adversarial Probe Subagent** (`subagents.adversarial_probe: "auto"`): automatically runs before `critic_review` on adversarial review tasks to actively refute high-risk claims or `0-match` searches using real read/probe tools.
 - **Codebase indexing & Long-Term Memory 2.0 (v3.4.0)**:
   - `repo_map` (pure stdlib `ast` for Python + regex scanner for Rust/TS/JS/Go/C/C++/Java/Kotlin/Lean, cached by commit SHA or mtime in `repo_index.json`) and `symbol_impact` (classifies `[Definitions]`, `[Related Tests]`, and `[Callers & References]` across local, remote, and bare git repos, or auto-extracts changed symbols from `git diff base_rev..rev`).
@@ -64,25 +66,18 @@ An ultra-lightweight, **zero-dependency** (Python standard library only + zero-c
   - Logs decisions to `<state_dir>/think-policy.jsonl` and adapts routine levels conservatively via `<state_dir>/think-stats.json` (requires `n >= 8`, reward gain, and no completion-rate drop).
 - **Fine-tuning dataset collector & exporter (`v3.11.0`)**:
   - Automatically records secret-redacted, **unmasked** multi-turn tool trajectories (`trajectories_sft.jsonl` with `reasoning_content`, `quality_tier` `gold`/`silver`/`rejected`, `skill_tags`), self-correction preference pairs (`preference_dpo.jsonl` from tool parse/error/gate/critic recoveries), and deduplicated verifiable prompts (`grpo_prompts.jsonl`) into `<metrics_dir>/finetune` (`finetune.*` config).
-  - Run `python harness.py --export-dataset ./export [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.35] [--only-gold] [--strip-reasoning]` to emit Unsloth/TRL OpenAI JSONL, LLaMA-Factory ShareGPT JSONL + `dataset_info.json`, DPO, and GRPO files (also available in GUI `Analytics` / TUI `[3] Statistics`).
+  - Run `python harness.py --export-dataset ./export [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.35] [--only-gold] [--strip-reasoning]` to emit Unsloth/TRL OpenAI JSONL, ShareGPT JSONL + `dataset_info.json`, DPO, and GRPO files (also available in GUI `Analytics` / TUI `[3] Statistics`).
 - **Pluggable inference backend interface (`v3.11.0`)**:
-  - Decouples the agent loop from `llama.cpp` via `InferenceBackend` + normalized `BackendCapabilities` (`backend.provider`: `"llama.cpp"`, `"ferrum"`, `"openai-compat"`, or `"custom"` loading `backend.module_path`, plus `register_backend()`).
-- **`ferrum` — zero-crate pure-Rust hybrid CUDA/ROCm/Vulkan/CPU backend (`v3.12.0`..`v3.17.0`, `ferrum 0.5.0`)**:
-  - Lives in `rust_backend/` with **empty `[dependencies]`** (`std` only, ~`1.9 MB` stripped release binary) and implements a `llama.cpp`-compatible CLI & HTTP/SSE server (`/health`, `/v1/models`, `/props`, `/slots`, `/metrics`, `/tokenize`, `/detokenize`, `/v1/completions`, `/v1/chat/completions`).
+  - Decouples the agent loop via `InferenceBackend` + normalized `BackendCapabilities` (`backend.provider`: `"ferrum"`, `"openai-compat"`, or `"custom"` loading `backend.module_path`, plus `register_backend()`).
+- **`ferrum` — zero-crate pure-Rust hybrid CUDA/ROCm/Vulkan/CPU backend (`ferrum 0.7.0`)**:
+  - Lives in `rust_backend/` with **empty `[dependencies]`** (`std` only, ~`2 MB` stripped release binary) and implements an OpenAI-compatible CLI & HTTP/SSE server (`/health`, `/v1/models`, `/props`, `/slots`, `/metrics` emitting `ferrum:*`/`ferrum_*`, `/tokenize`, `/detokenize`, `/v1/completions`, `/v1/chat/completions`, `/v1/agent/run`, `/v1/agent/status`, and `/ui`).
   - **Dynamic NVIDIA CUDA (`nvcuda.dll`/`libcuda.so.1` + `nvrtc`/`nvcc`, `ferrum 0.5.0`)**: zero compile-time CUDA Toolkit dependency — discovers NVIDIA GPUs via the CUDA Driver API (Windows, Linux, and WSL2 `/usr/lib/wsl/lib/libcuda.so.1`), locates `nvrtc` + sibling `nvrtc-builtins` across system CUDA (including CUDA 13+ `bin\x64`), Conda, and Python `site-packages/nvidia/cuda_nvrtc` wheels (with headless `nvcc --ptx` fallback), JIT-compiles freestanding headerless CUDA C++ kernels for the detected `sm_XX` compute capability (with automatic forward-compatible PTX step-down and `.cubin`/`.ptx` disk caching), and runs **both** all 11 quantized GEMV formats (`cu_u32x2`/`cu_f32x4` vectorized loads + `__shared__` LUT) **and** the full 60-kernel 100% GPU-resident single-stream `qwen4exp` engine using inline PTX hardware **`dp4a.s32.s32` / `dp4a.u32.s32`**, thread-safe `cuCtxSetCurrent` primary context binding, and `CU_MEMHOSTALLOC_DEVICEMAP` zero-copy overflow tiering.
   - **Dynamic ROCm/HIP (`amdhip64` + `hiprtc`)**: headerless freestanding HIP C++ wave-per-row shuffle-only quantized GEMV kernels (`4` rows/`128`-thread block, zero `__syncthreads()`, `#pragma unroll`, `hipHostMallocMapped` zero-copy staging by default with `FERRUM_ROCM_MAPPED=0` VRAM DMA fallback, `max_y = 262144`) compiled for the exact detected `gfx*` architecture with `.hsaco` disk caching — no compile-time ROCm SDK required.
   - **Pure-Rust Vulkan 1.2/1.3 (`vulkan-1.dll`/`libvulkan.so.1`)**: runtime **in-memory SPIR-V 1.3 bytecode emitter** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) with sub-block parallel reductions (`4`/`16` threads per block/superblock, `max_y = 262144`) and zero `glslc`/`shaderc` dependency.
   - **True simultaneous GPU + CPU co-execution & smart backend shootout**: persistent AVX2+FMA CPU threadpool (vectorized `IQ4_NL`/`IQ4_XS` 32-way `_mm256_shuffle_epi8` LUT, `Q4_K`/`Q5_K`/`Q6_K`, and Gated DeltaNet) runs concurrently with async GPU streams/fences for dense row-split (`--hybrid-auto` / `--cpu-gpu-split F`) and MoE expert-split (`--n-cpu-moe N`, `--vram-reserve-mb N`, `-ot PATTERN=CPU|GPU`). When `--backend auto` finds both ROCm and Vulkan, it runs a quick `IQ4_XS` shootout and picks the faster backend.
   - **Exact `qwen4exp` architecture parity & MTP (`v3.13.0`)**: supports `llama`/`mistral`, `qwen2`/`qwen2moe`, `qwen3`/`qwen3moe`, and exact `Qwen4-35B-A3B` (`qwen4exp`: 4-stream Hyper-Connections with `down_inject`/`output_hc`, Engram PLE XOR n-gram hash + dilated depthwise causal conv on CPU mmap, Gated DeltaNet via `attn_qkv_gate`/`ssm_beta_alpha`, IMRoPE + sigmoid-gated GQA, per-layer `KvPool` skipping KV on recurrent layers for ~75% KV RAM savings, top-K MoE + shared expert, and `blk.40.nextn` MTP drafting), multi-shard GGUF v2/v3, multi-slot `-np`/`-kvu` LCP prefix reuse, lossless N-gram fallback drafting, and **sampler-level `reasoning_budget`** (advertises `supports_per_request_thinking_budget: true` and `kv_prefix_mutates_on_effort_change: false` in `/props` so effort changes never break the KV prefix cache).
-  - **Single-stream ROCm/HIP `qwen4exp` engine (`ferrum 0.3.0`, `v3.14.0`)**: `rust_backend/src/rocm_qwen4.rs` keeps all 40 trunk layers + `blk.40` MTP on one uninterrupted HIP stream using hardware `sudot4` (`__builtin_amdgcn_sudot4`) on RDNA3/4 (`gfx11*`/`gfx12*`) with portable `dp4a` fallback, on-GPU `Q8_1` activation quantization, priority-tiered VRAM placement with zero-copy `HIP_HOST_MALLOC_MAPPED` PCIe 5.0 overflow for MoE experts, non-overlapping GPU scratch arenas, CSR unique-expert batched MoE (`B_TILE=8`, `FERRUM_MOE_GZ`), fused `HC-Q8_1` Hyper-Connections, register-resident VGPR Gated DeltaNet, GPU `Q8_0`/`F16` KV cache + split-K online-softmax Flash-Decoding, KV-only MTP prefill/refresh + zero-sync 2-draft GPU chaining & batched `B=3` trunk verification with GPU snapshot rollback (`snap_bufs[2]`), and zero-stall mapped `N-1` recurrent prefix checkpointing. On `Qwen4-35B-A3B-UD-IQ4_XS` (`AMD Radeon RX 9070 XT 16 GB gfx1201, ROCm 7.2, PCIe 5.0 x16`), `ferrum 0.3.0` beats `llama.cpp` (`llama-server` Vulkan, `-c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2`) back-to-back across short/long cold & warm workloads:
-    | Workload (`temp=0`, thinking off) | Metric | `llama.exe` (Vulkan, `65K`) | `ferrum 0.3.0` (ROCm, `16K`) | `ferrum 0.3.0` (ROCm, `65K`) |
-    | --- | --- | ---: | ---: | ---: |
-    | Short cold (`24–34 tok`, `gen=64`) | wall / `pp` / `tg` | `1.492s` / `82.6 t/s` (`411.5ms`) / `59.4 t/s` | `1.431s` / `135.8 t/s` (`176.7ms`) / `54.9 t/s` | `1.433s` / `135.0 t/s` (`177.8ms`) / `55.1 t/s` |
-    | Short warm (prefix hit) | wall / `pp` / `tg` | `0.971s` / `59.0ms` (`cache_n=30`) / `71.9 t/s` | `0.888s` / `21.2ms` (`cache_n=23`) / `77.8 t/s` | `0.929s` / `22.1ms` (`cache_n=23`) / `74.1 t/s` |
-    | Long cold (`249–252 tok`, `gen=128`) | wall / `pp` / `tg` | `3.588s` / `171.7 t/s` (`1450.4ms`) / `59.7 t/s` | `3.333s` / `189.0 t/s` (`1333.3ms`) / `66.0 t/s` | `3.412s` / `184.6 t/s` (`1365.0ms`) / `64.1 t/s` |
-    | Long warm (prefix hit) | wall / `pp` / `tg` | `1.897s` / `56.1ms` (`cache_n=245`) / `69.1 t/s` | `1.808s` / `26.2ms` (`cache_n=251`) / `73.6 t/s` | `1.886s` / `27.0ms` (`cache_n=251`) / `70.6 t/s` |
-    Model load drops from `36.2s` (`ferrum 0.2.0`) to `12.2s` (`16K`) / `13.1s` (`65K`). In peak GPU clock windows during the same session, `ferrum 0.3.0` also reached `pp 387–392 t/s` (`643–651ms`) and `tg 89.7 t/s` (`2.129s` wall).
-  - **Production `llama-server` parity (`ferrum 0.3.1`, `v3.14.1`)**: adds `O(V)` top-K sampling and lossless Leviathan et al. (2023) stochastic MTP speculative verification at `temperature > 0` (`0.6`), exact Qwen4 XML tool/thinking prompt formatting (`<|im_start|>tool`, `<function=...><parameter=...>`, `--no-reasoning-preserve`), real-time SSE splitting of `delta.reasoning_content` / `delta.content` / `delta.tool_calls` with `stream_options.include_usage`, multi-alias `--alias a,b`, `llama-server`-compatible `/slots` & stderr telemetry lines, and `ferrum` process tracking in `harness_ui.py` (Windows PDH & Linux `/proc`).
+  - **Single-stream ROCm/HIP `qwen4exp` engine**: `rust_backend/src/rocm_qwen4.rs` keeps all 40 trunk layers + `blk.40` MTP on one uninterrupted HIP stream using hardware `sudot4` (`__builtin_amdgcn_sudot4`) on RDNA3/4 (`gfx11*`/`gfx12*`) with portable `dp4a` fallback, on-GPU `Q8_1` activation quantization, priority-tiered VRAM placement with zero-copy `HIP_HOST_MALLOC_MAPPED` PCIe 5.0 overflow for MoE experts, non-overlapping GPU scratch arenas, CSR unique-expert batched MoE (`B_TILE=8`, `FERRUM_MOE_GZ`), fused `HC-Q8_1` Hyper-Connections, register-resident VGPR Gated DeltaNet, GPU `Q8_0`/`F16` KV cache + split-K online-softmax Flash-Decoding, KV-only MTP prefill/refresh + zero-sync 2-draft GPU chaining & batched `B=3` trunk verification with GPU snapshot rollback (`snap_bufs[2]`), and zero-stall mapped `N-1` recurrent prefix checkpointing. On `Qwen4-35B-A3B-UD-IQ4_XS` (`AMD Radeon RX 9070 XT 16 GB gfx1201, ROCm 7.2, PCIe 5.0 x16`), model load takes `12.2s` (`16K`) / `13.1s` (`65K`), reaching `pp 135–189 t/s` (`387–392 t/s` peak) and `tg 64–78 t/s` (`89.7 t/s` peak).
+  - **Production OpenAI-compatible server & SSE (`ferrum 0.3.1+`)**: adds `O(V)` top-K sampling and lossless Leviathan et al. (2023) stochastic MTP speculative verification at `temperature > 0` (`0.6`), exact Qwen4 XML tool/thinking prompt formatting (`<|im_start|>tool`, `<function=...><parameter=...>`, `--no-reasoning-preserve`), real-time SSE splitting of `delta.reasoning_content` / `delta.content` / `delta.tool_calls` with `stream_options.include_usage`, multi-alias `--alias a,b`, `/slots` & stderr telemetry lines, and `ferrum` process tracking in `harness_ui.py` (Windows PDH & Linux `/proc`).
   - **`O(1)` 64K QSA Lightning Indexer, Unified Paged KV & On-GPU Top-K (`ferrum 0.4.0`, `v3.16.0`)**: true unified paged KV pool (`-kvu`, 256-token pages + compact 34-byte `Q8_0` blocks + LRU idle-slot tail eviction, reclaiming ~`792 MiB` VRAM for additional MoE layers and ~`1.58 GiB` unused CPU KV RAM), exact GPU QSA Lightning Indexer (`kpool=4`, `top_k=2048` across all 10 trunk full-attention layers and `blk.40` MTP for flat `O(1)` long-context scaling), `8:1` GQA shared-KV double-buffered LDS Split-K Flash-Attention (`split_k=16` decode / `split_k=4` prefill + `q4_gemm_bf16_b8`), 1-sync On-GPU exact Top-K (`K <= 64`, `480 B` mapped pairs replacing `3 MB` logit D2H at `temp > 0`), multi-threaded prefill embedding/PLE preparation, and exact Qwen4 `tiktoken` BPE pretokenization (`<function`, `<parameter`, `_exec`, single-digit `\p{N}`, UTF-16 surrogate pairs).
   - **Meta Muse Glimmer (`muse-glimmer` / `Muse-Glimmer-1.0` & `Muse-Glimmer-1.5-30B`) native optimization (`ferrum 0.5.1`, `v3.18.0`)**:
     - **Backend (`ferrum`)**: native `muse-glimmer` GGUF architecture (`16:1` / `32:2` GQA, `head_dim = 128`, `rope_theta = 500_000.0`, 1M context), **Ring-Buffer Sliding-Window Attention KV Cache** (`sliding_window = 2048`, `ring_cap = min(2 * W, n_ctx) = 4096` circular buffer across the 39/52 SWA layers — saving ~70–75% KV memory at 64K–1M context and bounding SWA decode to $O(1)$ `2,048` tokens while keeping multi-turn rewinds up to `2,048` tokens 100% corruption-free), selective interleaved **NORM RoPE** on SWA layers + **NoPE** on global full-attention layers, QK-Norm (`attn_q_norm`/`attn_k_norm`), dual post-norms (`attn_post_norm`/`ffn_post_norm`), fused `ffn_gate_up` SwiGLU, native channel-scoped `<|start|>assistant to=self<|message|>...<|eom|>` & ATEM `<atem:tools>` / `<atem:function_calls>` chat template + real-time `ChatSseSplitter`, terminal `<|eot|>` vs non-terminal `<|eom|>` stop-token discipline, KV-invariant `ThinkingGuard` injecting `<|eom|><|start|>assistant ` at budget limit, and 4-level `/props` effort (`["low", "medium", "high", "xhigh"]`).
@@ -94,12 +89,12 @@ An ultra-lightweight, **zero-dependency** (Python standard library only + zero-c
   - Records append-only redacted task & LLM telemetry to `<metrics_dir>/agent_runs.jsonl`, spreadsheet-ready `agent_runs.csv`, low-level `llm_calls.jsonl` (prefill/eval `t/s`, TTFT, KV hit %, LCP similarity, MTP draft acceptance & mean length, VRAM/GPU/CPU/RAM/power snapshot), and aggregated `model_comparison.json` (`metrics.enabled`, `metrics.dir`, `metrics.export_csv`, `metrics.log_llm_calls`).
   - Tracks per-model quality & efficiency (`completion_rate`, `avg_reward`, `median_steps`, `first_try_tool_pct`, `gate_rej/critic_rev`, `thinking_ratio_pct`, `tokens_per_completed_run`), latency/speed (`tg p50/p95/max`, `pp t/s`, `TTFT p50`, `effective_output_tps`), context-depth scaling buckets (`<8k` / `8k-16k` / `16k-32k` / `32k-64k` / `64k+`), hardware (`peak_vram`, `gpu_util`, `tok/W`), and head-to-head matched tasks (`task_hash`).
   - Run `python harness.py --report [--output-format json]` for a Markdown/JSON comparison leaderboard, or view it live in GUI `Analytics` / TUI `[3] Statistics` (`b` to rebuild).
-  - Full multi-slot (`/slots`) concurrent throughput aggregation and per-slot `S0`/`S1` display when `llama-server` runs with `-np 2+`.
-- **Unified `llama.cpp` telemetry dashboard, GUI & TUI (v3.8.0)**:
-  - Zero extra dependencies (`harness_ui.py`, lazy-imported only when launched via `--gui`, `--tui`, `--dash`, `--once`, or `qwen-harness-ui`). Unifies live `llama.cpp` monitoring (formerly standalone `llama-dash`) and the Agent Studio into one tool.
-  - **Zero-subprocess telemetry (`LlamaTelemetry`)**: persistent keep-alive HTTP/HTTPS socket client for `/slots`, `/props`, and `/v1/models`; incremental `server.err.log` tail (timing, MTP draft acceptance, graph reuse/realloc, recent task history); direct Windows PDH (`ctypes`) / Linux `/proc` & `/sys/class/drm` hardware collectors (GPU engine, VRAM, CPU total & per-core, RAM/commit, `llama` PID/WS/Private, disk/net I/O, optional `sensors.json`); and 240-sample ring buffers with `now`/`avg`/`p50`/`p95`/`max` stats.
-  - **4-tab ANSI TUI (`--tui` / `--dash [--interval S] [--log PATH] [--pid-file PATH]`, `--once [--width W --height H]`)**: zero-curses cross-platform UI with `color`/`mono` themes (`v`), CJK-exact box drawing, 2x half-block area graphs, sparklines, folded live stream, and **non-blocking inference server controls (`v3.15.0`)** — press **`o`** to turn the server ON/OFF (`Shift+O` to force stop when busy) and **`f`** to switch between `ferrum` and `llama.cpp` (persisted to `backend.provider`, port- and executable-verified stop, optional `backend.model_path`/`start_cmd`/`stop_cmd`): **`[1] Live Dash`** (Stream + Agent + Slot/KV + Last LLM/MTP + Throughput/KV/MTP/GPU/CPU/Cores/RAM/IO), **`[2] Workspace`** (interactive task runner + `/` memory search), **`[3] Statistics`** (wide inference/MTP/KV graphs, recent LLM tasks table, per-tool breakdown horizontal bars, RL reward trend, UCB1/RSI, `--doctor`, `/evolve`), and **`[4] Settings`** (grouped hot-reload editor with `.bak` backup).
-  - **4-tab SVG-chart Web GUI (`--gui [--ui-port PORT] [--no-open]`)**: loopback-only `ThreadingHTTPServer` with `#token=` + `X-Harness-Token` auth, SSE live updates, server `ON/OFF` & `Engine` toggle buttons, pause/interval/reset controls, RSS badge, and zero-CDN inline SVG dual-area/threshold/bar charts (Throughput, KV Hit & MTP Draft %, GPU & VRAM %, CPU/RAM & per-core grid, Context trajectory with 72%/88% mask/compact guides, Per-Tool breakdown, RL reward/$Q$ trend).
+  - Full multi-slot (`/slots`) concurrent throughput aggregation and per-slot `S0`/`S1` display when `ferrum serve` runs with `-np 2+`.
+- **Unified Ferrum telemetry dashboard, GUI & TUI**:
+  - Zero extra dependencies (`harness_ui.py`, lazy-imported only when launched via `--gui`, `--tui`, `--dash`, `--once`, or `ferrum-ui`). Unifies live Ferrum server & hardware monitoring and the Agent Studio into one tool.
+  - **Zero-subprocess telemetry (`FerrumTelemetry`)**: persistent keep-alive HTTP/HTTPS socket client for `/slots`, `/props`, and `/v1/models`; incremental `server.err.log` tail (timing, MTP draft acceptance, graph reuse/realloc, recent task history); direct Windows PDH (`ctypes`) / Linux `/proc` & `/sys/class/drm` hardware collectors (GPU engine, VRAM, CPU total & per-core, RAM/commit, `ferrum` PID/WS/Private, disk/net I/O, optional `sensors.json`); and 240-sample ring buffers with `now`/`avg`/`p50`/`p95`/`max` stats.
+  - **4-tab ANSI TUI (`--tui` / `--dash [--interval S] [--log PATH] [--pid-file PATH]`, `--once [--width W --height H]`)**: zero-curses cross-platform UI with `color`/`mono` themes (`v`), CJK-exact box drawing, 2x half-block area graphs, sparklines, folded live stream, and **non-blocking `ferrum serve` power control** — press **`o`** to turn the Ferrum server ON/OFF (`Shift+O` to force stop when busy; optional `backend.model_path`/`start_cmd`/`stop_cmd`): **`[1] Live Dash`** (Stream + Agent + Slot/KV + Last LLM/MTP + Throughput/KV/MTP/GPU/CPU/Cores/RAM/IO), **`[2] Workspace`** (interactive task runner + `/` memory search), **`[3] Statistics`** (wide inference/MTP/KV graphs, recent LLM tasks table, per-tool breakdown horizontal bars, RL reward trend, UCB1/RSI, `--doctor`, `/evolve`), and **`[4] Settings`** (grouped hot-reload editor with `.bak` backup).
+  - **4-tab SVG-chart Web GUI (`--gui [--ui-port PORT] [--no-open]`)**: loopback-only `ThreadingHTTPServer` with `#token=` + `X-Harness-Token` auth, SSE live updates, server `ON/OFF` button, pause/interval/reset controls, RSS badge, and zero-CDN inline SVG dual-area/threshold/bar charts (Throughput, KV Hit & MTP Draft %, GPU & VRAM %, CPU/RAM & per-core grid, Context trajectory with 72%/88% mask/compact guides, Per-Tool breakdown, RL reward/$Q$ trend).
 - **Seamless mid-task update resume (`checkpoint_schema: 2`)**: saves redacted full conversation `messages`, `read_records`, `seen_calls`, retry counters, and token calibration after every tool call, gate rejection, and critic revision. Automatically repairs dangling `tool_calls` if killed mid-batch, ignores already-completed checkpoints, and gracefully falls back to summary resume for legacy checkpoints.
 - **Great DX**: `--doctor`, `--init`, `--chat` interactive REPL, `--output-format json`, live event stream (`@@think`/`@@say`/`@@cmd`/`@@result`/`@@sys`), and atomic `status.json`.
 
@@ -125,17 +120,17 @@ ferrum agent -m /path/to/model.gguf "Inspect failing tests and fix them"
 ferrum tui
 ```
 
-### 1. Start `llama-server`
+### 1. Start `ferrum serve`
 
 ```bash
 # Linux / macOS
-./examples/start-llama-server.sh /path/to/Qwen3.5-35B-A3B.gguf
+./examples/start-ferrum-server.sh /path/to/Qwen4-35B-A3B.gguf
 
 # Windows PowerShell
-.\examples\start-llama-server.ps1 -ModelPath C:\models\Qwen3.5-35B-A3B.gguf
+.\examples\start-ferrum-server.ps1 -ModelPath C:\models\Qwen4-35B-A3B.gguf
 ```
 
-Key flags: `-fa on --jinja --reasoning-format deepseek --temp 0.6 --top-p 0.95 --top-k 20`.
+Key flags: `--backend auto --hybrid-auto -c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2`.
 
 ### 2. Run directly (no install) or install via `pip`
 
@@ -143,7 +138,7 @@ Key flags: `-fa on --jinja --reasoning-format deepseek --temp 0.6 --top-p 0.95 -
 # Check server connectivity, auto-detected model, n_ctx, shells, and MCP tools
 python harness.py --doctor
 
-# Optional: scaffold ~/.qwen-harness/config.json
+# Optional: scaffold ~/.ferrum-harness/config.json (or ferrum agent --init)
 python harness.py --init
 
 # Run a single task in the current repository
@@ -157,7 +152,7 @@ python harness.py --gui
 python harness.py --tui   # or --dash
 python harness.py --once  # print one plain-text unified dashboard frame
 # Or after pip install .:
-qwen-harness-ui
+ferrum-ui
 
 # Fast mode (skip quality gate and critic for quick tasks)
 python harness.py --mode fast "Summarize src/main.py"
@@ -165,7 +160,7 @@ python harness.py --mode fast "Summarize src/main.py"
 # JSON output (answer + stats + token usage)
 python harness.py --output-format json "Explain the CLI arguments"
 
-# Optional: install globally as `qwen-harness` (still zero dependencies)
+# Optional: install Python CLI globally as `ferrum-harness` / `ferrum-ui` (still zero dependencies)
 pip install .
 ```
 
@@ -173,10 +168,10 @@ pip install .
 
 Config lookup order:
 1. `--config <path>`
-2. `./qwen-harness.json`
-3. `~/.qwen-harness/config.json`
-4. `<harness_dir>/qwen-harness.json`
-5. Built-in defaults (`api_base=http://127.0.0.1:8080/v1`, `model=auto`, `write_root=.`, `think=high`, `quality.mode=strict`)
+2. `./ferrum-harness.json` (fallback: `./qwen-harness.json`)
+3. `~/.ferrum-harness/config.json` (fallback: `~/.qwen-harness/config.json`)
+4. `<harness_dir>/ferrum-harness.json` (fallback: `<harness_dir>/qwen-harness.json`)
+5. Built-in defaults (`api_base=http://127.0.0.1:8080/v1`, `backend.provider=ferrum`, `model=auto`, `write_root=.`, `think=auto`, `quality.mode=strict`)
 
 See [config.example.json](config.example.json) (minimal) and [examples/config.full.json](examples/config.full.json) (remote SSH, read roots, MCP servers, A2A, custom shell commands, optional heavy-command wrapper).
 
@@ -184,15 +179,15 @@ See [config.example.json](config.example.json) (minimal) and [examples/config.fu
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `api_base` | `http://127.0.0.1:8080/v1` | llama.cpp / OpenAI-compatible base URL (`LLAMA_API_BASE` or `QWEN_API`) |
-| `api_key_env` / `api_key_file` | `LLAMA_API_KEY` | Optional API key (also checks `QWEN_API_KEY`, `OPENAI_API_KEY`). Empty env falls back to file. |
+| `api_base` | `http://127.0.0.1:8080/v1` | Ferrum / OpenAI-compatible base URL (`FERRUM_API_BASE` or `QWEN_API`) |
+| `api_key_env` / `api_key_file` | `FERRUM_API_KEY` | Optional API key (also checks `QWEN_API_KEY`, `OPENAI_API_KEY`). Empty env falls back to file. |
 | `model` | `auto` | Auto-detected from `/v1/models` when `"auto"` |
 | `write_root` | `.` | Sandbox root for writes/edits |
 | `read_roots` | `{}` | Optional read-only path aliases (e.g. `{"docs": "~/docs"}` → `docs:README.md`) |
-| `think` | `high` | `off` / `low` / `med` / `high` (`allow_think_override: false` locks it) |
+| `think` | `auto` | `auto` / `off` / `low` / `med` / `high` / `xhigh` (`allow_think_override: false` locks it) |
 | `default_shell` | `auto` | Resolves `"auto"` to built-in stateful **`lsh`** (`llm_shell` / `ferrum sh`); explicit: `powershell`/`pwsh`/`cmd`/`bash`/`sh`/`direct` |
 | `quality.mode` | `strict` | `strict` / `standard` / `fast` |
-| `context.n_ctx` | `0` | `0` = auto-detect from llama.cpp `/props` (fallback `65536`) |
+| `context.n_ctx` | `0` | `0` = auto-detect from Ferrum `/props` (fallback `65536`) |
 | `context.mask_at_tokens` | `0` | `0` = 72% of usable prompt budget (`n_ctx - max_tokens`) |
 | `context.compact_at_tokens` | `0` | `0` = 88% of usable prompt budget |
 | `search` | `native_helper: true`, `prefer_rg: true`, `git_threads: 8` | Auto-compile `qh-fast`, prefer `rg`/`fd`, and thread count for `git grep` |
@@ -269,11 +264,11 @@ Optional remote config keys: `remote.aliases` (e.g. `{"proj": "/srv/projects"}`)
 python -m unittest discover -s tests -v
 ```
 
-Includes a mock `llama-server` end-to-end test, real stdio MCP round-trip test, A2A server auth/error tests, context scaling & hysteresis masking tests, checkpoint gate-preservation test, stdlib-only import audit, and private-data leak check.
+Includes a mock Ferrum server end-to-end test, real stdio MCP round-trip test, A2A server auth/error tests, context scaling & hysteresis masking tests, checkpoint gate-preservation test, stdlib-only import audit, no-`llama.cpp`-ties regression test, and private-data leak check.
 
 ## Limitations
 
-- Designed around single-slot or low-concurrency local `llama-server` instances (A2A server serializes agent execution while keeping `tasks/get` and agent-card responsive).
+- Designed around single-slot or low-concurrency local `ferrum serve` instances (A2A server serializes agent execution while keeping `tasks/get` and agent-card responsive).
 - MCP resources/prompts/sampling and A2A SSE streaming are not yet implemented.
 - Non-Python edits skip AST syntax checking (they still get `difflib` anchor recovery and single-occurrence safety).
 

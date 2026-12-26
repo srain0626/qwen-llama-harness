@@ -330,7 +330,7 @@ pub fn apply_rope_neox(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: u
     }
 }
 
-/// Apply interleaved NORM-style RoPE `(2*i, 2*i+1)` used by `llama.cpp` for `muse-glimmer` / Llama.
+/// Apply interleaved NORM-style RoPE `(2*i, 2*i+1)` used by `muse-glimmer` / Llama architectures.
 pub fn apply_rope_norm(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32) {
     let half = rope_dim / 2;
     let n_heads = vec.len() / head_dim;
