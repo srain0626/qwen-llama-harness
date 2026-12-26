@@ -206,6 +206,10 @@ __device__ __forceinline__ float f16_to_f32(uint16_t bits) {
     float res;
     asm("cvt.f32.f16 %0, %1;" : "=f"(res) : "h"(bits));
     return res;
+#elif defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC_RTC__) || defined(__HIP_PLATFORM_AMD__) || FERRUM_HAS_SUDOT4
+    _Float16 h;
+    __builtin_memcpy(&h, &bits, 2);
+    return (float)h;
 #else
     uint32_t s = ((uint32_t)(bits >> 15)) << 31;
     uint32_t e = (bits >> 10) & 0x1fu;
@@ -244,7 +248,7 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
 }
 
 __device__ __forceinline__ uint16_t rd_u16(const uint8_t* p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return *(const uint16_t*)p;
 }
 
 __device__ __forceinline__ uint32_t rd_u32_align2(const uint8_t* p) {
@@ -306,22 +310,30 @@ __device__ __constant__ uint8_t KVAL_IQ4NL_U8[16] = {
     1u, 13u, 25u, 38u, 53u, 69u, 89u, 113u
 };
 
-__device__ __forceinline__ int iq4_pack4_lo(uint32_t w) {
+__device__ __forceinline__ int iq4_pack4_bytes(uint32_t sel) {
+#if FERRUM_HAS_SUDOT4
+    // Register-only RDNA v_perm_b32 unpack of KVAL_IQ4NL_U8[0..15] (zero constant-mem loads).
+    const uint32_t sel3 = sel & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, sel3);
+    const uint32_t hi = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, sel3);
+    const uint32_t mask = ((sel >> 3) & 0x01010101u) * 0xffu;
+    return (int)((hi & mask) | (lo & ~mask));
+#else
     return (int)(
-        ((uint32_t)KVAL_IQ4NL_U8[ w        & 0x0fu])       |
-        ((uint32_t)KVAL_IQ4NL_U8[(w >>  8) & 0x0fu] <<  8) |
-        ((uint32_t)KVAL_IQ4NL_U8[(w >> 16) & 0x0fu] << 16) |
-        ((uint32_t)KVAL_IQ4NL_U8[(w >> 24) & 0x0fu] << 24)
+        ((uint32_t)KVAL_IQ4NL_U8[ sel        & 0x0fu])       |
+        ((uint32_t)KVAL_IQ4NL_U8[(sel >>  8) & 0x0fu] <<  8) |
+        ((uint32_t)KVAL_IQ4NL_U8[(sel >> 16) & 0x0fu] << 16) |
+        ((uint32_t)KVAL_IQ4NL_U8[(sel >> 24) & 0x0fu] << 24)
     );
+#endif
+}
+
+__device__ __forceinline__ int iq4_pack4_lo(uint32_t w) {
+    return iq4_pack4_bytes(w & 0x0f0f0f0fu);
 }
 
 __device__ __forceinline__ int iq4_pack4_hi(uint32_t w) {
-    return (int)(
-        ((uint32_t)KVAL_IQ4NL_U8[(w >>  4) & 0x0fu])       |
-        ((uint32_t)KVAL_IQ4NL_U8[(w >> 12) & 0x0fu] <<  8) |
-        ((uint32_t)KVAL_IQ4NL_U8[(w >> 20) & 0x0fu] << 16) |
-        ((uint32_t)KVAL_IQ4NL_U8[(w >> 28) & 0x0fu] << 24)
-    );
+    return iq4_pack4_bytes((w >> 4) & 0x0f0f0f0fu);
 }
 
 // ---- On-GPU Q8_1 Quantizer (1 wave / 32 floats, 4 waves / block) ----
@@ -397,25 +409,52 @@ extern "C" __global__ void embed_tok_f32(
 // ---- Batched Linear Kernels (1 wave = 1 row, 4 rows/block, up to 4 tokens/tile) ----
 // grid = ((rows+3)/4, (B+3)/4), writes out[b * out_stride + local_r]
 
-__device__ __forceinline__ float dot_iq4_xs_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+struct sb256_iq4_xs_u {
+    float dl;
+    int ib, half;
+    int p0, p1, p2, p3;
+};
+
+__device__ __forceinline__ sb256_iq4_xs_u unpack_iq4_xs_one(const uint8_t* blk, int sub) {
     int ib = sub >> 1;
     int half = sub & 1;
     float d = f16_to_f32(rd_u16(blk));
     uint16_t sh = rd_u16(blk + 2);
     const uint8_t* sl = blk + 4;
     int ls = (int)((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (int)(((sh >> (2 * ib)) & 3) << 4);
-    float dl = d * (float)(ls - 32);
     u32x2 w = *(const u32x2*)(blk + 8 + ib * 16 + half * 8);
-    const block_q8_1* xqb = xq_sb + ib;
-    int acc = 0;
-    acc = dp4a_s8(iq4_pack4_lo(w.x), xqb->qs[half * 2 + 0], acc);
-    acc = dp4a_s8(iq4_pack4_lo(w.y), xqb->qs[half * 2 + 1], acc);
-    acc = dp4a_s8(iq4_pack4_hi(w.x), xqb->qs[half * 2 + 4], acc);
-    acc = dp4a_s8(iq4_pack4_hi(w.y), xqb->qs[half * 2 + 5], acc);
-    return dl * xqb->d * (float)acc;
+    sb256_iq4_xs_u u;
+    u.dl = d * (float)(ls - 32);
+    u.ib = ib;
+    u.half = half * 2;
+    u.p0 = iq4_pack4_lo(w.x);
+    u.p1 = iq4_pack4_lo(w.y);
+    u.p2 = iq4_pack4_hi(w.x);
+    u.p3 = iq4_pack4_hi(w.y);
+    return u;
 }
 
-__device__ __forceinline__ float dot_q4_k_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+__device__ __forceinline__ float dot_iq4_xs_u(const sb256_iq4_xs_u& u, const block_q8_1* xq_sb) {
+    const block_q8_1* xqb = xq_sb + u.ib;
+    int acc = 0;
+    acc = dp4a_s8(u.p0, xqb->qs[u.half + 0], acc);
+    acc = dp4a_s8(u.p1, xqb->qs[u.half + 1], acc);
+    acc = dp4a_s8(u.p2, xqb->qs[u.half + 4], acc);
+    acc = dp4a_s8(u.p3, xqb->qs[u.half + 5], acc);
+    return u.dl * xqb->d * (float)acc;
+}
+
+__device__ __forceinline__ float dot_iq4_xs_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+    return dot_iq4_xs_u(unpack_iq4_xs_one(blk, sub), xq_sb);
+}
+
+struct sb256_q45_k_u {
+    float ds0, dm0, ds1, dm1;
+    int is, k4;
+    int lo0, lo1, hi0, hi1;
+};
+
+__device__ __forceinline__ sb256_q45_k_u unpack_q4_k_one(const uint8_t* blk, int sub) {
     int j = sub >> 2;
     int k4 = sub & 3;
     int is = j * 2;
@@ -425,18 +464,37 @@ __device__ __forceinline__ float dot_q4_k_one(const uint8_t* blk, int sub, const
     get_scale_min_k4(is, blk + 4, &s1, &m1);
     get_scale_min_k4(is + 1, blk + 4, &s2, &m2);
     u32x2 w = *(const u32x2*)(blk + 16 + j * 32 + k4 * 8);
-    const block_q8_1* x0 = xq_sb + is;
-    const block_q8_1* x1 = xq_sb + is + 1;
-    int a0 = dp4a_u8s8((int)(w.x & 0x0f0f0f0fu), x0->qs[k4 * 2 + 0], 0);
-    a0     = dp4a_u8s8((int)(w.y & 0x0f0f0f0fu), x0->qs[k4 * 2 + 1], a0);
-    int a1 = dp4a_u8s8((int)((w.x >> 4) & 0x0f0f0f0fu), x1->qs[k4 * 2 + 0], 0);
-    a1     = dp4a_u8s8((int)((w.y >> 4) & 0x0f0f0f0fu), x1->qs[k4 * 2 + 1], a1);
-    float r0 = d * (float)s1 * x0->d * (float)a0 - 0.25f * dmin * (float)m1 * x0->s;
-    float r1 = d * (float)s2 * x1->d * (float)a1 - 0.25f * dmin * (float)m2 * x1->s;
+    sb256_q45_k_u u;
+    u.ds0 = d * (float)s1;
+    u.dm0 = 0.25f * dmin * (float)m1;
+    u.ds1 = d * (float)s2;
+    u.dm1 = 0.25f * dmin * (float)m2;
+    u.is = is;
+    u.k4 = k4 * 2;
+    u.lo0 = (int)(w.x & 0x0f0f0f0fu);
+    u.lo1 = (int)(w.y & 0x0f0f0f0fu);
+    u.hi0 = (int)((w.x >> 4) & 0x0f0f0f0fu);
+    u.hi1 = (int)((w.y >> 4) & 0x0f0f0f0fu);
+    return u;
+}
+
+__device__ __forceinline__ float dot_q45_k_u(const sb256_q45_k_u& u, const block_q8_1* xq_sb) {
+    const block_q8_1* x0 = xq_sb + u.is;
+    const block_q8_1* x1 = xq_sb + u.is + 1;
+    int a0 = dp4a_u8s8(u.lo0, x0->qs[u.k4 + 0], 0);
+    a0     = dp4a_u8s8(u.lo1, x0->qs[u.k4 + 1], a0);
+    int a1 = dp4a_u8s8(u.hi0, x1->qs[u.k4 + 0], 0);
+    a1     = dp4a_u8s8(u.hi1, x1->qs[u.k4 + 1], a1);
+    float r0 = u.ds0 * x0->d * (float)a0 - u.dm0 * x0->s;
+    float r1 = u.ds1 * x1->d * (float)a1 - u.dm1 * x1->s;
     return r0 + r1;
 }
 
-__device__ __forceinline__ float dot_q5_k_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+__device__ __forceinline__ float dot_q4_k_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+    return dot_q45_k_u(unpack_q4_k_one(blk, sub), xq_sb);
+}
+
+__device__ __forceinline__ sb256_q45_k_u unpack_q5_k_one(const uint8_t* blk, int sub) {
     int j = sub >> 2;
     int k4 = sub & 3;
     int is = j * 2;
@@ -449,19 +507,22 @@ __device__ __forceinline__ float dot_q5_k_one(const uint8_t* blk, int sub, const
     u32x2 w = *(const u32x2*)(blk + 48 + j * 32 + k4 * 8);
     uint32_t m_lo = 0x01010101u << is;
     uint32_t m_hi = 0x01010101u << (is + 1);
-    uint32_t lo0 = (w.x & 0x0f0f0f0fu) | (((h.x & m_lo) >> is) << 4);
-    uint32_t lo1 = (w.y & 0x0f0f0f0fu) | (((h.y & m_lo) >> is) << 4);
-    uint32_t hi0 = ((w.x >> 4) & 0x0f0f0f0fu) | (((h.x & m_hi) >> (is + 1)) << 4);
-    uint32_t hi1 = ((w.y >> 4) & 0x0f0f0f0fu) | (((h.y & m_hi) >> (is + 1)) << 4);
-    const block_q8_1* x0 = xq_sb + is;
-    const block_q8_1* x1 = xq_sb + is + 1;
-    int a0 = dp4a_u8s8((int)lo0, x0->qs[k4 * 2 + 0], 0);
-    a0     = dp4a_u8s8((int)lo1, x0->qs[k4 * 2 + 1], a0);
-    int a1 = dp4a_u8s8((int)hi0, x1->qs[k4 * 2 + 0], 0);
-    a1     = dp4a_u8s8((int)hi1, x1->qs[k4 * 2 + 1], a1);
-    float r0 = d * (float)s1 * x0->d * (float)a0 - 0.25f * dmin * (float)m1 * x0->s;
-    float r1 = d * (float)s2 * x1->d * (float)a1 - 0.25f * dmin * (float)m2 * x1->s;
-    return r0 + r1;
+    sb256_q45_k_u u;
+    u.ds0 = d * (float)s1;
+    u.dm0 = 0.25f * dmin * (float)m1;
+    u.ds1 = d * (float)s2;
+    u.dm1 = 0.25f * dmin * (float)m2;
+    u.is = is;
+    u.k4 = k4 * 2;
+    u.lo0 = (int)((w.x & 0x0f0f0f0fu) | (((h.x & m_lo) >> is) << 4));
+    u.lo1 = (int)((w.y & 0x0f0f0f0fu) | (((h.y & m_lo) >> is) << 4));
+    u.hi0 = (int)(((w.x >> 4) & 0x0f0f0f0fu) | (((h.x & m_hi) >> (is + 1)) << 4));
+    u.hi1 = (int)(((w.y >> 4) & 0x0f0f0f0fu) | (((h.y & m_hi) >> (is + 1)) << 4));
+    return u;
+}
+
+__device__ __forceinline__ float dot_q5_k_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+    return dot_q45_k_u(unpack_q5_k_one(blk, sub), xq_sb);
 }
 
 __device__ __forceinline__ int pack_q6_sub4(uint32_t ql_nib, uint32_t qh_sh) {
@@ -474,7 +535,13 @@ __device__ __forceinline__ int pack_q6_sub4(uint32_t ql_nib, uint32_t qh_sh) {
     return (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
 }
 
-__device__ __forceinline__ float dot_q6_k_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+struct sb256_q6_k_u {
+    float s0, s1, s2, s3;
+    int h4, k8;
+    int p0, p1, p2, p3;
+};
+
+__device__ __forceinline__ sb256_q6_k_u unpack_q6_k_one(const uint8_t* blk, int sub) {
     int half = sub >> 3;
     int k8 = sub & 7;
     int l0 = k8 * 4;
@@ -486,20 +553,37 @@ __device__ __forceinline__ float dot_q6_k_one(const uint8_t* blk, int sub, const
     uint32_t ql0 = rd_u32_align2(ql_h + l0);
     uint32_t ql1 = rd_u32_align2(ql_h + 32 + l0);
     uint32_t qh0 = rd_u32_align2(qh_h + l0);
-    const block_q8_1* x0 = xq_sb + half * 4;
-    int a0 = dp4a_s8(pack_q6_sub4(ql0,      qh0),      x0[0].qs[k8], 0);
-    int a1 = dp4a_s8(pack_q6_sub4(ql1,      qh0 >> 2), x0[1].qs[k8], 0);
-    int a2 = dp4a_s8(pack_q6_sub4(ql0 >> 4, qh0 >> 4), x0[2].qs[k8], 0);
-    int a3 = dp4a_s8(pack_q6_sub4(ql1 >> 4, qh0 >> 6), x0[3].qs[k8], 0);
-    return d * (
-        (float)sc_h[is + 0] * x0[0].d * (float)a0 +
-        (float)sc_h[is + 2] * x0[1].d * (float)a1 +
-        (float)sc_h[is + 4] * x0[2].d * (float)a2 +
-        (float)sc_h[is + 6] * x0[3].d * (float)a3
-    );
+    sb256_q6_k_u u;
+    u.s0 = d * (float)sc_h[is + 0];
+    u.s1 = d * (float)sc_h[is + 2];
+    u.s2 = d * (float)sc_h[is + 4];
+    u.s3 = d * (float)sc_h[is + 6];
+    u.h4 = half * 4;
+    u.k8 = k8;
+    u.p0 = pack_q6_sub4(ql0,      qh0);
+    u.p1 = pack_q6_sub4(ql1,      qh0 >> 2);
+    u.p2 = pack_q6_sub4(ql0 >> 4, qh0 >> 4);
+    u.p3 = pack_q6_sub4(ql1 >> 4, qh0 >> 6);
+    return u;
 }
 
-#define DEFINE_GEMM_SB256(NAME, BLK_BYTES, DOT_FN) \
+__device__ __forceinline__ float dot_q6_k_u(const sb256_q6_k_u& u, const block_q8_1* xq_sb) {
+    const block_q8_1* x0 = xq_sb + u.h4;
+    int a0 = dp4a_s8(u.p0, x0[0].qs[u.k8], 0);
+    int a1 = dp4a_s8(u.p1, x0[1].qs[u.k8], 0);
+    int a2 = dp4a_s8(u.p2, x0[2].qs[u.k8], 0);
+    int a3 = dp4a_s8(u.p3, x0[3].qs[u.k8], 0);
+    return u.s0 * x0[0].d * (float)a0
+         + u.s1 * x0[1].d * (float)a1
+         + u.s2 * x0[2].d * (float)a2
+         + u.s3 * x0[3].d * (float)a3;
+}
+
+__device__ __forceinline__ float dot_q6_k_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
+    return dot_q6_k_u(unpack_q6_k_one(blk, sub), xq_sb);
+}
+
+#define DEFINE_GEMM_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w, \
     const block_q8_1* __restrict__ xq, \
@@ -517,11 +601,11 @@ extern "C" __global__ void NAME( \
     const uint8_t* row = w + (size_t)r * nb256 * BLK_BYTES; \
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f; \
     for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
-        const uint8_t* blk = row + bi * BLK_BYTES; \
-        s0 += DOT_FN(blk, sub, xq + (size_t)(b0 + 0) * nb32 + bi * 8); \
-        if (bn > 1) s1 += DOT_FN(blk, sub, xq + (size_t)(b0 + 1) * nb32 + bi * 8); \
-        if (bn > 2) s2 += DOT_FN(blk, sub, xq + (size_t)(b0 + 2) * nb32 + bi * 8); \
-        if (bn > 3) s3 += DOT_FN(blk, sub, xq + (size_t)(b0 + 3) * nb32 + bi * 8); \
+        const UNPACK_TY wu = UNPACK_FN(row + bi * BLK_BYTES, sub); \
+        s0 += DOT_U_FN(wu, xq + (size_t)(b0 + 0) * nb32 + bi * 8); \
+        if (bn > 1) s1 += DOT_U_FN(wu, xq + (size_t)(b0 + 1) * nb32 + bi * 8); \
+        if (bn > 2) s2 += DOT_U_FN(wu, xq + (size_t)(b0 + 2) * nb32 + bi * 8); \
+        if (bn > 3) s3 += DOT_U_FN(wu, xq + (size_t)(b0 + 3) * nb32 + bi * 8); \
     } \
     s0 = warp_sum(s0); \
     if (bn > 1) s1 = warp_sum(s1); \
@@ -535,12 +619,12 @@ extern "C" __global__ void NAME( \
     } \
 }
 
-DEFINE_GEMM_SB256(q4_gemm_iq4_xs, 136, dot_iq4_xs_one)
-DEFINE_GEMM_SB256(q4_gemm_q4_k,   144, dot_q4_k_one)
-DEFINE_GEMM_SB256(q4_gemm_q5_k,   176, dot_q5_k_one)
-DEFINE_GEMM_SB256(q4_gemm_q6_k,   210, dot_q6_k_one)
+DEFINE_GEMM_SB256(q4_gemm_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
+DEFINE_GEMM_SB256(q4_gemm_q4_k,   144, sb256_q45_k_u,  unpack_q4_k_one,   dot_q45_k_u)
+DEFINE_GEMM_SB256(q4_gemm_q5_k,   176, sb256_q45_k_u,  unpack_q5_k_one,   dot_q45_k_u)
+DEFINE_GEMM_SB256(q4_gemm_q6_k,   210, sb256_q6_k_u,   unpack_q6_k_one,   dot_q6_k_u)
 
-#define DEFINE_GEMM_SB256_B8(NAME, BLK_BYTES, DOT_FN) \
+#define DEFINE_GEMM_SB256_B8(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w, \
     const block_q8_1* __restrict__ xq, \
@@ -558,15 +642,15 @@ extern "C" __global__ void NAME( \
     const uint8_t* row = w + (size_t)r * nb256 * BLK_BYTES; \
     float s[8] = {0,0,0,0,0,0,0,0}; \
     for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
-        const uint8_t* blk = row + bi * BLK_BYTES; \
-        s[0] += DOT_FN(blk, sub, xq + (size_t)(b0 + 0) * nb32 + bi * 8); \
-        if (bn > 1) s[1] += DOT_FN(blk, sub, xq + (size_t)(b0 + 1) * nb32 + bi * 8); \
-        if (bn > 2) s[2] += DOT_FN(blk, sub, xq + (size_t)(b0 + 2) * nb32 + bi * 8); \
-        if (bn > 3) s[3] += DOT_FN(blk, sub, xq + (size_t)(b0 + 3) * nb32 + bi * 8); \
-        if (bn > 4) s[4] += DOT_FN(blk, sub, xq + (size_t)(b0 + 4) * nb32 + bi * 8); \
-        if (bn > 5) s[5] += DOT_FN(blk, sub, xq + (size_t)(b0 + 5) * nb32 + bi * 8); \
-        if (bn > 6) s[6] += DOT_FN(blk, sub, xq + (size_t)(b0 + 6) * nb32 + bi * 8); \
-        if (bn > 7) s[7] += DOT_FN(blk, sub, xq + (size_t)(b0 + 7) * nb32 + bi * 8); \
+        const UNPACK_TY wu = UNPACK_FN(row + bi * BLK_BYTES, sub); \
+        s[0] += DOT_U_FN(wu, xq + (size_t)(b0 + 0) * nb32 + bi * 8); \
+        if (bn > 1) s[1] += DOT_U_FN(wu, xq + (size_t)(b0 + 1) * nb32 + bi * 8); \
+        if (bn > 2) s[2] += DOT_U_FN(wu, xq + (size_t)(b0 + 2) * nb32 + bi * 8); \
+        if (bn > 3) s[3] += DOT_U_FN(wu, xq + (size_t)(b0 + 3) * nb32 + bi * 8); \
+        if (bn > 4) s[4] += DOT_U_FN(wu, xq + (size_t)(b0 + 4) * nb32 + bi * 8); \
+        if (bn > 5) s[5] += DOT_U_FN(wu, xq + (size_t)(b0 + 5) * nb32 + bi * 8); \
+        if (bn > 6) s[6] += DOT_U_FN(wu, xq + (size_t)(b0 + 6) * nb32 + bi * 8); \
+        if (bn > 7) s[7] += DOT_U_FN(wu, xq + (size_t)(b0 + 7) * nb32 + bi * 8); \
     } \
     _Pragma("unroll") \
     for (int t = 0; t < 8; ++t) { \
@@ -577,9 +661,9 @@ extern "C" __global__ void NAME( \
     } \
 }
 
-DEFINE_GEMM_SB256_B8(q4_gemm_q5_k_b8,   176, dot_q5_k_one)
-DEFINE_GEMM_SB256_B8(q4_gemm_q6_k_b8,   210, dot_q6_k_one)
-DEFINE_GEMM_SB256_B8(q4_gemm_iq4_xs_b8, 136, dot_iq4_xs_one)
+DEFINE_GEMM_SB256_B8(q4_gemm_q5_k_b8,   176, sb256_q45_k_u,  unpack_q5_k_one,   dot_q45_k_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_q6_k_b8,   210, sb256_q6_k_u,   unpack_q6_k_one,   dot_q6_k_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_iq4_xs_b8, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
 
 // Fast exact Q4_K header unpack for j in 0..3 using bit ops on the 3 scale/min uint32 words.
 __device__ __forceinline__ void unpack_sc_mn_pair(
@@ -1428,7 +1512,11 @@ extern "C" __global__ void moe_build_unique_k(
     __shared__ int cnt[256];
     __shared__ int cursor[256];
     __shared__ int eid_to_u[256];
+    __shared__ int sm_u[8];
+    __shared__ int sm_p[8];
     int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     if (tid < 256) cnt[tid] = 0;
     __syncthreads();
     for (int p = tid; p < total_pairs; p += blockDim.x) {
@@ -1436,22 +1524,43 @@ extern "C" __global__ void moe_build_unique_k(
         if (eid >= 0 && eid < n_exp) atomicAdd(&cnt[eid], 1);
     }
     __syncthreads();
+    int my_c = (tid < n_exp) ? cnt[tid] : 0;
+    int u_inc = (my_c > 0) ? 1 : 0;
+    int c_inc = my_c;
+    _Pragma("unroll")
+    for (int off = 1; off < 32; off <<= 1) {
+        int src = (lane >= off) ? (lane - off) : 0;
+        int tu = FERRUM_SHFL(u_inc, src);
+        int tc = FERRUM_SHFL(c_inc, src);
+        if (lane >= off) { u_inc += tu; c_inc += tc; }
+    }
+    if (lane == 31) {
+        sm_u[wid] = u_inc;
+        sm_p[wid] = c_inc;
+    }
+    __syncthreads();
     if (tid == 0) {
-        int u = 0;
-        int acc = 0;
-        for (int e = 0; e < n_exp; ++e) {
-            int c = cnt[e];
-            if (c > 0) {
-                eid_to_u[e] = u;
-                u_eids[u] = e;
-                u_off[u] = acc;
-                cursor[u] = acc;
-                acc += c;
-                u += 1;
-            }
+        int au = 0;
+        int ap = 0;
+        for (int w = 0; w < 8; ++w) {
+            int nu = sm_u[w];
+            int np = sm_p[w];
+            sm_u[w] = au;
+            sm_p[w] = ap;
+            au += nu;
+            ap += np;
         }
-        u_off[u] = acc;
-        *u_cnt_out = u;
+        u_off[au] = ap;
+        *u_cnt_out = au;
+    }
+    __syncthreads();
+    if (my_c > 0) {
+        int ui = sm_u[wid] + u_inc - 1;
+        int pi = sm_p[wid] + c_inc - my_c;
+        eid_to_u[tid] = ui;
+        u_eids[ui] = tid;
+        u_off[ui] = pi;
+        cursor[ui] = pi;
     }
     __syncthreads();
     for (int p = tid; p < total_pairs; p += blockDim.x) {
@@ -1464,7 +1573,7 @@ extern "C" __global__ void moe_build_unique_k(
     }
 }
 
-#define DEFINE_MOE_GU_GROUPED_SB256(NAME, BLK_BYTES, DOT_FN) \
+#define DEFINE_MOE_GU_GROUPED_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w_gate, \
     const uint8_t* __restrict__ w_up, \
@@ -1502,13 +1611,13 @@ extern "C" __global__ void NAME( \
         float sg[8] = {0,0,0,0,0,0,0,0}; \
         float su[8] = {0,0,0,0,0,0,0,0}; \
         for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
-            const uint8_t* bg = rg + bi * BLK_BYTES; \
-            const uint8_t* bu = ru + bi * BLK_BYTES; \
+            const UNPACK_TY ug = UNPACK_FN(rg + bi * BLK_BYTES, sub); \
+            const UNPACK_TY uu = UNPACK_FN(ru + bi * BLK_BYTES, sub); \
             _Pragma("unroll") \
             for (int t = 0; t < 8; ++t) { \
                 if (t < cnt) { \
-                    sg[t] += DOT_FN(bg, sub, xbs[t] + bi * 8); \
-                    su[t] += DOT_FN(bu, sub, xbs[t] + bi * 8); \
+                    sg[t] += DOT_U_FN(ug, xbs[t] + bi * 8); \
+                    su[t] += DOT_U_FN(uu, xbs[t] + bi * 8); \
                 } \
             } \
         } \
@@ -1523,11 +1632,11 @@ extern "C" __global__ void NAME( \
     } \
 }
 
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_iq4_xs, 136, dot_iq4_xs_one)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q4_k,   144, dot_q4_k_one)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q5_k,   176, dot_q5_k_one)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q4_k,   144, sb256_q45_k_u,  unpack_q4_k_one,   dot_q45_k_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q5_k,   176, sb256_q45_k_u,  unpack_q5_k_one,   dot_q45_k_u)
 
-#define DEFINE_MOE_DOWN_GROUPED_SB256(NAME, BLK_BYTES, DOT_FN) \
+#define DEFINE_MOE_DOWN_GROUPED_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w_down, \
     const block_q8_1* __restrict__ hq, \
@@ -1561,10 +1670,10 @@ extern "C" __global__ void NAME( \
         } \
         float sd[8] = {0,0,0,0,0,0,0,0}; \
         for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
-            const uint8_t* bd = rd + bi * BLK_BYTES; \
+            const UNPACK_TY ud = UNPACK_FN(rd + bi * BLK_BYTES, sub); \
             _Pragma("unroll") \
             for (int t = 0; t < 8; ++t) { \
-                if (t < cnt) sd[t] += DOT_FN(bd, sub, hbs[t] + bi * 8); \
+                if (t < cnt) sd[t] += DOT_U_FN(ud, hbs[t] + bi * 8); \
             } \
         } \
         _Pragma("unroll") \
@@ -1577,8 +1686,8 @@ extern "C" __global__ void NAME( \
     } \
 }
 
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q4_k, 144, dot_q4_k_one)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q5_k, 176, dot_q5_k_one)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q4_k, 144, sb256_q45_k_u, unpack_q4_k_one, dot_q45_k_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q5_k, 176, sb256_q45_k_u, unpack_q5_k_one, dot_q45_k_u)
 
 extern "C" __global__ void q4_gemm_bf16(
     const uint8_t* __restrict__ w,
@@ -1973,6 +2082,57 @@ extern "C" __global__ void moe_down_f32(
     for (int i = lane; i < cols; i += 32) sd += rd[i] * hb[i];
     sd = warp_sum(sd);
     if (lane == 0) down_part[(size_t)(b * top_k + s) * rows + r] = sd;
+}
+
+// Fused shared-expert gate + up + SwiGLU (Q8_0) + optional sigmoid router gate dot in 1 launch.
+// Eliminates 2 kernel launches and 2 intermediate fp32 buffers (sh_g, sh_u) per layer (~80 launches/step).
+extern "C" __global__ void moe_shexp_gu_swiglu_q8_0(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    const float* __restrict__ ginp_w,
+    const float* __restrict__ x_in,
+    float* __restrict__ sh_h,
+    float* __restrict__ sh_gate,
+    int cols, int sff, int b_cnt
+) {
+    int b = (int)blockIdx.y;
+    if (b >= b_cnt) return;
+    int lane = threadIdx.x & 31;
+    int sff_blocks = (sff + 3) / 4;
+    if ((int)blockIdx.x == sff_blocks) {
+        if (ginp_w && sh_gate && threadIdx.x < 32) {
+            float dot = 0.0f;
+            for (int j = lane; j < cols; j += 32) dot += ginp_w[j] * x_in[(size_t)b * cols + j];
+            dot = warp_sum(dot);
+            if (lane == 0) sh_gate[b] = sigmoid_f(dot);
+        }
+        return;
+    }
+    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    if (r >= sff) return;
+    int sub = lane & 7;
+    int nb = cols / 32;
+    const uint8_t* rg = wg + (size_t)r * nb * 34;
+    const uint8_t* ru = wu + (size_t)r * nb * 34;
+    const block_q8_1* xb0 = xq + (size_t)b * nb;
+    float sg = 0.0f, su = 0.0f;
+    for (int bi = (lane >> 3); bi < nb; bi += 4) {
+        const block_q8_1* xb = xb0 + bi;
+        float xd = xb->d;
+        int xq_v = xb->qs[sub];
+        const uint8_t* bg = rg + bi * 34;
+        const uint8_t* bu = ru + bi * 34;
+        float dg = f16_to_f32(rd_u16(bg));
+        float du = f16_to_f32(rd_u16(bu));
+        int qg = (int)rd_u32_align2(bg + 2 + sub * 4);
+        int qu = (int)rd_u32_align2(bu + 2 + sub * 4);
+        sg += dg * xd * (float)dp4a_s8(qg, xq_v, 0);
+        su += du * xd * (float)dp4a_s8(qu, xq_v, 0);
+    }
+    sg = warp_sum(sg);
+    su = warp_sum(su);
+    if (lane == 0) sh_h[(size_t)b * sff + r] = silu_f(sg) * su;
 }
 
 extern "C" __global__ void shexp_swiglu_dot(
@@ -4411,6 +4571,7 @@ struct Kernels {
     moe_down_f32: *mut core::ffi::c_void,
     moe_down_grp_q4_k: *mut core::ffi::c_void,
     moe_down_grp_q5_k: *mut core::ffi::c_void,
+    shexp_gu_swiglu_q8_0: *mut core::ffi::c_void,
     shexp_swiglu_dot: *mut core::ffi::c_void,
     moe_combine_shexp: *mut core::ffi::c_void,
     grouped_rms_norm: *mut core::ffi::c_void,
@@ -4790,6 +4951,7 @@ impl GpuStreamPlan {
             moe_down_f32: get_k("moe_down_f32")?,
             moe_down_grp_q4_k: get_k("moe_down_grp_q4_k")?,
             moe_down_grp_q5_k: get_k("moe_down_grp_q5_k")?,
+            shexp_gu_swiglu_q8_0: get_k("moe_shexp_gu_swiglu_q8_0")?,
             shexp_swiglu_dot: get_k("shexp_swiglu_dot")?,
             moe_combine_shexp: get_k("moe_combine_shexp")?,
             grouped_rms_norm: get_k("grouped_rms_norm_k")?,
@@ -7191,26 +7353,50 @@ impl GpuStreamPlan {
                 self.weights.get(&format!("{}.ffn_down_shexp.weight", pre)),
             ) {
                 let sff = sg.rows;
-                self.launch_gemm(rocm, sg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, sff);
-                self.launch_gemm(rocm, su, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, sff);
                 let ginp = self.weights.get(&format!("{}.ffn_gate_inp_shexp.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-                if !ginp.is_null() {
-                    let mut gp = self.sc.sh_g;
-                    let mut up = self.sc.sh_u;
+                if sg.qtype == GgmlType::Q8_0 && su.qtype == GgmlType::Q8_0 && sg.cols % 32 == 0 {
+                    let mut gp = sg.ptr;
+                    let mut up = su.ptr;
+                    let mut xq = self.sc.block_in_q;
                     let mut gw = ginp;
                     let mut xi = self.sc.block_in;
                     let mut hp = self.sc.sh_h;
                     let mut gt = self.sc.sh_gate;
+                    let mut ci = sg.cols as i32;
                     let mut ffi = sff as i32;
-                    let mut ne = cfg.n_embd as i32;
                     let mut bc = b_cnt as i32;
-                    let mut ps: [*mut core::ffi::c_void; 9] = [
-                        &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _, &mut gw as *mut _ as *mut _,
-                        &mut xi as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut gt as *mut _ as *mut _,
-                        &mut ffi as *mut _ as *mut _, &mut ne as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                    let mut ps: [*mut core::ffi::c_void; 10] = [
+                        &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _, &mut xq as *mut _ as *mut _,
+                        &mut gw as *mut _ as *mut _, &mut xi as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                        &mut gt as *mut _ as *mut _, &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                        &mut bc as *mut _ as *mut _,
                     ];
-                    let _ = rocm.raw_launch(self.k.shexp_swiglu_dot, ((sff as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
-                    sh_gate_ptr = self.sc.sh_gate;
+                    let gx = ((sff as u32) + 3) / 4 + if !ginp.is_null() { 1 } else { 0 };
+                    let _ = rocm.raw_launch(self.k.shexp_gu_swiglu_q8_0, gx, b_cnt as u32, 1, 128, 1, 1, 0, &mut ps);
+                    if !ginp.is_null() {
+                        sh_gate_ptr = self.sc.sh_gate;
+                    }
+                } else {
+                    self.launch_gemm(rocm, sg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, sff);
+                    self.launch_gemm(rocm, su, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, sff);
+                    if !ginp.is_null() {
+                        let mut gp = self.sc.sh_g;
+                        let mut up = self.sc.sh_u;
+                        let mut gw = ginp;
+                        let mut xi = self.sc.block_in;
+                        let mut hp = self.sc.sh_h;
+                        let mut gt = self.sc.sh_gate;
+                        let mut ffi = sff as i32;
+                        let mut ne = cfg.n_embd as i32;
+                        let mut bc = b_cnt as i32;
+                        let mut ps: [*mut core::ffi::c_void; 9] = [
+                            &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _, &mut gw as *mut _ as *mut _,
+                            &mut xi as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut gt as *mut _ as *mut _,
+                            &mut ffi as *mut _ as *mut _, &mut ne as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                        ];
+                        let _ = rocm.raw_launch(self.k.shexp_swiglu_dot, ((sff as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+                        sh_gate_ptr = self.sc.sh_gate;
+                    }
                 }
                 self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, b_cnt * sff);
                 self.launch_gemm(rocm, sd, self.sc.sh_h, self.sc.sh_hq, self.sc.sh_out, b_cnt, cfg.n_embd);
@@ -12802,7 +12988,7 @@ mod tests {
             "moe_gu_grp_iq4_xs", "moe_gu_grp_q4_k", "moe_gu_grp_q5_k",
             "moe_down_q4_k", "moe_down_q5_k", "moe_down_f32",
             "moe_down_grp_q4_k", "moe_down_grp_q5_k",
-            "shexp_swiglu_dot", "moe_combine_shexp",
+            "moe_shexp_gu_swiglu_q8_0", "shexp_swiglu_dot", "moe_combine_shexp",
             "grouped_rms_norm_k", "grouped_rms_norm_q8_1_k",
             "hc_post_down_k", "hc_post_down_q8_1_k",
             "hc_apply_gate_k", "hc_apply_gate_q8_1_k",

@@ -1,6 +1,6 @@
 [package]
 name = "ferrum"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Ferrum: zero-dependency pure-Rust hybrid CUDA/ROCm/Vulkan/CPU GGUF LLM inference engine & autonomous agent harness"
 license = "MIT"
