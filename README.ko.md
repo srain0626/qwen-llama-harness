@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0"/>
+  <img src="https://img.shields.io/badge/version-0.9.0-f59e0b?style=flat-square" alt="Version 0.9.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
   <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
@@ -69,9 +69,9 @@
   <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율 및 무타임아웃 비동기 백그라운드 전환 타임라인" width="880"/>
 </p>
 
-### 3. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.8.0`)
+### 3. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.9.0`)
 
-| 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.8.0`** |
+| 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.9.0`** |
 | :--- | :--- | :--- |
 | **외부 의존성** | npm / pip / Cargo 패키지 수십~수백 개 | **0 크레이트 / 0 pip 패키지** (`std` + Python 표준 라이브러리) |
 | **바이너리/배포 크기** | 수백 MB ~ 수 GB 분리 스택 | **`3.26 MB`** 단일 바이너리 (엔진 + 하네스 + 쉘 + TUI + 인스톨러) |

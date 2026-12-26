@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0"/>
+  <img src="https://img.shields.io/badge/version-0.9.0-f59e0b?style=flat-square" alt="Version 0.9.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
   <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
@@ -69,9 +69,9 @@ Measured on `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c
   <img src="assets/codesign-timeline.svg" alt="40-Step KV Cache Stability and Zero-Timeout Async Background Handoff" width="880"/>
 </p>
 
-### 3. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.8.0`)
+### 3. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.9.0`)
 
-| Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.8.0`** |
+| Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.9.0`** |
 | :--- | :--- | :--- |
 | **External dependencies** | Dozens–hundreds of npm/pip/Cargo packages | **0 crates / 0 pip packages** (`std` + Python stdlib) |
 | **Binary / runtime footprint** | Hundreds of MB – multi-GB stack | **`3.26 MB`** single stripped binary (engine + harness + shell + TUI + installer) |

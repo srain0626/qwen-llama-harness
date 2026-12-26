@@ -102,7 +102,7 @@
   <rect x="688" y="78" width="480" height="322" rx="14" fill="#111827" fill-opacity="0.92" stroke="#1F2B3F" stroke-width="1.2"/>
   <circle cx="706" cy="98" r="3.5" fill="#38BDF8"/>
   <text x="717" y="102.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">무타임아웃 비동기 백그라운드 전환</text>
-  <g><rect x="1088.0" y="88.0" width="66.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="1121.0" y="101.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#FBBF24">v0.8.0</text></g>
+  <g><rect x="1088.0" y="88.0" width="66.0" height="20.0" rx="10.0" fill="#172033" stroke="#293954" stroke-width="1"/><text x="1121.0" y="101.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.8" font-weight="700" fill="#FBBF24">v0.9.0</text></g>
   <line x1="704" y1="114" x2="1152" y2="114" stroke="#1E293B" stroke-width="1"/>
   <text x="708" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#FCA5A5">기존 블로킹 하네스 (타임아웃 = 작업 중단)</text>
   <rect x="708" y="148" width="440" height="44" rx="8" fill="#1A131A" stroke="#7F1D1D" stroke-opacity="0.7" stroke-width="1"/>
@@ -113,7 +113,7 @@
   <rect x="1030" y="158" width="108" height="24" rx="5" fill="#271C23" stroke="#7F1D1D" stroke-dasharray="3 2" stroke-width="1"/>
   <text x="1084" y="174" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" fill="#FCA5A5">재시도 루프 ↻</text>
   <line x1="708" y1="210" x2="1148" y2="210" stroke="#1E293B" stroke-width="1" stroke-dasharray="3 3"/>
-  <text x="708" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#4ADE80">Ferrum v0.8.0 (자동 백그라운드 + 병렬 작업 + 자동 주입)</text>
+  <text x="708" y="232" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#4ADE80">Ferrum v0.9.0 (자동 백그라운드 + 병렬 작업 + 자동 주입)</text>
   <rect x="708" y="242" width="440" height="86" rx="8" fill="#0F1B2B" stroke="#1E3A5F" stroke-width="1"/>
   <rect x="718" y="253" width="94" height="24" rx="5" fill="#271C0B" stroke="#F59E0B" stroke-width="1"/>
   <text x="765" y="269" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.2" font-weight="700" fill="#FBBF24">소프트 타임아웃</text>
@@ -136,5 +136,5 @@
   <rect x="1008" y="344" width="140" height="40" rx="9" fill="#151E2E" stroke="#243248" stroke-width="1"/>
   <text x="1078" y="361" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">Gate 가드</text>
   <text x="1078" y="376" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', Helvetica, Arial, sans-serif" font-size="9.3" fill="#94A3B8">미수신 종료 차단</text>
-  <text x="600" y="414" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.3" fill="#64748B">* 오른쪽 타임라인은 로컬·원격 SshMultiplexer에서 소프트 타임아웃 초과 시 프로세스를 강제 종료하지 않고 비동기 전환하는 v0.8.0 실제 동작 흐름입니다.</text>
+  <text x="600" y="414" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="9.3" fill="#64748B">* 오른쪽 타임라인은 로컬·원격 SshMultiplexer에서 소프트 타임아웃 초과 시 프로세스를 강제 종료하지 않고 비동기 전환하는 v0.9.0 실제 동작 흐름입니다.</text>
 </svg>
