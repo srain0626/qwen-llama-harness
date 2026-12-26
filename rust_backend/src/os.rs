@@ -569,12 +569,14 @@ pub enum ConsoleKey {
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct CpuTracker {
     prev_idle: u64,
     prev_total: u64,
     primed: bool,
 }
 
+#[allow(dead_code)]
 impl CpuTracker {
     pub fn sample(&mut self) -> HostMetrics {
         let mut hm = HostMetrics::default();

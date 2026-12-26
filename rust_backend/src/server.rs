@@ -928,10 +928,15 @@ fn generate_for_prompt(
         state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
         state.model.gpu_stream_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
-        let want_mtp = state.model.opts.spec_type == SpecType::DraftMtp
+        let want_dflash = state.model.opts.spec_type == SpecType::DraftDFlash
+            && state.model.has_gpu_dflash()
+            && state.model.opts.spec_draft_n_max > 0;
+        let want_mtp = !want_dflash
+            && state.model.opts.spec_type == SpecType::DraftMtp
             && state.model.cfg.n_nextn_layers > 0
             && state.model.opts.spec_draft_n_max > 0;
-        let want_ngram = !want_mtp
+        let want_ngram = !want_dflash
+            && !want_mtp
             && state.model.opts.spec_draft_n_max > 0
             && matches!(state.model.opts.spec_type, SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash);
         let is_greedy = params.temperature <= 1e-5;
@@ -1040,16 +1045,19 @@ fn generate_for_prompt(
             } else {
                 sampler.sample(&mut logits, &history, params)
             };
-            let emit_tok = |tid: u32, raw_text: &mut String, gen_ids: &mut Vec<u32>, history: &mut Vec<u32>, slot: &mut crate::kv_cache::Slot, guard: &mut ThinkingGuard, on_delta: &mut Option<&mut dyn FnMut(&str)>, finish_reason: &mut &str| -> bool {
+            let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
+            let emit_tok = |tid: u32, utf8_dec: &mut crate::tokenizer::Utf8StreamDecoder, raw_text: &mut String, gen_ids: &mut Vec<u32>, history: &mut Vec<u32>, slot: &mut crate::kv_cache::Slot, guard: &mut ThinkingGuard, on_delta: &mut Option<&mut dyn FnMut(&str)>, finish_reason: &mut &str| -> bool {
                 guard.observe(tid);
                 if state.model.tok.is_stop(tid) {
                     *finish_reason = "stop";
                     return true;
                 }
-                let piece = state.model.tok.decode_token(tid);
-                raw_text.push_str(&piece);
-                if let Some(cb) = on_delta.as_deref_mut() {
-                    cb(&piece);
+                let piece = utf8_dec.push_token(&state.model.tok, tid);
+                if !piece.is_empty() {
+                    raw_text.push_str(&piece);
+                    if let Some(cb) = on_delta.as_deref_mut() {
+                        cb(&piece);
+                    }
                 }
                 gen_ids.push(tid);
                 history.push(tid);
@@ -1068,21 +1076,30 @@ fn generate_for_prompt(
                 gen_ids.len() >= max_gen
             };
             if max_gen > 0 {
-                let stop0 = emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
+                let stop0 = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                 record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
                 if !stop0 {
                     while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
                         if let Some(forced) = guard.next_forced() {
                             let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
                             cur_tok = forced;
-                            let stp = emit_tok(cur_tok, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
+                            let stp = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                             record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
                             if stp {
                                 break;
                             }
                             continue;
                         }
-                        let step = if want_mtp {
+                        let step = if want_dflash {
+                            state.model.gpu_dflash_step_with_sampler(
+                                &mut slot,
+                                cur_tok,
+                                state.model.opts.spec_draft_n_max,
+                                &mut sampler,
+                                &history,
+                                params,
+                            )
+                        } else if want_mtp {
                             state.model.gpu_mtp_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
@@ -1111,7 +1128,7 @@ fn generate_for_prompt(
                                 let mut stop = false;
                                 for &tid in &out_toks {
                                     cur_tok = tid;
-                                    if emit_tok(tid, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
+                                    if emit_tok(tid, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason) {
                                         stop = true;
                                         break;
                                     }
@@ -1127,6 +1144,13 @@ fn generate_for_prompt(
                             }
                         }
                     }
+                }
+            }
+            let rem = utf8_dec.flush();
+            if !rem.is_empty() {
+                raw_text.push_str(&rem);
+                if let Some(cb) = on_delta.as_deref_mut() {
+                    cb(&rem);
                 }
             }
             state.model.gpu_stream_print_prof(&format!("task={} gen={}", task_id, gen_ids.len()));
@@ -1153,6 +1177,7 @@ fn generate_for_prompt(
             });
         }
 
+        let mut utf8_dec_cpu = crate::tokenizer::Utf8StreamDecoder::default();
         while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
             let next_id = if let Some(forced) = guard.next_forced() {
                 forced
@@ -1165,10 +1190,12 @@ fn generate_for_prompt(
                 finish_reason = "stop";
                 break;
             }
-            let piece = state.model.tok.decode_token(next_id);
-            raw_text.push_str(&piece);
-            if let Some(cb) = on_delta.as_deref_mut() {
-                cb(&piece);
+            let piece = utf8_dec_cpu.push_token(&state.model.tok, next_id);
+            if !piece.is_empty() {
+                raw_text.push_str(&piece);
+                if let Some(cb) = on_delta.as_deref_mut() {
+                    cb(&piece);
+                }
             }
             gen_ids.push(next_id);
             history.push(next_id);
@@ -1239,10 +1266,12 @@ fn generate_for_prompt(
                                 checkpoint_positions: slot.checkpoint_positions(),
                             });
                         }
-                        let dp = state.model.tok.decode_token(d_tok);
-                        raw_text.push_str(&dp);
-                        if let Some(cb) = on_delta.as_deref_mut() {
-                            cb(&dp);
+                        let dp = utf8_dec_cpu.push_token(&state.model.tok, d_tok);
+                        if !dp.is_empty() {
+                            raw_text.push_str(&dp);
+                            if let Some(cb) = on_delta.as_deref_mut() {
+                                cb(&dp);
+                            }
                         }
                         gen_ids.push(d_tok);
                         history.push(d_tok);
@@ -1253,6 +1282,13 @@ fn generate_for_prompt(
                         break;
                     }
                 }
+            }
+        }
+        let rem_cpu = utf8_dec_cpu.flush();
+        if !rem_cpu.is_empty() {
+            raw_text.push_str(&rem_cpu);
+            if let Some(cb) = on_delta.as_deref_mut() {
+                cb(&rem_cpu);
             }
         }
         let eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;

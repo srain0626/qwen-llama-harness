@@ -86,8 +86,11 @@ fn print_help() {
            -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | f32 (default: f16)\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
            --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\
-           --spec-type T             none | ngram | draft-mtp (default: none)\n\
-           --spec-draft-n-max N      Max speculative draft tokens (default: 0)",
+           -md, --model-draft PATH   DFlash2 draft GGUF model path\n\
+           -ngld, --n-gpu-layers-draft N  Draft GPU layers (accepted for compatibility)\n\
+           --spec-type T             none | ngram | draft-mtp | draft-dflash[,ngram-mod] (default: none)\n\
+           --spec-draft-n-max N      Max speculative draft tokens (default: 0; 15 with -md)\n\
+           --spec-draft-p-min F      DFlash2 confidence stop threshold (default: 0.5)",
         FERRUM_VERSION
     );
 }
@@ -250,9 +253,16 @@ fn main() {
                 }
                 if let Some(st) = v.get("spec_type").and_then(|x| x.as_str()) {
                     opts.spec_type = SpecType::parse(st);
+                    opts.spec_ngram_fallback = st.to_ascii_lowercase().contains("ngram");
                 }
                 if let Some(sdm) = v.get("spec_draft_n_max").and_then(|x| x.as_usize()) {
                     opts.spec_draft_n_max = sdm;
+                }
+                if let Some(dm) = v.get("model_draft").or_else(|| v.get("draft_model")).and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    opts.draft_model_path = Some(PathBuf::from(dm));
+                }
+                if let Some(pm) = v.get("spec_draft_p_min").and_then(|x| x.as_f64()) {
+                    opts.spec_draft_p_min = pm as f32;
                 }
                 if let Some(na) = v.get("no_agent").and_then(|x| x.as_bool()) {
                     no_agent = na;
@@ -328,7 +338,23 @@ fn main() {
             | "--temp" | "--top-p" | "--top-k" | "--min-p" => {
                 let _ = next(&mut i);
             }
-            "--spec-type" => opts.spec_type = SpecType::parse(&next(&mut i)),
+            "--spec-type" => {
+                let st = next(&mut i);
+                opts.spec_type = SpecType::parse(&st);
+                opts.spec_ngram_fallback = st.to_ascii_lowercase().contains("ngram");
+            }
+            "-md" | "--model-draft" => {
+                let p = next(&mut i);
+                if !p.is_empty() {
+                    opts.draft_model_path = Some(PathBuf::from(p));
+                }
+            }
+            "--spec-draft-p-min" | "--draft-p-min" => {
+                opts.spec_draft_p_min = next(&mut i).parse().unwrap_or(0.5);
+            }
+            "-ngld" | "--n-gpu-layers-draft" => {
+                let _ = next(&mut i);
+            }
             "--spec-draft-n-max" => opts.spec_draft_n_max = next(&mut i).parse().unwrap_or(0),
             "-p" | "--prompt" => prompt = next(&mut i),
             "-n" | "--n-predict" => max_tokens = next(&mut i).parse().unwrap_or(128),
@@ -448,7 +474,11 @@ fn main() {
             let ids = if ids.is_empty() { vec![0] } else { ids };
             let (sid, reuse_n, _) = pool.acquire_slot(&ids).unwrap();
             model.sync_gpu_slot_after_acquire(&pool.slots[sid], reuse_n);
-            let want_mtp = model.opts.spec_type == SpecType::DraftMtp
+            let want_dflash = model.opts.spec_type == SpecType::DraftDFlash
+                && model.has_gpu_dflash()
+                && model.opts.spec_draft_n_max > 0;
+            let want_mtp = !want_dflash
+                && model.opts.spec_type == SpecType::DraftMtp
                 && model.cfg.n_nextn_layers > 0
                 && model.opts.spec_draft_n_max > 0;
             if model.has_gpu_stream() {
@@ -459,13 +489,26 @@ fn main() {
                 let mut gen = 0usize;
                 let mut dp_tot = 0usize;
                 let mut da_tot = 0usize;
+                let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
+                let mut greedy_sp = SamplingParams::default();
+                greedy_sp.temperature = 0.0;
+                let mut cli_sampler = Sampler::new(42);
                 let t1 = Instant::now();
                 if let Some(mut cur_tok) = first_opt {
                     if !model.tok.is_stop(cur_tok) && gen < max_tokens {
-                        print!("{}", model.tok.decode_token(cur_tok));
+                        print!("{}", utf8_dec.push_token(&model.tok, cur_tok));
                         gen += 1;
                         while gen < max_tokens && pool.slots[sid].n_past < pool.slots[sid].n_ctx {
-                            let step = if want_mtp {
+                            let step = if want_dflash {
+                                model.gpu_dflash_step_with_sampler(
+                                    &mut pool.slots[sid],
+                                    cur_tok,
+                                    model.opts.spec_draft_n_max,
+                                    &mut cli_sampler,
+                                    &ids,
+                                    &greedy_sp,
+                                )
+                            } else if want_mtp {
                                 model.gpu_mtp_step(&mut pool.slots[sid], cur_tok, model.opts.spec_draft_n_max)
                             } else {
                                 let (no, _) = model.eval_single_argmax(&mut pool.slots[sid], cur_tok);
@@ -481,7 +524,7 @@ fn main() {
                                             stop = true;
                                             break;
                                         }
-                                        print!("{}", model.tok.decode_token(tid));
+                                        print!("{}", utf8_dec.push_token(&model.tok, tid));
                                         gen += 1;
                                         cur_tok = tid;
                                     }
@@ -495,6 +538,7 @@ fn main() {
                         }
                     }
                 }
+                print!("{}", utf8_dec.flush());
                 let tg_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 println!();
                 eprintln!(

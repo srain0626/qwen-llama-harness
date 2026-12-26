@@ -15,7 +15,9 @@ use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::agent_tools::{atomic_write_str, expand_tilde, headless_command, iso_timestamp_now};
+use crate::agent_tools::{atomic_write_str, expand_tilde, iso_timestamp_now};
+#[cfg(windows)]
+use crate::agent_tools::headless_command;
 use crate::chat::json;
 use crate::os::generate_api_key;
 use crate::FERRUM_VERSION;

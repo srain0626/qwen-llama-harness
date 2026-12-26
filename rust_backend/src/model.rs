@@ -17,7 +17,7 @@ use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::hybrid::{GpuTensorBuf, HybridEngine, MultiGpuMode};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
 use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
-use crate::gpu_stream::{DualStreamPlan, LogitMode, GpuStreamPlan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK, MAX_LOGIT_B};
+use crate::gpu_stream::{DFlash2Engine, DualStreamPlan, LogitMode, GpuStreamPlan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK, MAX_LOGIT_B};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,12 +67,25 @@ pub enum SpecType {
 
 impl SpecType {
     pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ngram" | "ngram-simple" | "prompt-lookup" => Self::Ngram,
-            "draft-mtp" | "mtp" => Self::DraftMtp,
-            "draft-dflash" | "draft-dflash2" | "dflash" | "dflash2" => Self::DraftDFlash,
-            _ => Self::None,
+        let lower = s.trim().to_ascii_lowercase();
+        let mut best = Self::None;
+        for part in lower.split(',') {
+            match part.trim() {
+                "draft-dflash" | "draft-dflash2" | "dflash" | "dflash2" => {
+                    return Self::DraftDFlash;
+                }
+                "draft-mtp" | "mtp" => {
+                    best = Self::DraftMtp;
+                }
+                "ngram" | "ngram-mod" | "ngram-simple" | "prompt-lookup" => {
+                    if best == Self::None {
+                        best = Self::Ngram;
+                    }
+                }
+                _ => {}
+            }
         }
+        best
     }
 }
 
@@ -131,6 +144,9 @@ pub struct LoadOptions {
     pub ctv: KvQuant,
     pub spec_type: SpecType,
     pub spec_draft_n_max: usize,
+    pub spec_draft_p_min: f32,
+    pub spec_ngram_fallback: bool,
+    pub draft_model_path: Option<std::path::PathBuf>,
     pub vram_reserve_mb: u64,
     pub preserve_thinking: bool,
 }
@@ -148,6 +164,9 @@ impl Default for LoadOptions {
             ctv: KvQuant::F16,
             spec_type: SpecType::None,
             spec_draft_n_max: 0,
+            spec_draft_p_min: 0.5,
+            spec_ngram_fallback: false,
+            draft_model_path: None,
             vram_reserve_mb: 512,
             preserve_thinking: true,
         }
@@ -660,6 +679,7 @@ pub struct Model {
     ple_cache: Option<PleRowCache>,
     gpu_stream: Option<GpuStreamPlan>,
     dual_stream: Option<DualStreamPlan>,
+    dflash: Option<DFlash2Engine>,
     dual_step_mu: std::sync::Mutex<()>,
     pub gpu_bytes_uploaded: u64,
     pub cpu_bytes_resident: u64,
@@ -671,6 +691,14 @@ impl Drop for Model {
     fn drop(&mut self) {
         let dev0_opt = self.engine.gpu.as_ref().and_then(|g| g.as_stream_device());
         let dev1_opt = self.engine.gpu_peer.as_ref().and_then(|g| g.as_stream_device());
+        if let Some(mut df) = self.dflash.take() {
+            let t_single = self.gpu_stream.as_ref().zip(dev0_opt);
+            let t_dual = match (&self.dual_stream, dev0_opt, dev1_opt) {
+                (Some(d), Some(d0), Some(d1)) => Some((d, d0, d1)),
+                _ => None,
+            };
+            df.free_all(t_single, t_dual);
+        }
         if let (Some(mut dual), Some(dev0), Some(dev1)) = (self.dual_stream.take(), dev0_opt, dev1_opt) {
             dual.free_all(dev0, dev1);
         }
@@ -925,6 +953,63 @@ impl Model {
             }
         }
 
+        let mut opts = opts;
+        if opts.draft_model_path.is_some() {
+            if opts.spec_type == SpecType::None {
+                opts.spec_type = SpecType::DraftDFlash;
+            }
+            if opts.spec_draft_n_max == 0 {
+                opts.spec_draft_n_max = 15;
+            }
+        }
+        let mut dflash: Option<DFlash2Engine> = None;
+        if let Some(ref draft_path) = opts.draft_model_path {
+            if opts.spec_type == SpecType::DraftDFlash && (gpu_stream.is_some() || dual_stream.is_some()) {
+                match GgufModelFile::open(draft_path) {
+                    Ok(dgguf) => {
+                        let darc = Arc::new(dgguf);
+                        let mask_id = darc.get_u32("tokenizer.ggml.mask_token_id").unwrap_or(0);
+                        let mut mask_emb = vec![0.0f32; cfg.n_embd];
+                        if let Some(ti) = gguf.tensors.get("token_embd.weight") {
+                            let cols = ti.cols();
+                            let row_idx = (mask_id as usize).min(ti.rows().saturating_sub(1));
+                            let rb = ti.qtype.row_bytes(cols);
+                            let raw = gguf.tensor_bytes(ti);
+                            let n = mask_emb.len().min(cols);
+                            dequantize_row(ti.qtype, &raw[row_idx * rb..(row_idx + 1) * rb], &mut mask_emb[..n]);
+                        }
+                        let t_single = gpu_stream.as_ref().zip(stream_dev0);
+                        let t_dual = match (&dual_stream, stream_dev0, stream_dev1) {
+                            (Some(d), Some(d0), Some(d1)) => Some((d, d0, d1)),
+                            _ => None,
+                        };
+                        match DFlash2Engine::try_build(
+                            darc,
+                            &cfg,
+                            mask_emb,
+                            t_single,
+                            t_dual,
+                            opts.n_slots.max(1),
+                            opts.ctk,
+                            opts.ctv,
+                            eff_vram_reserve_mb,
+                        ) {
+                            Ok(df) => {
+                                gpu_bytes_uploaded = gpu_bytes_uploaded.saturating_add(df.vram_used_bytes());
+                                dflash = Some(df);
+                            }
+                            Err(e) => {
+                                eprintln!("ferrum-dflash2: failed to load {} ({}), continuing without DFlash2", draft_path.display(), e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("ferrum-dflash2: failed to open {} ({}), continuing without DFlash2", draft_path.display(), e);
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             gguf,
             cfg,
@@ -937,6 +1022,7 @@ impl Model {
             ple_cache,
             gpu_stream,
             dual_stream,
+            dflash,
             dual_step_mu: std::sync::Mutex::new(()),
             gpu_bytes_uploaded,
             cpu_bytes_resident,
@@ -1058,6 +1144,10 @@ impl Model {
 
     pub fn has_gpu_stream(&self) -> bool {
         self.gpu_stream.is_some() || self.dual_stream.is_some()
+    }
+
+    pub fn has_gpu_dflash(&self) -> bool {
+        self.dflash.is_some()
     }
 
     pub fn gpu_stream_reset_prof(&self) {
@@ -1204,6 +1294,9 @@ impl Model {
             if reuse_n == 0 {
                 dual.reset_slot_state(dev0, dev1, slot.id);
                 dual.on_slot_acquired(slot.id, 0);
+                if let Some(df) = &self.dflash {
+                    df.reset_slot_state(dev0, Some(dev1), slot.id);
+                }
             } else if slot.has_recurrent {
                 dual.restore_slot_recurrent_from_host(dev0, dev1, slot);
             }
@@ -1211,6 +1304,9 @@ impl Model {
             if reuse_n == 0 {
                 plan.reset_slot_state(rocm, slot.id);
                 plan.on_slot_acquired(slot.id, 0);
+                if let Some(df) = &self.dflash {
+                    df.reset_slot_state(rocm, None, slot.id);
+                }
             } else if slot.has_recurrent {
                 plan.restore_slot_recurrent_from_host(rocm, slot);
             }
@@ -1364,6 +1460,12 @@ impl Model {
                 let emb_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let has_next_tok = !is_last && offset + chunk < tokens.len();
                 let do_mtp_chunk = want_mtp && self.cfg.n_nextn_layers > 0 && (if has_next_tok { chunk >= 1 } else { chunk >= 2 });
+                let final_end_pos = slot.n_past + (tokens.len() - offset);
+                let do_dflash_chunk = self
+                    .dflash
+                    .as_ref()
+                    .map(|df| pos0 + chunk > final_end_pos.saturating_sub(df.swa_win()))
+                    .unwrap_or(false);
                 let snap0_b = if slot.has_recurrent {
                     if is_last && chunk >= 2 {
                         (chunk - 2) as i32
@@ -1388,7 +1490,7 @@ impl Model {
                 let trunk_ms: f64;
                 let mtp_kv_ms: f64;
                 let trunk_out = if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
-                    let _dg = if snap0_b >= 0 {
+                    let _dg = if snap0_b >= 0 || do_dflash_chunk {
                         Some(self.dual_step_mu.lock().unwrap())
                     } else {
                         None
@@ -1421,6 +1523,13 @@ impl Model {
                         } else {
                             let mtp_embs = &emb_batch[d..chunk * d];
                             let _ = dual.mtp_prefill_kv(dev0, dev1, slot.id, mtp_embs, pos0, chunk - 1);
+                        }
+                    }
+                    if do_dflash_chunk {
+                        if let Some(df) = &self.dflash {
+                            if let Err(e) = df.inject_kv(None, Some((dual, dev0, dev1)), slot.id, pos0, chunk) {
+                                eprintln!("ferrum-dflash2 prefill inject error: {}", e);
+                            }
                         }
                     }
                     drop(_dg);
@@ -1459,6 +1568,13 @@ impl Model {
                         } else {
                             let mtp_embs = &emb_batch[d..chunk * d];
                             let _ = prefill_guard.mtp_prefill_kv(rocm, &self.cfg, slot.id, mtp_embs, pos0, chunk - 1);
+                        }
+                    }
+                    if do_dflash_chunk {
+                        if let Some(df) = &self.dflash {
+                            if let Err(e) = df.inject_kv(Some((plan, rocm)), None, slot.id, pos0, chunk) {
+                                eprintln!("ferrum-dflash2 prefill inject error: {}", e);
+                            }
                         }
                     }
                     drop(prefill_guard);
@@ -3133,6 +3249,233 @@ impl Model {
             xn.copy_from_slice(x);
         }
         self.project_logits_raw(&xn)
+    }
+
+    /// True draft-then-verify batched DFlash2 block-diffusion decode cycle (`b_cnt = 1..=block_size`).
+    /// Runs DFlash2 `draft_block`, verifies all drafts in ONE target forward pass (`q4_gemm_q4_k_b16`),
+    /// injects committed target features back into DFlash2 SWA ring KV, and supports BOTH greedy and
+    /// exact lossless Leviathan stochastic rejection sampling!
+    pub fn gpu_dflash_step_with_sampler(
+        &self,
+        slot: &mut Slot,
+        cur_tok: u32,
+        n_draft: usize,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        params: &crate::sampler::SamplingParams,
+    ) -> Result<(usize, usize, Vec<u32>), String> {
+        let Some(df) = &self.dflash else {
+            return Err("dflash2 engine unavailable".to_string());
+        };
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        if dual_ctx.is_none() && single_ctx.is_none() {
+            return Err("gpu_stream unavailable".to_string());
+        }
+        let pos = slot.n_past;
+        if pos >= slot.n_ctx {
+            return Err("invalid slot pos for dflash step".to_string());
+        }
+        let d = self.cfg.n_embd;
+        let max_d = df.block_size().saturating_sub(1).min(MAX_LOGIT_B - 1);
+        let eff_max = n_draft.min(max_d).min(slot.n_ctx.saturating_sub(pos + 1));
+
+        let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
+        let step_guard = if dual_ctx.is_none() {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+
+        let mut cur_emb = vec![0.0f32; d];
+        self.embed_row(cur_tok, &mut cur_emb);
+
+        let rng_seed = params.seed.wrapping_add((pos as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let (mut drafts, q_rows) = if eff_max > 0 {
+            let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+            df.draft_block(
+                single_ctx,
+                t_dual,
+                slot.id,
+                cur_tok,
+                &cur_emb,
+                pos,
+                eff_max,
+                self.opts.spec_draft_p_min,
+                params.temperature,
+                rng_seed,
+            )?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let mut used_ngram_fallback = false;
+        if drafts.is_empty() && self.opts.spec_ngram_fallback && eff_max > 0 {
+            let tail_start = slot.tokens.len().saturating_sub(8191);
+            let mut lookup = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
+            lookup.extend_from_slice(&slot.tokens[tail_start..]);
+            lookup.push(cur_tok);
+            let ng = self.propose_ngram_drafts(&lookup, eff_max.min(6));
+            if !ng.is_empty() {
+                drafts = ng;
+                used_ngram_fallback = true;
+            }
+        }
+
+        let b_cnt = 1 + drafts.len();
+        let mut emb_batch = vec![0.0f32; b_cnt * d];
+        emb_batch[..d].copy_from_slice(&cur_emb);
+        for (i, &dt) in drafts.iter().enumerate() {
+            self.embed_row(dt, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
+        }
+
+        let is_greedy = params.temperature <= 1e-5;
+        let logit_mode = if is_greedy {
+            LogitMode::Argmax
+        } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
+            LogitMode::TopK(params.top_k)
+        } else {
+            LogitMode::Full
+        };
+
+        let trunk_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_trunk_batch(
+                dev0, dev1, slot.id, pos, b_cnt,
+                &emb_batch, &[], -1, -1, false,
+                logit_mode, false, false, true,
+            )
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_trunk_batch(
+                rocm, &self.cfg, slot.id, pos, b_cnt,
+                &emb_batch, &[], -1, -1, false,
+                logit_mode, false, false, true,
+            )
+        } else {
+            Err("gpu_stream unavailable".to_string())
+        };
+        let trunk_out = match trunk_res {
+            Ok(o) => o,
+            Err(e) => {
+                drop(step_guard);
+                drop(_dual_guard);
+                return Err(e);
+            }
+        };
+
+        let draft_proposed = drafts.len();
+        let mut accepted = 0usize;
+        let mut keep_b = 1usize;
+        let mut out_toks = Vec::with_capacity(b_cnt);
+        let use_stochastic_q = !is_greedy && !used_ngram_fallback && q_rows.len() == drafts.len();
+
+        if is_greedy {
+            let ids = &trunk_out.argmax_ids;
+            let mut all_ok = true;
+            for (i, &dt) in drafts.iter().enumerate() {
+                if ids[i] == dt {
+                    accepted += 1;
+                    keep_b += 1;
+                    out_toks.push(dt);
+                } else {
+                    out_toks.push(ids[i]);
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                out_toks.push(ids[drafts.len()]);
+            }
+        } else if !trunk_out.topk.is_empty() {
+            let rows = &trunk_out.topk;
+            let mut all_ok = true;
+            for (i, &dt) in drafts.iter().enumerate() {
+                let (ok, tok) = if use_stochastic_q {
+                    sampler.verify_or_sample_stochastic_from_topk(&rows[i], params, dt, &q_rows[i])
+                } else {
+                    sampler.verify_or_sample_from_topk(&rows[i], params, Some(dt))
+                };
+                out_toks.push(tok);
+                if ok {
+                    accepted += 1;
+                    keep_b += 1;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let (_, bonus) = sampler.verify_or_sample_from_topk(&rows[drafts.len()], params, None);
+                out_toks.push(bonus);
+            }
+        } else {
+            let logits_all = &trunk_out.logits;
+            let vocab = self.cfg.vocab_size;
+            let rp_active = (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0;
+            let mut tmp_hist = if rp_active {
+                let start = history.len().saturating_sub(params.repeat_last_n + b_cnt + 2);
+                let mut v = history[start..].to_vec();
+                if v.last().copied() != Some(cur_tok) {
+                    v.push(cur_tok);
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let mut all_ok = true;
+            for (i, &dt) in drafts.iter().enumerate() {
+                let row = &logits_all[i * vocab..(i + 1) * vocab];
+                let (ok, tok) = if use_stochastic_q {
+                    sampler.verify_or_sample_stochastic_draft(row, &tmp_hist, params, dt, &q_rows[i])
+                } else {
+                    sampler.verify_or_sample_draft(row, &tmp_hist, params, Some(dt))
+                };
+                out_toks.push(tok);
+                if ok {
+                    if rp_active {
+                        tmp_hist.push(tok);
+                    }
+                    accepted += 1;
+                    keep_b += 1;
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let (_, bonus) = sampler.verify_or_sample_draft(
+                    &logits_all[drafts.len() * vocab..(drafts.len() + 1) * vocab],
+                    &tmp_hist,
+                    params,
+                    None,
+                );
+                out_toks.push(bonus);
+            }
+        }
+
+        // Inject the `keep_b` committed tokens (`cur_tok` + accepted drafts) into DFlash2 SWA KV!
+        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+        if let Err(e) = df.inject_kv(single_ctx, t_dual, slot.id, pos, keep_b) {
+            drop(step_guard);
+            drop(_dual_guard);
+            return Err(e);
+        }
+        drop(step_guard);
+        drop(_dual_guard);
+
+        if draft_proposed > 0 {
+            let step_acc = accepted as f32 / draft_proposed as f32;
+            slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
+        }
+        slot.tokens.push(cur_tok);
+        for &dt in drafts.iter().take(keep_b - 1) {
+            slot.tokens.push(dt);
+        }
+        slot.ple_token_hist.push(cur_tok);
+        for &dt in drafts.iter().take(keep_b - 1) {
+            slot.ple_token_hist.push(dt);
+        }
+        slot.n_past = pos + keep_b;
+        Ok((draft_proposed, accepted, out_toks))
     }
 
     /// GPU-batched lossless Prompt-Lookup N-gram speculative decode cycle (`b_cnt = 1..=MAX_LOGIT_B`).

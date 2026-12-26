@@ -413,6 +413,7 @@ impl Tokenizer {
         String::from_utf8_lossy(&self.decode_token_bytes(id)).into_owned()
     }
 
+    #[allow(dead_code)]
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
@@ -440,6 +441,63 @@ impl Tokenizer {
             bytes.extend_from_slice(&self.decode_token_bytes(id));
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Stateful UTF-8 stream decoder that buffers incomplete trailing multi-byte sequences
+/// (e.g. 3-byte Hangul characters split across two byte-level BPE tokens on Muse-Glimmer)
+/// until the remaining bytes arrive, preventing spurious U+FFFD replacement characters.
+#[derive(Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() && self.pending.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid]) {
+                            out.push_str(prefix);
+                        }
+                        self.pending.drain(..valid);
+                    }
+                    match e.error_len() {
+                        None => break, // Incomplete trailing UTF-8 sequence; wait for next token.
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..bad_len.min(self.pending.len()));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn push_token(&mut self, tok: &Tokenizer, id: u32) -> String {
+        self.push_bytes(&tok.decode_token_bytes(id))
+    }
+
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
     }
 }
 
@@ -630,5 +688,29 @@ mod tests {
             ws_chunks,
             vec!["  ", " hello", " —", " 검증", "→완료", " ", "4", "2"]
         );
+    }
+
+    #[test]
+    fn utf8_stream_decoder_reassembles_split_hangul() {
+        let src = "쿼리(Query) 데이터 🚀 검증 완료";
+        let bytes = src.as_bytes();
+        for chunk_sz in [1usize, 2, 3, 4, 5] {
+            let mut dec = Utf8StreamDecoder::default();
+            let mut out = String::new();
+            for chunk in bytes.chunks(chunk_sz) {
+                out.push_str(&dec.push_bytes(chunk));
+            }
+            out.push_str(&dec.flush());
+            assert_eq!(out, src, "chunk_sz={}", chunk_sz);
+            assert!(!out.contains('\u{FFFD}'));
+        }
+        // Invalid lone byte followed by valid Hangul emits one U+FFFD and recovers cleanly.
+        let mut dec = Utf8StreamDecoder::default();
+        let mut mixed = vec![0xFFu8];
+        mixed.extend_from_slice("쿼".as_bytes());
+        let mut out = dec.push_bytes(&mixed[..2]);
+        out.push_str(&dec.push_bytes(&mixed[2..]));
+        out.push_str(&dec.flush());
+        assert_eq!(out, "\u{FFFD}쿼");
     }
 }

@@ -386,6 +386,99 @@ impl Sampler {
         self.cand_buf = cands;
         res
     }
+
+    fn verify_stochastic_cands(
+        &mut self,
+        cands: &[(usize, f32)],
+        draft_tok: u32,
+        q_dist: &[(u32, f32)],
+    ) -> (bool, u32) {
+        if cands.is_empty() {
+            return (false, 0);
+        }
+        let p_d = cands
+            .iter()
+            .find(|&&(id, _)| id as u32 == draft_tok)
+            .map(|&(_, p)| p)
+            .unwrap_or(0.0);
+        let q_d = q_dist
+            .iter()
+            .find(|&&(id, _)| id == draft_tok)
+            .map(|&(_, q)| q)
+            .unwrap_or(0.0);
+        if q_d <= 0.0 {
+            return (false, self.draw_from_cands(cands));
+        }
+        if p_d >= q_d || self.next_f32() < (p_d / q_d) {
+            return (true, draft_tok);
+        }
+        // Residual distribution w(x) = max(0, p(x) - q(x)); strictly supported inside `cands`.
+        let mut rem_sum = 0.0f32;
+        for &(id, p) in cands {
+            let q = q_dist
+                .iter()
+                .find(|&&(qid, _)| qid == id as u32)
+                .map(|&(_, qv)| qv)
+                .unwrap_or(0.0);
+            if p > q {
+                rem_sum += p - q;
+            }
+        }
+        if rem_sum <= 1e-9 {
+            return (false, self.draw_from_cands(cands));
+        }
+        let mut r = self.next_f32() * rem_sum;
+        let mut pick = cands[0].0 as u32;
+        for &(id, p) in cands {
+            let q = q_dist
+                .iter()
+                .find(|&&(qid, _)| qid == id as u32)
+                .map(|&(_, qv)| qv)
+                .unwrap_or(0.0);
+            let w = p - q;
+            if w > 0.0 {
+                pick = id as u32;
+                r -= w;
+                if r <= 0.0 {
+                    break;
+                }
+            }
+        }
+        (false, pick)
+    }
+
+    /// Exact lossless Leviathan et al. (2023) speculative verification against a stochastic
+    /// draft distribution `q_dist` (e.g. DFlash2).
+    pub fn verify_or_sample_stochastic_draft(
+        &mut self,
+        logits: &[f32],
+        history: &[u32],
+        params: &SamplingParams,
+        draft_tok: u32,
+        q_dist: &[(u32, f32)],
+    ) -> (bool, u32) {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution(logits, history, params, &mut cands);
+        let res = self.verify_stochastic_cands(&cands, draft_tok, q_dist);
+        self.cand_buf = cands;
+        res
+    }
+
+    /// Exact lossless Leviathan et al. (2023) speculative verification against a stochastic
+    /// draft distribution `q_dist` using pre-reduced GPU Top-K target logits.
+    pub fn verify_or_sample_stochastic_from_topk(
+        &mut self,
+        topk: &[(u32, f32)],
+        params: &SamplingParams,
+        draft_tok: u32,
+        q_dist: &[(u32, f32)],
+    ) -> (bool, u32) {
+        let mut cands = std::mem::take(&mut self.cand_buf);
+        Self::build_distribution_from_topk(topk, params, &mut cands);
+        let res = self.verify_stochastic_cands(&cands, draft_tok, q_dist);
+        self.cand_buf = cands;
+        res
+    }
 }
 
 /// KV-invariant sampler-level thinking budget controller.
@@ -560,5 +653,48 @@ mod tests {
                 s2.verify_or_sample_from_topk(&ranked, &sp, d)
             );
         }
+    }
+
+    #[test]
+    fn stochastic_dflash2_verify_matches_exact_target_distribution() {
+        let topk: Vec<(u32, f32)> = vec![(10, 2.2), (11, 1.8), (12, 1.1), (13, 0.4), (14, -0.3)];
+        let q_dist: Vec<(u32, f32)> = vec![(10, 0.15), (11, 0.50), (12, 0.25), (13, 0.05), (99, 0.05)];
+        let mut sp = SamplingParams::default();
+        sp.temperature = 0.9;
+        sp.top_k = 5;
+        sp.top_p = 1.0;
+
+        let mut target = Vec::new();
+        Sampler::build_distribution_from_topk(&topk, &sp, &mut target);
+        let mut exp_p = std::collections::HashMap::new();
+        for (id, p) in target {
+            exp_p.insert(id as u32, p as f64);
+        }
+
+        let n = 40_000usize;
+        let mut counts = std::collections::HashMap::<u32, usize>::new();
+        let mut s = Sampler::new(0x5a5a_1234);
+        for _ in 0..n {
+            // Draw draft token from q_dist
+            let mut u = s.next_f32();
+            let mut dtok = q_dist[0].0;
+            for &(id, q) in &q_dist {
+                u -= q;
+                if u <= 0.0 {
+                    dtok = id;
+                    break;
+                }
+            }
+            let (_, emitted) = s.verify_or_sample_stochastic_from_topk(&topk, &sp, dtok, &q_dist);
+            *counts.entry(emitted).or_insert(0) += 1;
+        }
+        let mut tv = 0.0f64;
+        for (&id, &p) in &exp_p {
+            let emp = *counts.get(&id).unwrap_or(&0) as f64 / n as f64;
+            tv += (emp - p).abs();
+        }
+        assert_eq!(*counts.get(&99).unwrap_or(&0), 0, "token outside target support must never be emitted");
+        tv *= 0.5;
+        assert!(tv < 0.015, "total variation distance too high: {:.4}", tv);
     }
 }
