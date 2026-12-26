@@ -763,6 +763,34 @@ extern "C" __global__ void q4_gemm_q4_k_b16(
     q4k_k8_opt_impl<4, 16, 1, 4>(w, xq, y, cols, rows, b_cnt, out_stride);
 }
 
+// High-occupancy M_TILE=16 (RG=1) Q4_K MMQ for medium-row matrices (`rows <= 2048`, e.g. `wq`/`wg` -> 128 CTAs on 68 SMs).
+extern "C" __global__ void q4_gemm_q4_k_b4_m16(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q4k_k8_opt_impl<4, 4, 2, 1>(w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+extern "C" __global__ void q4_gemm_q4_k_b8_m16(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q4k_k8_opt_impl<4, 8, 2, 1>(w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+extern "C" __global__ void q4_gemm_q4_k_b16_m16(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q4k_k8_opt_impl<4, 16, 1, 1>(w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
 // Fused coalesced Q4_K FFN gate+up+SwiGLU for b_cnt in 5..=8 (`M_TILE=32`, `N_TILE=8`, `KB=2`, `RG=2`).
 // Shares SMEM `sq4`/`sds` across gate & up and eliminates `ff_g`/`ff_u` global round-trips & SwiGLU launch.
 extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b8(
@@ -1431,45 +1459,14 @@ extern "C" __global__ void q4_gemm_bf16(
     }
 }
 
-extern "C" __global__ void q4_gemm_bf16_b8(
+// Coalesced SMEM-staged BF16 GEMM template (`cols % 64 == 0`, zero register spills).
+template<int WARPS, int N_TILE, int RG>
+__device__ void bf16_smem_impl(
     const uint8_t* __restrict__ w,
     const float* __restrict__ x,
     float* __restrict__ y,
     int cols, int rows, int b_cnt, int out_stride
 ) {
-    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
-    int b0 = (int)blockIdx.y * 8;
-    if (r >= rows || b0 >= b_cnt) return;
-    int bn = b_cnt - b0; if (bn > 8) bn = 8;
-    int lane = threadIdx.x & 31;
-    const uint16_t* row = (const uint16_t*)(w + (size_t)r * cols * 2);
-    float s[8] = {0,0,0,0,0,0,0,0};
-    for (int i = lane; i < cols; i += 32) {
-        float wv = bf16_to_f32(row[i]);
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            if (t < bn) s[t] += wv * x[(size_t)(b0 + t) * cols + i];
-        }
-    }
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        if (t < bn) {
-            float sv = warp_sum(s[t]);
-            if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
-        }
-    }
-}
-
-// Coalesced SMEM-staged BF16 GEMM (`M_TILE=32`, `N_TILE=4`, `RG=2`, `cols % 64 == 0`, zero register spills).
-extern "C" __global__ void q4_gemm_bf16_b16(
-    const uint8_t* __restrict__ w,
-    const float* __restrict__ x,
-    float* __restrict__ y,
-    int cols, int rows, int b_cnt, int out_stride
-) {
-    constexpr int WARPS = 4;
-    constexpr int N_TILE = 4;
-    constexpr int RG = 2;
     constexpr int ROWS_PER_WARP = 4 * RG;
     constexpr int M_TILE = WARPS * ROWS_PER_WARP;
     int tid = (int)threadIdx.x;
@@ -1543,6 +1540,49 @@ extern "C" __global__ void q4_gemm_bf16_b16(
             }
         }
     }
+}
+
+extern "C" __global__ void q4_gemm_bf16_b8(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    if ((cols & 63) == 0) {
+        bf16_smem_impl<4, 8, 1>(w, x, y, cols, rows, b_cnt, out_stride);
+        return;
+    }
+    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
+    int b0 = (int)blockIdx.y * 8;
+    if (r >= rows || b0 >= b_cnt) return;
+    int bn = b_cnt - b0; if (bn > 8) bn = 8;
+    int lane = threadIdx.x & 31;
+    const uint16_t* row = (const uint16_t*)(w + (size_t)r * cols * 2);
+    float s[8] = {0,0,0,0,0,0,0,0};
+    for (int i = lane; i < cols; i += 32) {
+        float wv = bf16_to_f32(row[i]);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < bn) s[t] += wv * x[(size_t)(b0 + t) * cols + i];
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t < bn) {
+            float sv = warp_sum(s[t]);
+            if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
+        }
+    }
+}
+
+// Coalesced SMEM-staged BF16 GEMM (`M_TILE=32`, `N_TILE=4`, `RG=2`, `cols % 64 == 0`, zero register spills).
+extern "C" __global__ void q4_gemm_bf16_b16(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    bf16_smem_impl<4, 4, 2>(w, x, y, cols, rows, b_cnt, out_stride);
 }
 
 extern "C" __global__ void q4_gemm_f16(
@@ -2973,8 +3013,8 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_is_q8, int sel_stride,
     int swa_win, int ring_cap, int ring_base, int non_causal_end
 ) {
-    __shared__ float sk_lds[2][256];
-    __shared__ float sv_lds[2][256];
+    __shared__ float sk_lds[8][256];
+    __shared__ float sv_lds[8][256];
 
     int group = n_heads / n_kv_heads;
     int g_tile = (group < 16) ? group : 16;
@@ -2986,8 +3026,9 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     int tid = threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
+    int n_warps = (int)(blockDim.x >> 5);
     int h = kvh * group + g0 + wid;
-    bool valid_h = ((g0 + wid) < group) && (h < n_heads);
+    bool valid_h = (wid < g_tile) && ((g0 + wid) < group) && (h < n_heads);
 
     int sel_n = (sel_pos_all && sel_len_all) ? sel_len_all[b] : -1;
     bool use_sel = (sel_n >= 0);
@@ -3018,52 +3059,59 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     size_t q8_stride = (size_t)n_kv_heads * nb_h * 34;
     int kv_dim = n_kv_heads * hd;
 
-    for (int idx = i0; idx < i1; ++idx) {
-        int buf = (idx - i0) & 1;
-        int t = use_sel ? sel_b[idx] : (start_t + idx);
-        int phys_pos = (ring_cap > 0)
-            ? (ring_base + (t % ring_cap))
-            : ((page_table[t >> 8] << 8) | (t & 255));
-        if (kv_is_q8) {
-            const uint8_t* kp = k_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
-            const uint8_t* vp = v_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
-            for (int d = tid; d < hd; d += blockDim.x) {
-                int bi = d >> 5;
-                int j = d & 31;
-                const uint8_t* kblk = kp + bi * 34;
-                const uint8_t* vblk = vp + bi * 34;
-                sk_lds[buf][d] = f16_to_f32(*(const uint16_t*)kblk) * (float)((const int8_t*)(kblk + 2))[j];
-                sv_lds[buf][d] = f16_to_f32(*(const uint16_t*)vblk) * (float)((const int8_t*)(vblk + 2))[j];
-            }
-        } else {
-            const uint16_t* kp = ((const uint16_t*)k_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
-            const uint16_t* vp = ((const uint16_t*)v_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
-            for (int d = tid; d < hd; d += blockDim.x) {
-                sk_lds[buf][d] = f16_to_f32(kp[d]);
-                sv_lds[buf][d] = f16_to_f32(vp[d]);
+    for (int base_idx = i0; base_idx < i1; base_idx += 8) {
+        int tile_n = i1 - base_idx;
+        if (tile_n > 8) tile_n = 8;
+        for (int s = wid; s < tile_n; s += n_warps) {
+            int idx = base_idx + s;
+            int t = use_sel ? sel_b[idx] : (start_t + idx);
+            int phys_pos = (ring_cap > 0)
+                ? (ring_base + (t % ring_cap))
+                : ((page_table[t >> 8] << 8) | (t & 255));
+            if (kv_is_q8) {
+                const uint8_t* kp = k_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
+                const uint8_t* vp = v_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
+                for (int d = lane; d < hd; d += 32) {
+                    int bi = d >> 5;
+                    int j = d & 31;
+                    const uint8_t* kblk = kp + bi * 34;
+                    const uint8_t* vblk = vp + bi * 34;
+                    sk_lds[s][d] = f16_to_f32(*(const uint16_t*)kblk) * (float)((const int8_t*)(kblk + 2))[j];
+                    sv_lds[s][d] = f16_to_f32(*(const uint16_t*)vblk) * (float)((const int8_t*)(vblk + 2))[j];
+                }
+            } else {
+                const uint16_t* kp = ((const uint16_t*)k_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+                const uint16_t* vp = ((const uint16_t*)v_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+                for (int d = lane; d < hd; d += 32) {
+                    sk_lds[s][d] = f16_to_f32(kp[d]);
+                    sv_lds[s][d] = f16_to_f32(vp[d]);
+                }
             }
         }
         __syncthreads();
 
         if (valid_h) {
-            float dot = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                int d = k * 32 + lane;
-                if (k < per_lane && d < hd) dot += qreg[k] * sk_lds[buf][d];
-            }
-            float sc = warp_sum_all(dot) * scale;
-            float m_new = (sc > m) ? sc : m;
-            float alpha = (m > -1e29f) ? __expf(m - m_new) : 0.0f;
-            float p = __expf(sc - m_new);
-            l = l * alpha + p;
-            m = m_new;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                int d = k * 32 + lane;
-                if (k < per_lane && d < hd) acc[k] = acc[k] * alpha + p * sv_lds[buf][d];
+            for (int s = 0; s < tile_n; ++s) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int d = k * 32 + lane;
+                    if (k < per_lane && d < hd) dot += qreg[k] * sk_lds[s][d];
+                }
+                float sc = warp_sum_all(dot) * scale;
+                float m_new = (sc > m) ? sc : m;
+                float alpha = (m > -1e29f) ? __expf(m - m_new) : 0.0f;
+                float p = __expf(sc - m_new);
+                l = l * alpha + p;
+                m = m_new;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int d = k * 32 + lane;
+                    if (k < per_lane && d < hd) acc[k] = acc[k] * alpha + p * sv_lds[s][d];
+                }
             }
         }
+        __syncthreads();
     }
 
     if (!valid_h) return;
@@ -3896,6 +3944,9 @@ struct Kernels {
     gemm_q4_k_mmq_b4: *mut core::ffi::c_void,
     gemm_q4_k_b8: *mut core::ffi::c_void,
     gemm_q4_k_b16: *mut core::ffi::c_void,
+    gemm_q4_k_b4_m16: *mut core::ffi::c_void,
+    gemm_q4_k_b8_m16: *mut core::ffi::c_void,
+    gemm_q4_k_b16_m16: *mut core::ffi::c_void,
     ffn_gu_swiglu_q4_k_b1_lds: *mut core::ffi::c_void,
     ffn_gu_swiglu_q4_k_b8: *mut core::ffi::c_void,
     logit_scale_softcap: *mut core::ffi::c_void,
@@ -3908,6 +3959,7 @@ struct Kernels {
     gemm_q8_0_row1: *mut core::ffi::c_void,
     gemm_q8_0_b8: *mut core::ffi::c_void,
     gemm_bf16: *mut core::ffi::c_void,
+    gemm_bf16_b8: *mut core::ffi::c_void,
     gemm_bf16_b16: *mut core::ffi::c_void,
     gemm_f16: *mut core::ffi::c_void,
     gemm_f32: *mut core::ffi::c_void,
@@ -4163,6 +4215,23 @@ pub struct PrefillChunkGuard<'a> {
     _guard: MutexGuard<'a, ()>,
 }
 
+#[inline]
+fn choose_gqa_split_k(eff_attend: usize, base_ctas: usize, max_sk: usize) -> usize {
+    if max_sk <= 1 || eff_attend < 32 {
+        return 1;
+    }
+    let by_len = ((eff_attend + 15) / 16).min(max_sk);
+    let need_occ = ((64 + base_ctas.max(1) - 1) / base_ctas.max(1)).min(by_len);
+    let base_sk = if eff_attend >= 512 {
+        16.min(max_sk)
+    } else if eff_attend >= 256 {
+        8.min(max_sk)
+    } else {
+        1
+    };
+    need_occ.max(base_sk).max(1)
+}
+
 unsafe impl Send for GpuStreamPlan {}
 unsafe impl Sync for GpuStreamPlan {}
 
@@ -4247,6 +4316,9 @@ impl GpuStreamPlan {
             gemm_q4_k_mmq_b4: get_k("q4_gemm_q4_k_mmq_b4")?,
             gemm_q4_k_b8: get_k("q4_gemm_q4_k_b8")?,
             gemm_q4_k_b16: get_k("q4_gemm_q4_k_b16")?,
+            gemm_q4_k_b4_m16: get_k("q4_gemm_q4_k_b4_m16")?,
+            gemm_q4_k_b8_m16: get_k("q4_gemm_q4_k_b8_m16")?,
+            gemm_q4_k_b16_m16: get_k("q4_gemm_q4_k_b16_m16")?,
             ffn_gu_swiglu_q4_k_b1_lds: get_k("q4_ffn_gate_up_swiglu_q4_k_b1_lds")?,
             ffn_gu_swiglu_q4_k_b8: get_k("q4_ffn_gate_up_swiglu_q4_k_b8")?,
             logit_scale_softcap: get_k("logit_scale_softcap_k")?,
@@ -4259,6 +4331,7 @@ impl GpuStreamPlan {
             gemm_q8_0_row1: get_k("q4_gemm_q8_0_row1")?,
             gemm_q8_0_b8: get_k("q4_gemm_q8_0_b8")?,
             gemm_bf16: get_k("q4_gemm_bf16")?,
+            gemm_bf16_b8: get_k("q4_gemm_bf16_b8")?,
             gemm_bf16_b16: get_k("q4_gemm_bf16_b16")?,
             gemm_f16: get_k("q4_gemm_f16")?,
             gemm_f32: get_k("q4_gemm_f32")?,
@@ -5228,15 +5301,21 @@ impl GpuStreamPlan {
                 else { (self.k.gemm_iq4_xs, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32) }
             }
             GgmlType::Q4K => {
-                if b_cnt == 1 && w.cols <= 10240 && w.cols % 256 == 0 && w.rows >= 512 {
+                if b_cnt == 1 && w.cols <= 10240 && w.cols % 256 == 0 && w.rows > 512 {
                     (self.k.gemm_q4_k_b1_lds, true, ((w.rows + 7) / 8) as u32, 1u32, 256u32)
-                } else if !use_b8 && w.rows < 512 && w.cols >= 512 && w.cols % 256 == 0 {
+                } else if !use_b8 && w.rows <= 512 && w.cols >= 512 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_row1, true, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
-                } else if use_b16 && w.rows >= 512 && w.cols % 256 == 0 {
+                } else if use_b16 && w.cols % 256 == 0 && w.rows <= 2048 {
+                    (self.k.gemm_q4_k_b16_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
+                } else if use_b16 && w.rows > 2048 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_b16, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
-                } else if use_b8 && w.rows >= 512 && w.cols % 256 == 0 {
+                } else if use_b8 && w.cols % 256 == 0 && w.rows <= 2048 {
+                    (self.k.gemm_q4_k_b8_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                } else if use_b8 && w.rows > 2048 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_b8, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
-                } else if b_cnt >= 2 && w.rows >= 512 && w.cols % 256 == 0 {
+                } else if b_cnt >= 2 && w.cols % 256 == 0 && w.rows <= 2048 {
+                    (self.k.gemm_q4_k_b4_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                } else if b_cnt >= 2 && w.rows > 2048 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_mmq_b4, true, ((w.rows + 31) / 32) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 } else {
                     (self.k.gemm_q4_k, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
@@ -5267,6 +5346,8 @@ impl GpuStreamPlan {
             GgmlType::BF16 => {
                 if use_b16 && w.cols % 64 == 0 {
                     (self.k.gemm_bf16_b16, false, ((w.rows + 31) / 32) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                } else if use_b8 && w.cols % 64 == 0 {
+                    (self.k.gemm_bf16_b8, false, ((w.rows + 15) / 16) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
                 } else {
                     (self.k.gemm_bf16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 }
@@ -5662,22 +5743,11 @@ impl GpuStreamPlan {
         }
 
         let eff_attend = if use_qsa_sel { cfg.idx_top_k + kpool } else { max_pos };
-        let split_k = if b_cnt <= 4 {
-            if eff_attend >= 512 {
-                16usize
-            } else if eff_attend >= 256 {
-                8usize
-            } else {
-                1usize
-            }
-        } else if eff_attend >= 256 {
-            PREFILL_SPLIT_K
-        } else {
-            1usize
-        };
         let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
+        let max_sk_b = if b_cnt <= MAX_LOGIT_B { MAX_SPLIT_K } else { PREFILL_SPLIT_K };
+        let split_k = choose_gqa_split_k(eff_attend, cfg.n_kv_heads * n_gtiles * b_cnt, max_sk_b);
         {
             let mut qp = self.sc.fa_q;
             let mut kc = slp.k_pool_ptr;
@@ -5717,7 +5787,7 @@ impl GpuStreamPlan {
                 (cfg.n_kv_heads * n_gtiles) as u32,
                 split_k as u32,
                 b_cnt as u32,
-                (g_tile * 32) as u32,
+                (g_tile.max(8) * 32) as u32,
                 1,
                 1,
                 0,
@@ -5887,22 +5957,11 @@ impl GpuStreamPlan {
 
         let max_pos = pos0 + b_cnt;
         let eff_attend = if slp.swa_win > 0 { max_pos.min(slp.swa_win) } else { max_pos };
-        let split_k = if b_cnt <= 4 {
-            if eff_attend >= 512 {
-                16usize
-            } else if eff_attend >= 256 {
-                8usize
-            } else {
-                1usize
-            }
-        } else if eff_attend >= 256 {
-            PREFILL_SPLIT_K
-        } else {
-            1usize
-        };
         let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
+        let max_sk_b = if b_cnt <= MAX_LOGIT_B { MAX_SPLIT_K } else { PREFILL_SPLIT_K };
+        let split_k = choose_gqa_split_k(eff_attend, cfg.n_kv_heads * n_gtiles * b_cnt, max_sk_b);
         {
             let mut qp = self.sc.fa_q;
             let mut kc = slp.k_pool_ptr;
@@ -5942,7 +6001,7 @@ impl GpuStreamPlan {
                 (cfg.n_kv_heads * n_gtiles) as u32,
                 split_k as u32,
                 b_cnt as u32,
-                (g_tile * 32) as u32,
+                (g_tile.max(8) * 32) as u32,
                 1,
                 1,
                 0,
@@ -10312,14 +10371,12 @@ impl DFlash2CpuData {
                     // tile lanes down to a lower threshold. Target verification stays 100% lossless!
                     let tile_aware = {
                         static TA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        *TA.get_or_init(|| std::env::var("FERRUM_DFLASH_TILE_AWARE").ok().as_deref() != Some("0"))
+                        *TA.get_or_init(|| std::env::var("FERRUM_DFLASH_TILE_AWARE").ok().as_deref() == Some("1"))
                     };
                     let eff_p_min = if tile_aware {
                         match p {
-                            3 | 7 => p_min,
-                            0..=2 => (p_min * 0.45).min(0.22),
-                            4..=6 => (p_min * 0.55).min(0.28),
-                            _ => (p_min * 0.65).min(0.32),
+                            0..=2 => p_min * 0.85,
+                            _ => p_min,
                         }
                     } else {
                         p_min
@@ -10577,7 +10634,7 @@ impl DFlash2Rank {
         let kv_dim_l = n_kv_local * cfg.head_dim;
         let conv_dyn_cols = 2 * cfg.conv_kernel_size * (d / cfg.conv_group_size);
         let q8_blk = 40usize;
-        let max_sk = mb_blk * PREFILL_SPLIT_K;
+        let max_sk = mb_blk * MAX_SPLIT_K;
 
         let dflash_feat_dev = alloc_d(mb_inj * in_cols_local * 4, &mut vram_used_bytes)?;
         let fc_in_q = alloc_d(mb_inj * ((in_cols_local + 31) / 32) * q8_blk, &mut vram_used_bytes)?;
@@ -10870,10 +10927,10 @@ impl DFlash2Rank {
 
         let end_pos = pos0 + b_cnt;
         let eff_attend = end_pos.min(cfg.swa_win);
-        let split_k = if eff_attend >= 256 { PREFILL_SPLIT_K } else { 1 };
         let group = (self.n_heads_local / self.n_kv_local).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
+        let split_k = choose_gqa_split_k(eff_attend, self.n_kv_local * n_gtiles * b_cnt, MAX_SPLIT_K);
         {
             let mut qp = self.fa_q;
             let mut kc = self.k_pools[l];
@@ -10910,7 +10967,7 @@ impl DFlash2Rank {
                 (self.n_kv_local * n_gtiles) as u32,
                 split_k as u32,
                 b_cnt as u32,
-                (g_tile * 32) as u32,
+                (g_tile.max(8) * 32) as u32,
                 1, 1, 0, &mut ps,
             );
         }
@@ -11480,7 +11537,7 @@ mod tests {
 
         for kname in [
             "quantize_q8_1", "embed_tok_q5_k", "embed_tok_f32",
-            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16",
+            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
             "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "q4_ffn_gate_up_swiglu_q4_k_b8", "logit_scale_softcap_k",
             "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
             "q4_lm_head_q6_k_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
