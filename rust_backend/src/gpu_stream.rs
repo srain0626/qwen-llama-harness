@@ -3517,6 +3517,50 @@ extern "C" __global__ void add_bf16_to_f32_k(
     if (i < n) dst[i] += bf16_to_f32(peer[i]);
 }
 
+// Fused non-P2P BF16 AllReduce receive + post-norm + residual add.
+// Reads `peer` over PCIe ONCE into dynamic SMEM `sv[d]` (0 SMEM when `norm_w == nullptr`)
+// and eliminates `104` kernel launches + `104` `block_out` VRAM round-trips per cycle!
+extern "C" __global__ void tp_add_bf16_rms_norm_res_add_k(
+    float* __restrict__ res,
+    const float* __restrict__ proj,
+    const uint16_t* __restrict__ peer,
+    const float* __restrict__ norm_w,
+    int d, float eps, int b_cnt
+) {
+    int b = (int)blockIdx.x;
+    if (b >= b_cnt) return;
+    size_t off = (size_t)b * d;
+    if (!norm_w) {
+        for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+            res[off + i] += proj[off + i] + bf16_to_f32(peer[off + i]);
+        }
+        return;
+    }
+    extern __shared__ float sv[];
+    float ss = 0.0f;
+    for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+        float v = proj[off + i] + bf16_to_f32(peer[off + i]);
+        sv[i] = v;
+        ss += v * v;
+    }
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    ss = warp_sum(ss);
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        int nw = blockDim.x >> 5;
+        float t = (lane < nw) ? sm[lane] : 0.0f;
+        t = warp_sum_all(t);
+        if (lane == 0) sm[0] = rsqrtf((t / (float)d) + eps);
+    }
+    __syncthreads();
+    float sc = sm[0];
+    for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+        res[off + i] += sv[i] * sc * norm_w[i];
+    }
+}
+
 // 36 B per 32 floats (1.125 B/elem vs 2.0 B BF16 -> 43.75% smaller non-P2P PCIe AllReduce payload!).
 struct FERRUM_ALIGN(4) q8_ar_blk {
     float d;
@@ -3921,6 +3965,7 @@ struct Kernels {
     moe_remap_ep: *mut core::ffi::c_void,
     pack_f32_to_bf16: *mut core::ffi::c_void,
     add_bf16_to_f32: *mut core::ffi::c_void,
+    tp_add_bf16_rms_norm_res_add: *mut core::ffi::c_void,
     pack_f32_to_q8_ar: *mut core::ffi::c_void,
     add_q8_ar_to_f32: *mut core::ffi::c_void,
     copy_strided_f32: *mut core::ffi::c_void,
@@ -4271,6 +4316,7 @@ impl GpuStreamPlan {
             moe_remap_ep: get_k("moe_remap_ep_k")?,
             pack_f32_to_bf16: get_k("pack_f32_to_bf16_k")?,
             add_bf16_to_f32: get_k("add_bf16_to_f32_k")?,
+            tp_add_bf16_rms_norm_res_add: get_k("tp_add_bf16_rms_norm_res_add_k")?,
             pack_f32_to_q8_ar: get_k("pack_f32_to_q8_ar_k")?,
             add_q8_ar_to_f32: get_k("add_q8_ar_to_f32_k")?,
             copy_strided_f32: get_k("copy_strided_f32_k")?,
@@ -5923,10 +5969,9 @@ impl GpuStreamPlan {
         self.launch_gemm(rocm, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, b_cnt, cfg.n_embd);
     }
 
-    unsafe fn launch_std_post_attn_add(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) {
+    fn std_post_attn_norm_ptr(&self, pre: &str) -> *mut core::ffi::c_void {
         let has_explicit_ffn_norm = self.weights.contains_key(&format!("{}.ffn_norm.weight", pre));
-        let paw = self
-            .weights
+        self.weights
             .get(&format!("{}.attn_post_norm.weight", pre))
             .or_else(|| {
                 if has_explicit_ffn_norm {
@@ -5936,7 +5981,19 @@ impl GpuStreamPlan {
                 }
             })
             .map(|w| w.ptr)
-            .unwrap_or(std::ptr::null_mut());
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    fn std_post_ffn_norm_ptr(&self, pre: &str) -> *mut core::ffi::c_void {
+        self.weights
+            .get(&format!("{}.ffn_post_norm.weight", pre))
+            .or_else(|| self.weights.get(&format!("{}.post_ffw_norm.weight", pre)))
+            .map(|w| w.ptr)
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    unsafe fn launch_std_post_attn_add(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) {
+        let paw = self.std_post_attn_norm_ptr(pre);
         let mut rp = self.sc.res_hc;
         let mut pp = self.sc.block_out;
         let mut wp = paw;
@@ -6080,12 +6137,7 @@ impl GpuStreamPlan {
     }
 
     unsafe fn launch_std_post_ffn_add(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) {
-        let fpw = self
-            .weights
-            .get(&format!("{}.ffn_post_norm.weight", pre))
-            .or_else(|| self.weights.get(&format!("{}.post_ffw_norm.weight", pre)))
-            .map(|w| w.ptr)
-            .unwrap_or(std::ptr::null_mut());
+        let fpw = self.std_post_ffn_norm_ptr(pre);
         let mut rp = self.sc.res_hc;
         let mut pp = self.sc.block_out;
         let mut wp = fpw;
@@ -8491,6 +8543,105 @@ impl Tp2StreamPlan {
         );
     }
 
+    unsafe fn all_reduce_block_out_and_postnorm(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        b_cnt: usize,
+        d: usize,
+        eps: f32,
+        pre: &str,
+        is_attn: bool,
+    ) {
+        let use_p2p_dma = self.p2p_ok && dev0.device_index() != dev1.device_index();
+        let use_bf16 = !use_p2p_dma && !self.q8_ar && self.bf16_ar;
+        if !use_bf16 || d > 10240 {
+            self.all_reduce_block_out(dev0, dev1, b_cnt, d);
+            for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                dev.set_device_active();
+                let r = &self.ranks[idx];
+                if is_attn {
+                    r.launch_std_post_attn_add(dev, &r.local_cfg, pre, b_cnt);
+                } else {
+                    r.launch_std_post_ffn_add(dev, &r.local_cfg, pre, b_cnt);
+                }
+            }
+            return;
+        }
+        let total_elems = b_cnt * d;
+        let count = self.ar_seq.get();
+        let seq = count % TP_EV_RING;
+        let slot = count % TP_RING_SLOTS;
+        self.ar_seq.set(count.wrapping_add(1));
+
+        let off = slot * self.ring_slot_bytes;
+        let w0 = (self.ring_own_dev[0] as *mut u8).add(off) as *mut core::ffi::c_void;
+        let w1 = (self.ring_own_dev[1] as *mut u8).add(off) as *mut core::ffi::c_void;
+
+        if count >= TP_RING_SLOTS {
+            let prev_seq = (count - TP_RING_SLOTS) % TP_EV_RING;
+            dev0.set_device_active();
+            let _ = dev0.raw_stream_wait_event(self.ev_done[1][prev_seq]);
+            dev1.set_device_active();
+            let _ = dev1.raw_stream_wait_event(self.ev_done[0][prev_seq]);
+        }
+
+        let gx = ((total_elems as u32) + 255) / 256;
+        dev0.set_device_active();
+        {
+            let mut sp = self.ranks[0].sc.block_out;
+            let mut dp = w0;
+            let mut n = total_elems as i32;
+            let mut ps: [*mut core::ffi::c_void; 3] = [
+                &mut sp as *mut _ as *mut _, &mut dp as *mut _ as *mut _, &mut n as *mut _ as *mut _,
+            ];
+            let _ = dev0.raw_launch(self.ranks[0].k.pack_f32_to_bf16, gx, 1, 1, 256, 1, 1, 0, &mut ps);
+            dev0.raw_event_record(self.ev_ready[0][seq]);
+        }
+        dev1.set_device_active();
+        {
+            let mut sp = self.ranks[1].sc.block_out;
+            let mut dp = w1;
+            let mut n = total_elems as i32;
+            let mut ps: [*mut core::ffi::c_void; 3] = [
+                &mut sp as *mut _ as *mut _, &mut dp as *mut _ as *mut _, &mut n as *mut _ as *mut _,
+            ];
+            let _ = dev1.raw_launch(self.ranks[1].k.pack_f32_to_bf16, gx, 1, 1, 256, 1, 1, 0, &mut ps);
+            dev1.raw_event_record(self.ev_ready[1][seq]);
+        }
+
+        let peer0 = (self.ring_peer_view[0] as *mut u8).add(off) as *mut core::ffi::c_void;
+        let peer1 = (self.ring_peer_view[1] as *mut u8).add(off) as *mut core::ffi::c_void;
+        for (idx, dev, ev_peer, peer_ptr) in [
+            (0usize, dev0, self.ev_ready[1][seq], peer0),
+            (1usize, dev1, self.ev_ready[0][seq], peer1),
+        ] {
+            dev.set_device_active();
+            let _ = dev.raw_stream_wait_event(ev_peer);
+            let r = &self.ranks[idx];
+            let nw = if is_attn {
+                r.std_post_attn_norm_ptr(pre)
+            } else {
+                r.std_post_ffn_norm_ptr(pre)
+            };
+            let smem = if nw.is_null() { 0u32 } else { (d * 4) as u32 };
+            let mut rp = r.sc.res_hc;
+            let mut pp = r.sc.block_out;
+            let mut pr = peer_ptr;
+            let mut wp = nw;
+            let mut di = d as i32;
+            let mut ep = eps;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 7] = [
+                &mut rp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut pr as *mut _ as *mut _,
+                &mut wp as *mut _ as *mut _, &mut di as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(r.k.tp_add_bf16_rms_norm_res_add, b_cnt as u32, 1, 1, 256, 1, 1, smem, &mut ps);
+            dev.raw_event_record(self.ev_done[idx][seq]);
+        }
+    }
+
     unsafe fn all_reduce_buf(
         &self,
         dev0: &dyn StreamGpuDevice,
@@ -8869,9 +9020,23 @@ impl Tp2StreamPlan {
             let snap0_1 = if snap0_b >= 0 { self.ranks[1].snap_bufs[0] } else { std::ptr::null_mut() };
             let snap1_1 = if snap1_b >= 0 { self.ranks[1].snap_bufs[1] } else { std::ptr::null_mut() };
 
+            let stream_prof = {
+                static SP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *SP.get_or_init(|| std::env::var("FERRUM_STREAM_PROF").ok().as_deref() == Some("1"))
+            };
+            let mut sp_attn_ns = 0u64;
+            let mut sp_ar_ns = 0u64;
+            let mut sp_ffn_ns = 0u64;
+            let sp_sync = |d0: &dyn StreamGpuDevice, d1: &dyn StreamGpuDevice| {
+                if stream_prof {
+                    let _ = d0.raw_stream_sync();
+                    let _ = d1.raw_stream_sync();
+                }
+            };
             for l in 0..cfg.n_layers {
                 let pre = format!("blk.{}", l);
                 if !cfg.arch.is_qwen4() {
+                    let tp0 = if stream_prof { Some(std::time::Instant::now()) } else { None };
                     for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                         dev.set_device_active();
                         let r = &self.ranks[idx];
@@ -8881,20 +9046,31 @@ impl Tp2StreamPlan {
                         );
                         r.launch_std_attn_layer(dev, &r.local_cfg, l, &pre, slot_id, r.slots[slot_id].pt_dev, pos0, b_cnt);
                     }
-                    self.all_reduce_block_out(dev0, dev1, b_cnt, d);
+                    sp_sync(dev0, dev1);
+                    let tp1 = tp0.map(|_| std::time::Instant::now());
+                    self.all_reduce_block_out_and_postnorm(dev0, dev1, b_cnt, d, cfg.post_norm_eps, &pre, true);
+                    sp_sync(dev0, dev1);
+                    let tp2 = tp1.map(|_| std::time::Instant::now());
 
                     for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                         dev.set_device_active();
                         let r = &self.ranks[idx];
-                        r.launch_std_post_attn_add(dev, &r.local_cfg, &pre, b_cnt);
                         let _ = r.launch_std_pre_ffn_norm_and_ffn(dev, &r.local_cfg, &pre, b_cnt);
                     }
-                    self.all_reduce_block_out(dev0, dev1, b_cnt, d);
+                    sp_sync(dev0, dev1);
+                    let tp3 = tp2.map(|_| std::time::Instant::now());
+                    self.all_reduce_block_out_and_postnorm(dev0, dev1, b_cnt, d, cfg.post_norm_eps, &pre, false);
+                    sp_sync(dev0, dev1);
+                    let tp4 = tp3.map(|_| std::time::Instant::now());
+                    if let (Some(a), Some(b), Some(c), Some(dd), Some(e)) = (tp0, tp1, tp2, tp3, tp4) {
+                        sp_attn_ns += b.duration_since(a).as_nanos() as u64;
+                        sp_ar_ns += c.duration_since(b).as_nanos() as u64 + e.duration_since(dd).as_nanos() as u64;
+                        sp_ffn_ns += dd.duration_since(c).as_nanos() as u64;
+                    }
 
                     for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                         dev.set_device_active();
                         let r = &self.ranks[idx];
-                        r.launch_std_post_ffn_add(dev, &r.local_cfg, &pre, b_cnt);
                         r.maybe_capture_dflash_tap(dev, l, r.sc.res_hc, d, b_cnt);
                     }
                     continue;
@@ -8980,6 +9156,7 @@ impl Tp2StreamPlan {
                 return Ok(TrunkBatchOut::default());
             }
 
+            let tp_lm0 = if stream_prof { Some(std::time::Instant::now()) } else { None };
             let head_b = if last_logit_only { 1 } else { b_cnt };
             for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                 dev.set_device_active();
@@ -8992,7 +9169,7 @@ impl Tp2StreamPlan {
                 r.launch_output_head_proj(dev, &r.local_cfg, res_head_src, head_b);
             }
 
-            match logit_mode {
+            let res = match logit_mode {
                 LogitMode::None => Ok(TrunkBatchOut::default()),
                 LogitMode::Argmax => {
                     self.launch_dual_argmax_with_margin(dev0, dev1, head_b, self.ranks[0].sc.argmax_out_dev, std::ptr::null_mut());
@@ -9059,7 +9236,22 @@ impl Tp2StreamPlan {
                     }
                     Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: Vec::new(), logits })
                 }
+            };
+            if stream_prof && !cfg.arch.is_qwen4() {
+                if let Some(lm0) = tp_lm0 {
+                    let lm_ns = lm0.elapsed().as_nanos() as u64;
+                    eprintln!(
+                        "ferrum-stream-prof: b={} attn={:.2}ms ffn={:.2}ms ar+post={:.2}ms lm={:.2}ms sum={:.2}ms",
+                        b_cnt,
+                        sp_attn_ns as f64 / 1e6,
+                        sp_ffn_ns as f64 / 1e6,
+                        sp_ar_ns as f64 / 1e6,
+                        lm_ns as f64 / 1e6,
+                        (sp_attn_ns + sp_ffn_ns + sp_ar_ns + lm_ns) as f64 / 1e6,
+                    );
+                }
             }
+            res
         }
     }
 
@@ -10113,8 +10305,28 @@ impl DFlash2CpuData {
                 if !sum.is_finite() || sum <= 0.0 {
                     break;
                 }
-                if p_min > 0.0 && (1.0 / sum) < p_min {
-                    break;
+                if p_min > 0.0 {
+                    // Hardware-tile-aware continuation: target Q4_K MMQ reads weights once per
+                    // N_TILE in {4, 8, 16}. Require full `p_min` when crossing into a costlier
+                    // tile (`p == 3` -> b_cnt 4->5, `p == 7` -> b_cnt 8->9), and fill already-paid
+                    // tile lanes down to a lower threshold. Target verification stays 100% lossless!
+                    let tile_aware = {
+                        static TA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        *TA.get_or_init(|| std::env::var("FERRUM_DFLASH_TILE_AWARE").ok().as_deref() != Some("0"))
+                    };
+                    let eff_p_min = if tile_aware {
+                        match p {
+                            3 | 7 => p_min,
+                            0..=2 => (p_min * 0.45).min(0.22),
+                            4..=6 => (p_min * 0.55).min(0.28),
+                            _ => (p_min * 0.65).min(0.32),
+                        }
+                    } else {
+                        p_min
+                    };
+                    if (1.0 / sum) < eff_p_min {
+                        break;
+                    }
                 }
                 let inv_s = 1.0 / sum;
                 for pr in &mut probs {
@@ -11297,7 +11509,7 @@ mod tests {
             "mtp_concat_eh_k",
             "argmax_stage1_k", "argmax_stage2_k",
             "topk_stage1_k", "topk_stage2_k",
-            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "dflash2_conv_k",
+            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "dflash2_conv_k",
         ] {
             let f = dev.module_get_fn(module, kname).unwrap_or_else(|e| panic!("missing kernel {}: {}", kname, e));
             assert!(!f.is_null(), "null kernel {}", kname);

@@ -3278,7 +3278,14 @@ impl Model {
         }
         let d = self.cfg.n_embd;
         let max_d = df.block_size().saturating_sub(1).min(MAX_LOGIT_B - 1);
-        let eff_max = n_draft.min(max_d).min(slot.n_ctx.saturating_sub(pos + 1));
+        let eff_max_raw = n_draft.min(max_d).min(slot.n_ctx.saturating_sub(pos + 1));
+        let eff_max = if eff_max_raw > 7 && slot.mtp_accept_ema < 0.72 {
+            7
+        } else if eff_max_raw > 3 && slot.tokens.len() >= 16 && slot.mtp_accept_ema > 0.0 && slot.mtp_accept_ema < 0.20 {
+            3
+        } else {
+            eff_max_raw
+        };
 
         let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
         let step_guard = if dual_ctx.is_none() {
