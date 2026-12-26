@@ -1769,14 +1769,14 @@ pub fn poll_console_key(timeout_ms: u64) -> Option<ConsoleKey> {
         }
         extern "C" {
             fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-            fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+            fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
         }
         let mut pfd = PollFd { fd: 0, events: 1, revents: 0 };
         if poll(&mut pfd, 1, timeout_ms.min(5000) as i32) <= 0 || (pfd.revents & 1) == 0 {
             return None;
         }
         let mut b = [0u8; 1];
-        if read(0, b.as_mut_ptr(), 1) != 1 {
+        if read(0, b.as_mut_ptr().cast(), 1) != 1 {
             return None;
         }
         match b[0] {
@@ -1790,7 +1790,7 @@ pub fn poll_console_key(timeout_ms: u64) -> Option<ConsoleKey> {
                     return Some(ConsoleKey::Esc);
                 }
                 let mut seq = [0u8; 4];
-                let n = read(0, seq.as_mut_ptr(), seq.len());
+                let n = read(0, seq.as_mut_ptr().cast(), seq.len());
                 if n <= 0 {
                     return Some(ConsoleKey::Esc);
                 }
@@ -1816,7 +1816,7 @@ pub fn poll_console_key(timeout_ms: u64) -> Option<ConsoleKey> {
                 };
                 let mut buf = [first, 0, 0, 0];
                 if need > 1 {
-                    let _ = read(0, buf[1..].as_mut_ptr(), need - 1);
+                    let _ = read(0, buf[1..].as_mut_ptr().cast(), need - 1);
                 }
                 std::str::from_utf8(&buf[..need]).ok().and_then(|s| s.chars().next()).map(ConsoleKey::Char)
             }
