@@ -3277,6 +3277,9 @@ impl Model {
             return Err("invalid slot pos for dflash step".to_string());
         }
         let d = self.cfg.n_embd;
+        let is_qwen4 = self.cfg.arch.is_qwen4();
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = is_qwen4 && self.tinfo("per_layer_token_embd.weight").is_some();
         let max_d = df.block_size().saturating_sub(1).min(MAX_LOGIT_B - 1);
         let eff_max_raw = n_draft.min(max_d).min(slot.n_ctx.saturating_sub(pos + 1));
         let allow_max15 = {
@@ -3355,6 +3358,20 @@ impl Model {
         for (i, nd) in tree_nodes.iter().enumerate() {
             self.embed_row(nd.tok, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
         }
+        let base_hist_len = slot.ple_token_hist.len();
+        let mut ple_batch = if has_ple { vec![0.0f32; b_cnt * ple_in_dim] } else { Vec::new() };
+        if is_qwen4 {
+            slot.ple_token_hist.push(cur_tok);
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[..ple_in_dim]);
+            }
+            for (i, nd) in tree_nodes.iter().enumerate() {
+                slot.ple_token_hist.push(nd.tok);
+                if has_ple {
+                    self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[(i + 1) * ple_in_dim..(i + 2) * ple_in_dim]);
+                }
+            }
+        }
 
         let is_linear_tree = tree_nodes.iter().enumerate().all(|(i, n)| n.parent == i && n.depth == i + 1);
         let (tree_depths_packed, tree_anc_packed) = if is_linear_tree {
@@ -3391,17 +3408,20 @@ impl Model {
             LogitMode::Full
         };
 
+        // `snap1_b == -2` captures recurrent DeltaNet/conv/PLE snapshots `0..b_cnt-2` into `snap_ring_buf` for qwen4exp DFlash2 rollback.
+        let use_snap_ring = is_qwen4 && b_cnt >= 2;
+        let snap1_flag = if use_snap_ring { -2i32 } else { -1i32 };
         let trunk_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
             dual.forward_trunk_batch_tree(
                 dev0, dev1, slot.id, pos, b_cnt,
-                &emb_batch, &[], -1, -1, false,
+                &emb_batch, &ple_batch, -1, snap1_flag, false,
                 logit_mode, false, false, true,
                 tree_depths_packed, tree_anc_packed,
             )
         } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
             sg.forward_trunk_batch_tree(
                 rocm, &self.cfg, slot.id, pos, b_cnt,
-                &emb_batch, &[], -1, -1, false,
+                &emb_batch, &ple_batch, -1, snap1_flag, false,
                 logit_mode, false, false, true,
                 tree_depths_packed, tree_anc_packed,
             )
@@ -3411,6 +3431,9 @@ impl Model {
         let trunk_out = match trunk_res {
             Ok(o) => o,
             Err(e) => {
+                if is_qwen4 {
+                    slot.ple_token_hist.truncate(base_hist_len);
+                }
                 drop(step_guard);
                 drop(_dual_guard);
                 return Err(e);
@@ -3521,6 +3544,16 @@ impl Model {
         }
 
         let keep_b = accepted_b.len();
+        if is_qwen4 {
+            slot.ple_token_hist.truncate(base_hist_len + keep_b);
+            if use_snap_ring && keep_b < b_cnt {
+                if let Some((dual, (dev0, dev1))) = dual_ctx {
+                    dual.restore_gpu_snap_ring(dev0, dev1, slot.id, keep_b - 1);
+                } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                    sg.restore_gpu_snap_ring(rocm, slot.id, keep_b - 1);
+                }
+            }
+        }
         if accepted_b.iter().enumerate().any(|(m, &bm)| bm != m) {
             if let Some((dual, (dev0, dev1))) = dual_ctx {
                 dual.compact_tree_kv_and_taps(dev0, dev1, slot.id, pos, &accepted_b);
@@ -3584,9 +3617,11 @@ impl Model {
         for &bm in &accepted_b[1..] {
             slot.tokens.push(tree_nodes[bm - 1].tok);
         }
-        slot.ple_token_hist.push(cur_tok);
-        for &bm in &accepted_b[1..] {
-            slot.ple_token_hist.push(tree_nodes[bm - 1].tok);
+        if !is_qwen4 {
+            slot.ple_token_hist.push(cur_tok);
+            for &bm in &accepted_b[1..] {
+                slot.ple_token_hist.push(tree_nodes[bm - 1].tok);
+            }
         }
         slot.n_past = pos + keep_b;
         Ok((draft_proposed, accepted, out_toks))

@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "0.10.1";
+pub const HARNESS_RS_VERSION: &str = "0.11.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
