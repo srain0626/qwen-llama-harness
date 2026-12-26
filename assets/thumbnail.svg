@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Ferrum — Zero-Dependency LLM Inference Engine and Autonomous Agent Harness">
+  <defs>
+    <radialGradient id="amberGlow" cx="16%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#EA580C" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="topGlow" cx="85%" cy="10%" r="42%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#293548"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94A3B8" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="8" y="8" width="1184" height="404" rx="24"/>
+    </clipPath>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="8" y="8" width="1184" height="404" rx="24" fill="#0B0F17" stroke="url(#borderGrad)" stroke-width="1.5"/>
+
+  <!-- Subtle engineering grid & ambient glows -->
+  <g clip-path="url(#cardClip)">
+    <rect x="8" y="8" width="1184" height="404" fill="url(#grid)"/>
+    <rect x="8" y="8" width="1184" height="404" fill="url(#amberGlow)"/>
+    <rect x="8" y="8" width="1184" height="404" fill="url(#topGlow)"/>
+    <!-- Minimalist top highlight line -->
+    <rect x="80" y="8" width="1040" height="2" fill="url(#accentGrad)" opacity="0.55"/>
+  </g>
+
+  <!-- Left geometric periodic-tile icon mark ("26 Fe") -->
+  <g transform="translate(88, 126)">
+    <rect x="0" y="0" width="144" height="144" rx="28" fill="#111827" stroke="url(#accentGrad)" stroke-width="2.5"/>
+    <rect x="8" y="8" width="128" height="128" rx="21" fill="none" stroke="#F59E0B" stroke-opacity="0.16" stroke-width="1"/>
+    <text x="24" y="34" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#F59E0B" letter-spacing="0.5">26</text>
+    <circle cx="116" cy="28" r="4" fill="#F59E0B" opacity="0.85"/>
+    <text x="72" y="96" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="68" font-weight="800" fill="#F8FAFC" letter-spacing="-2">Fe</text>
+    <rect x="34" y="114" width="76" height="4" rx="2" fill="url(#accentGrad)"/>
+  </g>
+
+  <!-- Subtle vertical divider -->
+  <line x1="258" y1="100" x2="258" y2="322" stroke="#1E293B" stroke-width="1"/>
+
+  <!-- Right content hierarchy -->
+  <g transform="translate(290, 0)">
+    <!-- Eyebrow -->
+    <text x="2" y="114" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#F59E0B" letter-spacing="2.2">ZERO-DEPENDENCY LLM ENGINE · AUTONOMOUS AGENT HARNESS</text>
+
+    <!-- Main wordmark + version pill -->
+    <text x="0" y="190" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="74" font-weight="800" fill="#F8FAFC" letter-spacing="-2.4">Ferrum</text>
+    <g transform="translate(268, 146)">
+      <rect x="0" y="0" width="76" height="30" rx="15" fill="#1C2434" stroke="#F59E0B" stroke-opacity="0.45" stroke-width="1.2"/>
+      <text x="38" y="20" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#FBBF24">v0.7.0</text>
+    </g>
+
+    <!-- Subtitle -->
+    <text x="2" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="20" font-weight="400" fill="#94A3B8">Hybrid CUDA · ROCm · Vulkan · CPU inference fused with a verification-first coding agent.</text>
+
+    <!-- Four balanced stat pills -->
+    <g transform="translate(0, 286)">
+      <!-- Pill 1 -->
+      <rect x="0" y="0" width="186" height="60" rx="12" fill="#111827" stroke="#243044" stroke-width="1.2"/>
+      <text x="16" y="26" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F8FAFC">0 Dependencies</text>
+      <text x="16" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">Rust std · Python stdlib</text>
+
+      <!-- Pill 2 -->
+      <rect x="202" y="0" width="166" height="60" rx="12" fill="#111827" stroke="#243044" stroke-width="1.2"/>
+      <text x="218" y="26" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F8FAFC">2.65 MB</text>
+      <text x="218" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">Single Native Binary</text>
+
+      <!-- Pill 3 -->
+      <rect x="384" y="0" width="210" height="60" rx="12" fill="#111827" stroke="#243044" stroke-width="1.2"/>
+      <text x="400" y="26" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F8FAFC">CUDA · ROCm · Vulkan</text>
+      <text x="400" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">+ Simultaneous AVX2 CPU</text>
+
+      <!-- Pill 4 -->
+      <rect x="610" y="0" width="222" height="60" rx="12" fill="#111827" stroke="#243044" stroke-width="1.2"/>
+      <text x="626" y="26" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F8FAFC">In-Process Agent</text>
+      <text x="626" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">Ledger · RL · 25+ Tools · TUI</text>
+    </g>
+  </g>
+</svg>
