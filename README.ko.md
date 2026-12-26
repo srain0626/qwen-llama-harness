@@ -42,13 +42,13 @@
 | **0** | **완전 무의존성 `3.26 MB` 단일 바이너리** | `Cargo.toml`의 `[dependencies]`와 `pyproject.toml`의 `dependencies`가 완전히 비어 있습니다. 실행 시 `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, `vulkan-1`(메모리 내 **SPIR-V 1.3** 바이트코드 생성기)을 동적 로드하므로 빌드 시 GPU SDK가 필요 없습니다. |
 | **⚡** | **무HTTP 인프로세스 통합 & 자동 백그라운드** | `ferrum agent -m model.gguf "<작업>"`으로 `Arc<ServerState>` 위에서 **HTTP/JSON 직렬화 오버헤드 0**으로 에이전트 루프를 직접 돌립니다. 오래 걸리는 로컬·원격 명령은 소프트 타임아웃 시 강제 종료 없이 백그라운드로 전환하고, 완료 시 KV 캐시를 유지한 채 결과를 자동 주입합니다. |
 | **🧠** | **KV · 재귀 캐시 공동 최적화 (`96.3%` 히트)** | 0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`(`reasoning_budget`), 비평가·하위 에이전트가 `slot 0` 핫 캐시를 밀어내지 못하게 막는 `SlotRole`(`Main`/`Aux`) 격리, BPE 프리픽스 토큰 캐시, DeltaNet 체크포인트 정렬 마스킹(`observe_mask_aligned`). |
-| **🚀** | **`O(1)` 장문 컨텍스트 & `0.44 ms` 네이티브 도구** | 단일 스트림 60커널 CUDA(`dp4a`) / ROCm(`sudot4`) `qwen4exp` 파이프라인, GPU **QSA 라이트닝 인덱서**(`top_k=2048`), 통합 페이징 `Q8_0` KV 풀(`-kvu`), **링버퍼 SWA**(`W=2048`, 최대 1M ctx), GPU+AVX2 CPU 동시 연산, 순수 Rust **`SshMultiplexer`**(**`495배`** 가속), 트라이그램 블룸 **`fast_index`**, `6.32 MB` 4탭 **`ferrum tui`**. |
+| **🚀** | **`O(1)` 장문 컨텍스트 · `85.0 t/s` DFlash2 · `0.44 ms` 도구** | 단일 스트림 CUDA(`dp4a`) / ROCm(`sudot4`) 엔진, GPU 상주 **DFlash2 트리 투기적 디코딩**(`2× RTX 2080 Ti` `262K` ctx에서 **`84.98 tok/s`**), 제로 DMA `vec4` BF16 `TP=2` AllReduce, GPU **QSA 라이트닝 인덱서**(`top_k=2048`), 통합 페이징 `Q8_0` KV 풀(`-kvu`), **링버퍼 SWA**(`W=2048`, 최대 1M ctx), 순수 Rust **`SshMultiplexer`**(**`495배`** 가속), 트라이그램 블룸 **`fast_index`**, `6.32 MB` 4탭 **`ferrum tui`**. |
 
 ---
 
 ## 벤치마크 및 비교 결과
 
-### 1. 추론 엔진 실측 속도 (`Qwen4-35B-A3B-UD-IQ4_XS`)
+### 1. 단일 GPU ROCm 추론 속도 (`Qwen4-35B-A3B-UD-IQ4_XS`)
 
 `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2` (`temp=0`, thinking off). 동일 옵션의 기존 Vulkan `65K` 기준선과 연속 비교했습니다:
 
@@ -63,13 +63,27 @@
 - **피크 GPU 클럭 구간**: **`pp 387–392 t/s`** (`643–651ms`), **`tg 89.7 t/s`** (`2.129s` 총 시간).
 - **메모리 절감**: 재귀 DeltaNet 레이어 KV 생략(약 **75% KV RAM 절감**), 통합 페이징 KV(`-kvu`)로 약 **792 MiB VRAM** + **1.58 GiB 호스트 RAM** 회수, Muse Glimmer 링버퍼 SWA(`W=2048`)로 64K~1M 컨텍스트에서 약 **70–75% KV 메모리 절감**.
 
-### 2. 공동 설계 동작: KV 캐시 안정성 & 무타임아웃 비동기 실행
+### 2. 듀얼 GPU CUDA TP=2 + DFlash2 트리 투기적 디코딩 (`Muse-Glimmer-1.5-30B-INT4-Q4_K`)
+
+`2× NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75, GPU당 68 SM, 비대칭 PCIe Gen3 x16 + Gen3 x4, p2p=false)` 환경에서 `-c 262144 -np 2 -kvu -ctk q8_0 -ctv q8_0 --backend cuda --devices 0,1 --multi-gpu auto --tensor-split 0.5,0.5 -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash,ngram-mod --spec-draft-n-max 15 --spec-draft-p-min 0.5`로 실측했습니다 (731 텐서 `18,455.0 MiB` VRAM, DFlash2 스필 `0.0+0.0 MiB`, 한글 깨짐 `fffd=0`):
+
+| 워크로드 | `llama-server` 기준선 | 초기 DFlash2 | Round-5 (`134ff65`) | Round-6 (`988961a`) | **Ferrum `v0.9.0` (`9c06ce5`)** | 기준선 대비 가속 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **한국어 설명 (`temp=0`, 256 tok)** | `26–32 t/s` | `58.88 t/s` | `68.45 t/s` | `77.00 t/s` | **`84.98 t/s`** (`pp 288.90`, `190/430` 채택, `3.19s`) | **`2.66–3.27×`** |
+| **한국어 설명 (`temp=0.6`, `top_k=64`, `top_p=0.95`)** | `26–32 t/s` | `40.80 t/s` | `51.72 t/s` | `67.49 t/s` | **`77.45 t/s`** (`184/457` 채택, `3.32s`) | **`2.42–2.98×`** |
+| **Rust LRU 캐시 (`temp=0`, 384 tok)** | `26–32 t/s` | `50.91 t/s` | `60.87 t/s` | `75.08 t/s` | **`81.56 t/s`** (`pp 305.73`, `283/648` 채택, `4.88s`) | **`2.55–3.14×`** |
+
+- **GPU 상주 `TP=2` DFlash2 드래프트 트리**: `N_TILE=4` 대 `N_TILE=8` 비용 게이트를 적용한 EAGLE-2 기대 수락률 우선 확장, 정확한 Leviathan 확률적 주 경로 + 결정론적 Dirac 잔차 형제 검증, 비연속 트리 채택 시 단일 런치 다중 레이어 KV/탭 압축.
+- **제로 DMA `vec4` BF16 `TP=2` AllReduce**: 매핑된 PCIe 호스트 링으로 BF16 패킹 데이터를 직접 전송(Gen3 x4 전송량 절반)하고, 피어 수신·post-norm·잔차 합·다음 pre-norm·`Q8_1` 양자화를 512스레드 `vec4` 단일 커널에 융합.
+- **웨이브 포화 `Q4_K` & GQA 커널**: 4행렬 단일 런치 `qkvg`(`M_TILE=32`, 68 SM에서 136 CTA), 융합 `ffn_gate+up+SwiGLU+Q8_1`, 워프 병렬 KV 적재 기반 점유율 인지 `split-K` GQA, `gqa_splitk_reduce_gate_k` 내 `Q8_1` 양자화 직접 융합.
+
+### 3. 공동 설계 동작: KV 캐시 안정성 & 무타임아웃 비동기 실행
 
 <p align="center">
   <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율 및 무타임아웃 비동기 백그라운드 전환 타임라인" width="880"/>
 </p>
 
-### 3. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.9.0`)
+### 4. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.9.0`)
 
 | 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.9.0`** |
 | :--- | :--- | :--- |
@@ -218,14 +232,14 @@ flowchart TB
 | :--- | :--- | ---: | :--- |
 | **추론 코어** | `rust_backend/src/main.rs` | 506 | CLI 라우터 (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
 | | `rust_backend/src/server.rs` | 1,863 | 멀티스레드 HTTP/1.1 + SSE 서버, BPE 프리픽스 캐시, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
-| | `rust_backend/src/model.rs` | 2,881 | 멀티 샤드 GGUF 로더, 우선순위 티어링, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` 포워드 |
+| | `rust_backend/src/model.rs` | 4,353 | 멀티 샤드 GGUF 로더, 우선순위 티어링, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` 포워드 및 DFlash2 트리 스텝 |
 | | `rust_backend/src/gguf.rs` | 587 | GGUF v2/v3 파서 및 멀티 샤드 mmap 로더 |
 | | `rust_backend/src/kv_cache.rs` | 803 | 레이어별 `KvPool`, `SlotRole` 격리, 링버퍼 SWA, Q8_0/F16 KV 및 재귀 체크포인트 |
 | | `rust_backend/src/quant.rs` | 1,058 | 11종 GGUF 양자화 포맷 역양자화 및 내적 연산 |
-| | `rust_backend/src/sampler.rs` | 530 | `O(V)` / GPU Top-K, 확률적 추측 검증, 샘플러 레벨 `ThinkingGuard` |
+| | `rust_backend/src/sampler.rs` | 883 | `O(V)` / GPU Top-K, 확률적 DFlash2·Dirac 잔차 트리 검증, 샘플러 레벨 `ThinkingGuard` |
 | | `rust_backend/src/tokenizer.rs` | 594 | Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 서로게이트, 특수 토큰 경계 |
 | | `rust_backend/src/chat.rs` | 1,530 | 단일 블록 Qwen4 XML & Muse Glimmer ATEM 채팅 템플릿 + 실시간 SSE 분리기 |
-| **GPU & 하이브리드** | `rust_backend/src/gpu_stream.rs` | 9,705 | `qwen4exp`·`muse-glimmer` 공용 단일/듀얼 GPU(`TP=2`/`PP=2`) 스트림 엔진 (CUDA `dp4a`·LDS `Q4_K`, ROCm `sudot4`, QSA, SWA 링 KV, MTP·N-gram) |
+| **GPU & 하이브리드** | `rust_backend/src/gpu_stream.rs` | 13,635 | `qwen4exp`·`muse-glimmer` 공용 단일/듀얼 GPU(`TP=2`/`PP=2`) 스트림 엔진 (CUDA `dp4a`·LDS `Q4_K`, 융합 `qkvg`·`split-K` GQA, ROCm `sudot4`, 제로 DMA `vec4` BF16 `TP=2` AR, GPU DFlash2 트리 투기적 디코딩·단일 런치 KV 압축, QSA, SWA 링 KV, MTP·N-gram) |
 | | `rust_backend/src/backend_cuda.rs` | 1,813 | 동적 `nvcuda` + `nvrtc`/`nvcc` JIT 드라이버 (Windows/Linux/WSL2, 제로카피 오버플로) |
 | | `rust_backend/src/backend_rocm.rs` | 1,396 | 동적 `amdhip64` + `hiprtc` 웨이브-행 GEMV JIT 및 `.hsaco` 디스크 캐시 |
 | | `rust_backend/src/backend_vulkan.rs` | 1,025 | 동적 Vulkan 1.2/1.3 컴퓨트 백엔드 (`glslc`/`shaderc` 불필요) |

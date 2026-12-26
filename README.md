@@ -42,13 +42,13 @@ Most local agent setups glue a multi-GB inference stack to an external Python/No
 | **0** | **True Zero-Dependency `3.26 MB` Single Binary** | Empty `[dependencies]` in `Cargo.toml` (`std` only) and `dependencies = []` in `pyproject.toml`. Dynamically loads `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, or `vulkan-1` (with an in-memory **SPIR-V 1.3** bytecode emitter) at runtime — zero compile-time GPU SDK required. |
 | **⚡** | **Zero-HTTP In-Process Fusion & Auto-Background** | `ferrum agent -m model.gguf "<task>"` runs the entire agent loop directly against `Arc<ServerState>` with **0 HTTP/JSON serialization overhead**. Long local/remote commands auto-handoff to non-killing background jobs on soft timeout and reactively inject `[Background Task Completed]` with KV prefix preserved. |
 | **🧠** | **KV- & Recurrent-Cache Co-Design (`96.3%` Hit)** | Turn-0 `wire_level` anchoring + sampler-level `ThinkingGuard` (`reasoning_budget`), `SlotRole` (`Main` vs `Aux`) isolation so `critic_review` & subagents never evict `slot 0`'s hot cache, BPE system+tools prefix token caching, and DeltaNet checkpoint-aligned observation masking (`observe_mask_aligned`). |
-| **🚀** | **`O(1)` Long-Context & `0.44 ms` Native Tooling** | 60-kernel single-stream CUDA (`dp4a`) / ROCm (`sudot4`) `qwen4exp` pipeline, GPU **QSA Lightning Indexer** (`top_k=2048`), Unified Paged `Q8_0` KV Pool (`-kvu`), **Ring-Buffer SWA** (`W=2048` up to 1M ctx), simultaneous GPU + AVX2 CPU co-execution, pure-Rust **`SshMultiplexer`** (**`495×`** faster warm RTT), trigram Bloom **`fast_index`**, and `6.32 MB` 4-tab **`ferrum tui`**. |
+| **🚀** | **`O(1)` Long-Context, `85.0 t/s` DFlash2 & `0.44 ms` Tooling** | Single-stream CUDA (`dp4a`) / ROCm (`sudot4`) engine, GPU-resident **DFlash2 tree speculative decode** (**`84.98 tok/s`** on `2× RTX 2080 Ti` @ `262K` ctx), zero-DMA `vec4` BF16 `TP=2` AllReduce, GPU **QSA Lightning Indexer** (`top_k=2048`), Unified Paged `Q8_0` KV Pool (`-kvu`), **Ring-Buffer SWA** (`W=2048` up to 1M ctx), pure-Rust **`SshMultiplexer`** (**`495×`** faster warm RTT), trigram Bloom **`fast_index`**, and `6.32 MB` 4-tab **`ferrum tui`**. |
 
 ---
 
 ## Benchmarks & Comparison
 
-### 1. Inference Engine Speed (`Qwen4-35B-A3B-UD-IQ4_XS`)
+### 1. Single-GPU ROCm Inference Speed (`Qwen4-35B-A3B-UD-IQ4_XS`)
 
 Measured on `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2` (`temp=0`, thinking off). Baseline compared against a standard Vulkan `65K` server with matching flags:
 
@@ -63,13 +63,27 @@ Measured on `AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c
 - **Peak GPU clock window**: **`pp 387–392 t/s`** (`643–651ms`) and **`tg 89.7 t/s`** (`2.129s` total wall).
 - **Memory savings**: per-layer KV skips recurrent DeltaNet layers (~**75% KV RAM reduction**); Unified Paged KV (`-kvu`) reclaims ~**792 MiB VRAM** + **1.58 GiB host RAM**; Muse Glimmer Ring-Buffer SWA (`W=2048`) saves ~**70–75% KV memory** at 64K–1M context.
 
-### 2. Co-Design in Action: KV Stability & Zero-Timeout Async Execution
+### 2. Dual-GPU CUDA TP=2 + DFlash2 Tree Speculative Decode (`Muse-Glimmer-1.5-30B-INT4-Q4_K`)
+
+Measured on `2× NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75, 68 SMs/GPU, asymmetric PCIe Gen3 x16 + Gen3 x4, p2p=false)` with `-c 262144 -np 2 -kvu -ctk q8_0 -ctv q8_0 --backend cuda --devices 0,1 --multi-gpu auto --tensor-split 0.5,0.5 -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash,ngram-mod --spec-draft-n-max 15 --spec-draft-p-min 0.5` (`18,455.0 MiB` VRAM across 731 tensors, `0.0+0.0 MiB` DFlash2 weight spill, `fffd=0` clean Korean UTF-8):
+
+| Workload | `llama-server` Baseline | Initial DFlash2 | Round-5 (`134ff65`) | Round-6 (`988961a`) | **Ferrum `v0.9.0` (`9c06ce5`)** | Speedup vs Baseline |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Korean Chat (`temp=0`, 256 tok)** | `26–32 t/s` | `58.88 t/s` | `68.45 t/s` | `77.00 t/s` | **`84.98 t/s`** (`pp 288.90`, `190/430` acc, `3.19s`) | **`2.66–3.27×`** |
+| **Korean Chat (`temp=0.6`, `top_k=64`, `top_p=0.95`)** | `26–32 t/s` | `40.80 t/s` | `51.72 t/s` | `67.49 t/s` | **`77.45 t/s`** (`184/457` acc, `3.32s`) | **`2.42–2.98×`** |
+| **Rust LRU Cache (`temp=0`, 384 tok)** | `26–32 t/s` | `50.91 t/s` | `60.87 t/s` | `75.08 t/s` | **`81.56 t/s`** (`pp 305.73`, `283/648` acc, `4.88s`) | **`2.55–3.14×`** |
+
+- **GPU-resident `TP=2` DFlash2 Draft Tree**: EAGLE-2 best-first expected-acceptance expansion with an `N_TILE=4` vs `N_TILE=8` cost gate, exact Leviathan stochastic primary + deterministic Dirac residual sibling verification, and 1-launch multi-layer KV & tap compaction after non-contiguous tree acceptance.
+- **Zero-DMA `vec4` BF16 `TP=2` AllReduce**: streams packed BF16 directly across the mapped PCIe host ring (halving Gen3 x4 payload) and fuses peer receive + post-norm + residual add + next pre-norm + `Q8_1` quantization into a single 512-thread `vec4` kernel.
+- **Wave-saturated `Q4_K` & GQA kernels**: single-launch 4-matrix `qkvg` (`M_TILE=32`, 136 CTAs on 68 SMs), fused `ffn_gate+up+SwiGLU+Q8_1`, occupancy-aware `split-K` GQA with warp-parallel KV loads, and `Q8_1` quantization fused directly into `gqa_splitk_reduce_gate_k`.
+
+### 3. Co-Design in Action: KV Stability & Zero-Timeout Async Execution
 
 <p align="center">
   <img src="assets/codesign-timeline.svg" alt="40-Step KV Cache Stability and Zero-Timeout Async Background Handoff" width="880"/>
 </p>
 
-### 3. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.9.0`)
+### 4. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.9.0`)
 
 | Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.9.0`** |
 | :--- | :--- | :--- |
@@ -218,14 +232,14 @@ flowchart TB
 | :--- | :--- | ---: | :--- |
 | **Inference Core** | `rust_backend/src/main.rs` | 506 | CLI router (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
 | | `rust_backend/src/server.rs` | 1,863 | Multi-threaded HTTP/1.1 + SSE server, BPE prefix cache, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
-| | `rust_backend/src/model.rs` | 2,881 | Multi-shard GGUF graph loader, priority tiering, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` forward pass |
+| | `rust_backend/src/model.rs` | 4,353 | Multi-shard GGUF graph loader, priority tiering, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` forward & DFlash2 tree step |
 | | `rust_backend/src/gguf.rs` | 587 | GGUF v2/v3 parser & mmap multi-shard loader |
 | | `rust_backend/src/kv_cache.rs` | 803 | Per-layer `KvPool`, `SlotRole` isolation, Ring-Buffer SWA, Q8_0/F16 KV & recurrent checkpoints |
 | | `rust_backend/src/quant.rs` | 1,058 | Dequantization & dot products for 11 GGUF quant types |
-| | `rust_backend/src/sampler.rs` | 530 | `O(V)` / on-GPU Top-K, stochastic speculative verify, sampler-level `ThinkingGuard` |
+| | `rust_backend/src/sampler.rs` | 883 | `O(V)` / on-GPU Top-K, stochastic DFlash2 & Dirac residual tree verify, sampler-level `ThinkingGuard` |
 | | `rust_backend/src/tokenizer.rs` | 594 | Exact Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 surrogates, special-token boundaries |
 | | `rust_backend/src/chat.rs` | 1,530 | Single-block Qwen4 XML & Muse Glimmer ATEM chat templates + real-time SSE splitter |
-| **GPU & Hybrid** | `rust_backend/src/gpu_stream.rs` | 9,705 | Shared single/dual-GPU (`TP=2`/`PP=2`) stream engine for `qwen4exp` & `muse-glimmer` (CUDA `dp4a`/LDS `Q4_K`, ROCm `sudot4`, QSA, SWA ring KV, MTP & N-gram) |
+| **GPU & Hybrid** | `rust_backend/src/gpu_stream.rs` | 13,635 | Shared single/dual-GPU (`TP=2`/`PP=2`) stream engine for `qwen4exp` & `muse-glimmer` (CUDA `dp4a`/LDS `Q4_K`, fused `qkvg` & `split-K` GQA, ROCm `sudot4`, zero-DMA `vec4` BF16 `TP=2` AR, GPU DFlash2 tree speculative decode & 1-launch KV compact, QSA, SWA ring KV, MTP & N-gram) |
 | | `rust_backend/src/backend_cuda.rs` | 1,813 | Dynamic `nvcuda` + `nvrtc`/`nvcc` JIT driver (Windows/Linux/WSL2, zero-copy mapped overflow) |
 | | `rust_backend/src/backend_rocm.rs` | 1,396 | Dynamic `amdhip64` + `hiprtc` wave-per-row GEMV JIT with `.hsaco` disk cache |
 | | `rust_backend/src/backend_vulkan.rs` | 1,025 | Dynamic Vulkan 1.2/1.3 compute backend (zero `glslc`/`shaderc`) |

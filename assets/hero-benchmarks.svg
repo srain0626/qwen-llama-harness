@@ -100,7 +100,7 @@
   <rect x="166.0" y="285.0" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
   <rect x="166.0" y="285.0" width="272.5" height="7.0" rx="3.5" fill="#475569"/>
   <text x="462.0" y="290.9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="500" fill="#94A3B8">36.2 s</text>
-  <text x="48.0" y="301.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum v0.8</text>
+  <text x="48.0" y="301.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" fill="#E2E8F0">Ferrum v0.9</text>
   <rect x="166.0" y="295.5" width="286.0" height="7.0" rx="3.5" fill="#1E293B"/>
   <rect x="166.0" y="295.5" width="91.8" height="7.0" rx="3.5" fill="url(#emeraldGrad)"/>
   <text x="462.0" y="301.4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Malgun Gothic', monospace" font-size="10.2" font-weight="700" fill="#4ADE80">12.2 s</text>
