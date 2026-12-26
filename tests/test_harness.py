@@ -296,9 +296,22 @@ class PublicHarnessTests(unittest.TestCase):
         }
         self.h.heavy_res = [re.compile(r"\bcargo\s+test\b", re.I)]
         captured = {}
-        self.h._ssh = lambda cmd, timeout=120, stdin_data=None: (captured.setdefault("cmd", cmd), (0, "ok"))[1]
+        self.h._ssh = lambda cmd, timeout=120, stdin_data=None: (captured.__setitem__("cmd", cmd), (0, "ok"))[1]
         self.assertIn("exit=0", self.h.remote_exec(["ls -la | head -n 5"]))
         self.assertIn("ls -la | head -n 5", captured["cmd"])
+        # remote_exec allows arbitrary paths (including /, /tmp, /var/log, ~, ~/space dir)
+        for cwd_val, expect_cd in (
+            ("/tmp", "cd /tmp &&"),
+            ("/var/log", "cd /var/log &&"),
+            ("/", "cd / &&"),
+            ("~", 'cd "$HOME" &&'),
+            ("~/dir with space", 'cd "$HOME"/\'dir with space\' &&'),
+        ):
+            self.assertIn("exit=0", self.h.remote_exec(["ls"], cwd=cwd_val))
+            self.assertTrue(captured["cmd"].startswith(expect_cd), f"{cwd_val} -> {captured['cmd']}")
+        # remote_write still enforces write_roots guard
+        with self.assertRaises(ValueError):
+            self.h.remote_write("/tmp/outside.txt", "x")
         with self.assertRaises(ValueError):
             self.h.remote_exec(["cargo test --workspace"])
         self.assertIn("exit=0", self.h.remote_exec(["qrun -- cargo test --workspace"]))
@@ -307,6 +320,9 @@ class PublicHarnessTests(unittest.TestCase):
         r_cfg = harness._deep_merge(self.cfg, {"allow_all_commands": False})
         rh = harness.Harness(r_cfg)
         try:
+            rh.remote = {"host": "user@dev.example", "root": "/srv/ws"}
+            rh._ssh = lambda cmd, timeout=120, stdin_data=None: (0, "ok")
+            self.assertIn("exit=0", rh.remote_exec(["git", "-C", "/tmp/repo", "status"]))
             self.assertIsNone(harness.BLOCKED_RE.search("enforce workforce rules"))
             self.assertIsNotNone(harness.BLOCKED_RE.search("git push --force origin main"))
             rh._check_git_argv(["git", "-C", self.tmp.name, "status", "-sb"])

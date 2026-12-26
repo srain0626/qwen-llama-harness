@@ -969,7 +969,8 @@ pub fn normalize_tool_args(name: &str, mut args: BTreeMap<String, json::Val>) ->
         }
         "run_command" | "remote_exec" => {
             remap(&mut args, "argv", &["cmd", "command", "args", "script", "input"]);
-            remap(&mut args, "cwd", &["workdir", "dir"]);
+            remap(&mut args, "cwd", &["workdir", "dir", "working_dir", "path"]);
+            remap(&mut args, "timeout", &["timeout_s", "timeout_sec"]);
             remap(&mut args, "background", &["bg", "async"]);
             remap(&mut args, "wait_s", &["wait", "soft_timeout"]);
             if let Some(json::Val::Str(cmd_s)) = args.get("argv").cloned() {

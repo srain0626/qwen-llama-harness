@@ -1236,7 +1236,7 @@ impl AgentSession {
                         }
                     }
                 }
-                if roots.iter().any(|r| t == r.as_str() || t.starts_with(&format!("{}/", r.trim_end_matches('/')))) {
+                if roots.iter().any(|r| posix_under_root(t, r)) {
                     return true;
                 }
             }
@@ -1707,6 +1707,58 @@ impl AgentSession {
         Ok(canon)
     }
 
+    pub(crate) fn resolve_remote_exec_cwd(&self, raw_path: &str) -> Result<String, String> {
+        let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?;
+        let base_root = if !self.remote_cwd.is_empty() {
+            self.remote_cwd.as_str()
+        } else {
+            remote
+                .get("root")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/tmp/qwen-agent")
+        };
+        let mut p = raw_path.trim().to_string();
+        if let Some(rest) = p.strip_prefix("remote:") {
+            let trimmed = rest.trim();
+            p = if trimmed.is_empty() {
+                base_root.to_string()
+            } else {
+                trimmed.to_string()
+            };
+        } else if let Some((alias, rest)) = p.split_once(':') {
+            if let Some(target) = remote
+                .get("aliases")
+                .and_then(|a| a.get(alias))
+                .and_then(|v| v.as_str())
+            {
+                p = if rest.is_empty() {
+                    target.to_string()
+                } else {
+                    format!("{}/{}", target.trim_end_matches('/'), rest.trim_start_matches('/'))
+                };
+            }
+        }
+        if p.is_empty() || p == "." {
+            p = base_root.to_string();
+        }
+        if p == "~" {
+            return Ok("~".to_string());
+        }
+        if let Some(rest) = p.strip_prefix("~/") {
+            return Ok(normalize_tilde_posix(rest));
+        }
+        if !p.starts_with('/') {
+            if base_root == "~" {
+                return Ok(normalize_tilde_posix(&p));
+            }
+            if let Some(base_rest) = base_root.strip_prefix("~/") {
+                return Ok(normalize_tilde_posix(&format!("{}/{}", base_rest.trim_end_matches('/'), p)));
+            }
+            p = format!("{}/{}", base_root.trim_end_matches('/'), p);
+        }
+        Ok(normalize_posix(&p))
+    }
+
     fn resolve_remote_path(&self, raw_path: &str, write: bool) -> Result<String, String> {
         let remote = self.cfg.get("remote").ok_or_else(|| "remote not configured".to_string())?;
         let base_root = if !self.remote_cwd.is_empty() {
@@ -1722,6 +1774,14 @@ impl AgentSession {
             .and_then(|v| v.as_str())
             .unwrap_or("/tmp/qwen-agent");
         let mut p = raw_path.trim().to_string();
+        if let Some(rest) = p.strip_prefix("remote:") {
+            let trimmed = rest.trim();
+            p = if trimmed.is_empty() {
+                ".".to_string()
+            } else {
+                trimmed.to_string()
+            };
+        }
         if p.is_empty() || p == "." {
             p = base_root.to_string();
         } else if let Some((alias, rest)) = p.split_once(':') {
@@ -1756,10 +1816,20 @@ impl AgentSession {
                 }
             }
         }
+        if !write {
+            if let Some(json::Val::Obj(aliases)) = remote.get("aliases") {
+                for v in aliases.values() {
+                    if let Some(s) = v.as_str() {
+                        read_roots.push(normalize_posix(s));
+                    }
+                }
+            }
+            if !self.remote_cwd.is_empty() && self.remote_cwd.starts_with('/') {
+                read_roots.push(normalize_posix(&self.remote_cwd));
+            }
+        }
         let pool = if write { &write_roots } else { &read_roots };
-        let ok = pool
-            .iter()
-            .any(|r| norm == *r || norm.starts_with(&format!("{}/", r.trim_end_matches('/'))));
+        let ok = pool.iter().any(|r| posix_under_root(&norm, r));
         if !ok {
             return Err(format!("remote path outside allowed roots: {}", raw_path));
         }
@@ -2922,7 +2992,7 @@ impl AgentSession {
 
     fn prepare_remote_script(&mut self, argv: &[String], cwd_arg: &str) -> Result<(String, String), String> {
         let remote = self.cfg.get("remote").ok_or("remote not configured")?;
-        let cwd = self.resolve_remote_path(cwd_arg, false)?;
+        let cwd = self.resolve_remote_exec_cwd(cwd_arg)?;
         let mut cmd_str = if argv.len() == 1 {
             argv[0].clone()
         } else {
@@ -2946,7 +3016,7 @@ impl AgentSession {
             if let Some(rest) = cmd_str.trim().strip_prefix("cd ") {
                 let target_tok = rest.split("&&").next().unwrap_or("").split(';').next().unwrap_or("").trim().trim_matches(['"', '\'']);
                 if !target_tok.is_empty() && !target_tok.contains('$') {
-                    if let Ok(resolved) = self.resolve_remote_path(target_tok, false) {
+                    if let Ok(resolved) = self.resolve_remote_exec_cwd(target_tok) {
                         self.remote_cwd = resolved;
                     }
                 }
@@ -2995,7 +3065,7 @@ impl AgentSession {
         } else {
             format!("[ -f {} ] && source {} >/dev/null 2>&1 || true; ", shell_quote_posix(env_file), shell_quote_posix(env_file))
         };
-        let script = format!("cd {} && {}{}{}", shell_quote_posix(&cwd), path_export, env_load, wrapped_cmd);
+        let script = format!("cd {} && {}{}{}", shell_quote_remote_cwd(&cwd), path_export, env_load, wrapped_cmd);
         Ok((wrapped_cmd, script))
     }
 
@@ -3013,7 +3083,12 @@ impl AgentSession {
         };
         self.check_command_allowed(&argv)?;
         let cwd_arg = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
-        let timeout_s = args.get("timeout").and_then(|v| v.as_usize()).unwrap_or(90).clamp(1, 1800) as u64;
+        let timeout_s = args
+            .get("timeout")
+            .or_else(|| args.get("timeout_s"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(90)
+            .clamp(1, 1800) as u64;
         let wait_s = args
             .get("wait_s")
             .and_then(|v| v.as_usize())
@@ -4869,6 +4944,50 @@ fn normalize_posix(p: &str) -> String {
         }
     }
     format!("/{}", stack.join("/"))
+}
+
+fn normalize_tilde_posix(rest: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = stack.last() {
+                if last != ".." {
+                    stack.pop();
+                    continue;
+                }
+            }
+            stack.push("..");
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() {
+        "~".to_string()
+    } else {
+        format!("~/{}", stack.join("/"))
+    }
+}
+
+fn posix_under_root(norm: &str, root: &str) -> bool {
+    let r = root.trim_end_matches('/');
+    if r.is_empty() {
+        norm.starts_with('/')
+    } else {
+        norm == r || norm.starts_with(&format!("{}/", r))
+    }
+}
+
+fn shell_quote_remote_cwd(cwd: &str) -> String {
+    if cwd == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = cwd.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_quote_posix(rest))
+    } else {
+        shell_quote_posix(cwd)
+    }
 }
 
 fn shell_quote_posix(s: &str) -> String {
@@ -8694,6 +8813,55 @@ mod tests {
         assert_eq!(after.get("generation").unwrap().as_usize().unwrap(), 30);
         assert_eq!(after.get("episodes_seen").unwrap().as_usize().unwrap(), 59);
         assert!(after.get("rules").unwrap().as_arr().unwrap().len() >= 2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remote_exec_allows_all_paths_while_preserving_write_guard() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_remote_paths_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = json::parse(&format!(
+            r#"{{"write_root":"{}","remote":{{"host":"dev@example","root":"/srv/ws","write_roots":["/srv/wt"],"read_roots":["/srv/git"],"aliases":{{"wt":"/srv/wt","repo":"/srv/git"}}}}}}"#,
+            tmp.to_string_lossy().replace('\\', "/")
+        ))
+        .unwrap();
+        let mut sess = AgentSession::new(cfg, tmp.clone());
+
+        let cases = [
+            ("/tmp", "cd /tmp &&"),
+            ("/var/log", "cd /var/log &&"),
+            ("/", "cd / &&"),
+            ("~", "cd \"$HOME\" &&"),
+            ("~/my dir", "cd \"$HOME\"/'my dir' &&"),
+            ("wt:demo/feat", "cd /srv/wt/demo/feat &&"),
+            ("remote:/opt/tools", "cd /opt/tools &&"),
+            (".", "cd /srv/ws &&"),
+        ];
+        for (cwd, expect) in cases {
+            let (_, script) = sess.prepare_remote_script(&["ls".to_string()], cwd).unwrap();
+            assert!(script.starts_with(expect), "cwd={} got script={}", cwd, script);
+        }
+
+        // Sticky `cd /tmp/probe` updates remote_cwd without allowed-root rejection
+        let (_, s_cd) = sess.prepare_remote_script(&["cd /tmp/probe && ls".to_string()], ".").unwrap();
+        assert!(s_cd.starts_with("cd /srv/ws &&"));
+        assert_eq!(sess.remote_cwd, "/tmp/probe");
+        let (_, s_next) = sess.prepare_remote_script(&["pwd".to_string()], ".").unwrap();
+        assert!(s_next.starts_with("cd /tmp/probe &&"), "got: {}", s_next);
+
+        // `normalize_tool_args` maps workdir/timeout_s aliases cleanly
+        let mut raw = BTreeMap::new();
+        raw.insert("cmd".to_string(), jstr("pwd"));
+        raw.insert("workdir".to_string(), jstr("/tmp"));
+        raw.insert("timeout_s".to_string(), jnum(180.0));
+        let norm = normalize_tool_args("remote_exec", raw);
+        assert_eq!(norm.get("cwd").and_then(|v| v.as_str()), Some("/tmp"));
+        assert_eq!(norm.get("timeout").and_then(|v| v.as_usize()), Some(180));
+
+        // Write guard remains strict for remote_write / remote_edit
+        let werr = sess.resolve_remote_path("/tmp/outside.txt", true).unwrap_err();
+        assert!(werr.contains("outside allowed roots"), "got: {}", werr);
         let _ = fs::remove_dir_all(&tmp);
     }
 

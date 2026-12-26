@@ -2373,8 +2373,11 @@ class Harness:
             raise ValueError(f"path outside allowed roots: {path}{hint}")
         return full
 
-    def _check_git_argv(self, argv: list[str], remote: bool = False) -> None:
-        check_path = self._remote_path if remote else self.resolve
+    def _check_git_argv(self, argv: list[str], remote: bool = False, unrestricted_paths: bool = False) -> None:
+        if remote and unrestricted_paths:
+            check_path = lambda p: self._remote_path(p, enforce_roots=False)
+        else:
+            check_path = self._remote_path if remote else self.resolve
         i = 1
         while i < len(argv):
             tok = argv[i]
@@ -2425,7 +2428,7 @@ class Harness:
                     "(read-only only: remote, remote -v, remote show [name])"
                 )
 
-    def _check_cmd(self, argv: list[str], remote: bool = False) -> str:
+    def _check_cmd(self, argv: list[str], remote: bool = False, unrestricted_paths: bool = False) -> str:
         exe = os.path.basename(str(argv[0])).lower().removesuffix(".exe") if argv else ""
         if self.allow_all_commands:
             return exe
@@ -2446,7 +2449,7 @@ class Harness:
                 hint = " (use write_file/edit_file or remote_write/remote_edit instead)"
             raise ValueError(f"command not allowed: {exe}{hint}")
         if exe == "git":
-            self._check_git_argv(argv, remote=remote)
+            self._check_git_argv(argv, remote=remote, unrestricted_paths=unrestricted_paths)
         return exe
 
     # ---------- Local Tools ----------
@@ -3278,20 +3281,32 @@ class Harness:
         all_roots = list(dict.fromkeys(write_roots + read_roots + aliases))
         return all_roots, write_roots
 
-    def _remote_path(self, path: str) -> str:
+    @staticmethod
+    def _posix_under(full: str, root: str) -> bool:
+        r = root.rstrip("/")
+        return full.startswith("/") if not r else (full == r or full.startswith(r + "/"))
+
+    def _remote_path(self, path: str, enforce_roots: bool = True) -> str:
         all_roots, _ = self._remote_roots()
-        if not all_roots:
+        if enforce_roots and not all_roots:
             raise ValueError("remote roots not configured")
+        base_root = all_roots[0] if all_roots else posixpath.normpath(self.remote.get("root") or "/tmp/qwen-agent")
         p = (path or ".").strip()
         aliases = self._remote_aliases()
         if p.startswith("remote:"):
-            p = p[7:] or "."
+            p = p[7:].strip() or "."
         elif ":" in p:
             alias, _, rest = p.partition(":")
             if alias in aliases:
                 p = posixpath.join(aliases[alias], rest or ".")
-        full = posixpath.normpath(p if p.startswith("/") else posixpath.join(all_roots[0], p))
-        if not any(full == r or full.startswith(r + "/") for r in all_roots):
+        if not enforce_roots:
+            if p == "~":
+                return "~"
+            if p.startswith("~/"):
+                norm_sub = posixpath.normpath(p[2:] or ".")
+                return "~" if norm_sub in ("", ".") else f"~/{norm_sub}"
+        full = posixpath.normpath(p if p.startswith("/") else posixpath.join(base_root, p))
+        if enforce_roots and not any(self._posix_under(full, r) for r in all_roots):
             alias_s = ", ".join(f"{k}={v}" for k, v in aliases.items()) or "none"
             raise ValueError(
                 f"remote path outside allowed roots: {path} "
@@ -3319,11 +3334,11 @@ class Harness:
         repo_roots = [posixpath.normpath(p) for p in (self.remote.get("write_roots") or []) if p]
         if not repo_roots:
             return True
-        return any(full_path == r or full_path.startswith(r + "/") for r in repo_roots)
+        return any(self._posix_under(full_path, r) for r in repo_roots)
 
     def _remote_writable(self, full: str) -> bool:
         _, write_roots = self._remote_roots()
-        if not any(full == r or full.startswith(r + "/") for r in write_roots):
+        if not any(self._posix_under(full, r) for r in write_roots):
             return False
         if self._remote_write_guard is not None:
             return bool(self._remote_write_guard(full))
@@ -3404,7 +3419,13 @@ class Harness:
             if any(rx.search(full_str) for rx in self.heavy_res):
                 raise ValueError(f"heavy command must go through wrapper: {wrapper}")
         bin_aliases = self.remote.get("bin_aliases") or {}
-        workdir = self._remote_path(cwd)
+        workdir = self._remote_path(cwd, enforce_roots=False)
+        if workdir == "~":
+            cd_target = '"$HOME"'
+        elif workdir.startswith("~/"):
+            cd_target = f'"$HOME"/{shlex.quote(workdir[2:])}'
+        else:
+            cd_target = shlex.quote(workdir)
         env_file = self.remote.get("env_file") or ""
         if env_file:
             env_q = shlex.quote(env_file)
@@ -3421,18 +3442,18 @@ class Harness:
                     while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
                         tokens = tokens[1:]
                     if tokens:
-                        self._check_cmd(tokens, remote=True)
+                        self._check_cmd(tokens, remote=True, unrestricted_paths=True)
             if first_tok in bin_aliases:
                 cmdline = str(bin_aliases[first_tok]) + cmdline[len(first_tok):]
-            command = f"cd {shlex.quote(workdir)} && {load_env}{cmdline}"
+            command = f"cd {cd_target} && {load_env}{cmdline}"
             self.log(f"remote {command[:200]}")
             code, out = self._ssh(command, timeout)
             return f"exit={code}\n{out}"
         argv_s = [str(a) for a in argv]
-        exe = self._check_cmd(argv_s, remote=True)
+        exe = self._check_cmd(argv_s, remote=True, unrestricted_paths=True)
         if exe in bin_aliases:
             argv_s[0] = str(bin_aliases[exe])
-        command = (f"cd {shlex.quote(workdir)} && {load_env}"
+        command = (f"cd {cd_target} && {load_env}"
                    + " ".join(shlex.quote(a) for a in argv_s))
         self.log(f"remote {command[:200]}")
         code, out = self._ssh(command, timeout)
@@ -5276,7 +5297,7 @@ _TOOL_ARG_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "http_request": {"url": ("href", "endpoint"), "method": ("verb",)},
     "archive_tool": {"path": ("archive", "file", "file_path"), "dest": ("dst", "target", "output", "out_dir"), "sources": ("files", "paths", "items")},
     "data_query": {"path": ("file", "file_path"), "query": ("jq", "expr", "key")},
-    "remote_exec": {"argv": ("cmd", "command", "args", "script", "input"), "cwd": ("workdir", "dir")},
+    "remote_exec": {"argv": ("cmd", "command", "args", "script", "input"), "cwd": ("workdir", "dir", "working_dir", "path"), "timeout": ("timeout_s", "timeout_sec")},
     "git": {"args": ("argv",), "path": ("cwd",)},
     "note": {"text": ("content", "body"), "kind": ("type", "category")},
     "delegate_subtasks": {"tasks": ("subtasks", "prompts", "queries")},
