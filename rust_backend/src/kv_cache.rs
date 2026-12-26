@@ -558,7 +558,7 @@ impl KvPool {
             };
             // Trivial <32-token BOS/system-tag overlap on a slot already caching >=128 tokens
             // must not trample that hot cache when a smaller/empty idle slot is available!
-            let sig_eff = if effective < 32 && s.n_past >= 128 && prompt.len() >= 64 {
+            let sig_eff = if effective < 32 && s.n_past >= 128 {
                 0
             } else {
                 effective
