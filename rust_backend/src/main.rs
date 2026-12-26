@@ -31,7 +31,9 @@ use std::time::Instant;
 
 use crate::backend_cpu::benchmark_cpu_gemv_gbps;
 use crate::chat::json;
-use crate::hybrid::{print_all_devices, BackendChoice, HybridEngine};
+use crate::hybrid::{
+    parse_tensor_split, print_all_devices, BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode,
+};
 use crate::kv_cache::KvQuant;
 use crate::model::{LoadOptions, Model, PlacementRule, SpecType};
 use crate::quant::GgmlType;
@@ -67,7 +69,10 @@ fn print_help() {
            --api-key-file PATH       Read Bearer API key from file (never exposed on argv)\n\
            --no-agent                Disable /v1/agent/*, /a2a, and /ui (backend-only mode)\n\
            --backend MODE            auto | cuda | rocm | vulkan | cpu (default: auto)\n\
-           --device N                GPU device index\n\
+           --device N|A,B            GPU device index (or pair A,B)\n\
+           --devices A,B             Homogeneous dual-GPU device pair (e.g. 0,1)\n\
+           --multi-gpu MODE          auto | tp | pp | off (default: auto)\n\
+           --tensor-split A,B        VRAM/compute split ratio across 2 GPUs (default: 0.5,0.5)\n\
            --hybrid-auto             Live bandwidth benchmark to pick concurrent GPU/CPU split\n\
            --cpu-gpu-split F         Explicit GPU row/expert fraction in [0.0..1.0]\n\
            -ngl, --n-gpu-layers N    Number of layers eligible for GPU (default: 999)\n\
@@ -152,7 +157,15 @@ fn main() {
     let mut server_cfg_path: Option<PathBuf> = None;
     let mut no_agent = false;
     let mut backend_choice = BackendChoice::Auto;
-    let mut device_idx: Option<usize> = None;
+    let mut device_spec = std::env::var("FERRUM_DEVICES")
+        .ok()
+        .and_then(|s| DeviceSpec::parse(&s))
+        .unwrap_or(DeviceSpec::Auto);
+    let mut multi_gpu_mode = std::env::var("FERRUM_MULTI_GPU")
+        .ok()
+        .map(|s| MultiGpuMode::parse(&s))
+        .unwrap_or(MultiGpuMode::Auto);
+    let mut tensor_split: Option<f32> = None;
     let mut hybrid_auto = false;
     let mut gpu_ratio: Option<f32> = None;
     let mut n_threads = os::cpu_threads();
@@ -202,6 +215,17 @@ fn main() {
                 }
                 if let Some(be) = v.get("backend").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     backend_choice = BackendChoice::parse(be);
+                }
+                if let Some(dv) = v.get("devices").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    if let Some(spec) = DeviceSpec::parse(dv) {
+                        device_spec = spec;
+                    }
+                }
+                if let Some(mg) = v.get("multi_gpu").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    multi_gpu_mode = MultiGpuMode::parse(mg);
+                }
+                if let Some(ts) = v.get("tensor_split").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    tensor_split = parse_tensor_split(ts);
                 }
                 if let Some(ngl) = v.get("n_gpu_layers").and_then(|x| x.as_usize()) {
                     opts.n_gpu_layers = ngl;
@@ -264,7 +288,13 @@ fn main() {
             }
             "--no-agent" => no_agent = true,
             "--backend" => backend_choice = BackendChoice::parse(&next(&mut i)),
-            "--device" => device_idx = next(&mut i).parse().ok(),
+            "--device" | "--devices" => {
+                if let Some(spec) = DeviceSpec::parse(&next(&mut i)) {
+                    device_spec = spec;
+                }
+            }
+            "--multi-gpu" => multi_gpu_mode = MultiGpuMode::parse(&next(&mut i)),
+            "--tensor-split" => tensor_split = parse_tensor_split(&next(&mut i)),
             "--hybrid-auto" => hybrid_auto = true,
             "--cpu-gpu-split" => gpu_ratio = next(&mut i).parse().ok(),
             "-ngl" | "--n-gpu-layers" => opts.n_gpu_layers = next(&mut i).parse().unwrap_or(999),
@@ -311,7 +341,14 @@ fn main() {
         i += 1;
     }
 
-    let mut engine = HybridEngine::init(backend_choice, device_idx, n_threads, gpu_ratio);
+    let mut engine = HybridEngine::init_multi(
+        backend_choice,
+        device_spec,
+        multi_gpu_mode,
+        tensor_split,
+        n_threads,
+        gpu_ratio,
+    );
 
     match cmd {
         "bench" => {
@@ -327,22 +364,47 @@ fn main() {
             if let Some(gpu) = &engine.gpu {
                 match gpu.benchmark_gbps(bench_qtype, bench_rows, bench_cols, bench_iters) {
                     Ok(gpu_gbps) => {
-                        println!("  GPU ({}): {:.2} GB/s", gpu.kind_name(), gpu_gbps);
+                        println!("  GPU0 ({}): {:.2} GB/s", gpu.kind_name(), gpu_gbps);
+                        if let Some(gpu1) = &engine.gpu_peer {
+                            if let Ok(gb1) = gpu1.benchmark_gbps(bench_qtype, bench_rows, bench_cols, bench_iters) {
+                                println!("  GPU1 ({}): {:.2} GB/s", gpu1.kind_name(), gb1);
+                            }
+                            let weights = vec![0x33u8; bytes];
+                            let x = vec![0.1f32; bench_cols];
+                            let mut out = vec![0.0f32; bench_rows];
+                            if let Ok(sh) = engine.upload_sharded_rows(bench_qtype, &weights, bench_cols, bench_rows) {
+                                engine.linear_forward(bench_qtype, &weights, Some(&sh), bench_cols, bench_rows, &x, &mut out, None);
+                                let t0 = Instant::now();
+                                for _ in 0..bench_iters {
+                                    engine.linear_forward(bench_qtype, &weights, Some(&sh), bench_cols, bench_rows, &x, &mut out, None);
+                                }
+                                let dt = t0.elapsed().as_secs_f64().max(1e-9);
+                                let dual_gbps = (bytes as f64 * bench_iters as f64) / dt / 1e9;
+                                engine.free_tensor_buf(sh);
+                                println!(
+                                    "  DUAL-GPU (2x row-split {:.2}/{:.2}): {:.2} GB/s",
+                                    engine.peer_split,
+                                    1.0 - engine.peer_split,
+                                    dual_gbps
+                                );
+                            }
+                        }
                         // Also measure true concurrent GPU+CPU row-split bandwidth
                         let weights = vec![0x33u8; bytes];
                         let x = vec![0.1f32; bench_cols];
                         let mut out = vec![0.0f32; bench_rows];
                         if let Ok(gbuf) = gpu.upload(&weights) {
+                            let tb = crate::hybrid::GpuTensorBuf::Single(gbuf);
                             let ratio = gpu_ratio.unwrap_or(engine.gpu_ratio).clamp(0.5, 0.96);
                             // Warmup
-                            engine.linear_forward(bench_qtype, &weights, Some(&gbuf), bench_cols, bench_rows, &x, &mut out, Some(ratio));
+                            engine.linear_forward(bench_qtype, &weights, Some(&tb), bench_cols, bench_rows, &x, &mut out, Some(ratio));
                             let t0 = Instant::now();
                             for _ in 0..bench_iters {
-                                engine.linear_forward(bench_qtype, &weights, Some(&gbuf), bench_cols, bench_rows, &x, &mut out, Some(ratio));
+                                engine.linear_forward(bench_qtype, &weights, Some(&tb), bench_cols, bench_rows, &x, &mut out, Some(ratio));
                             }
                             let dt = t0.elapsed().as_secs_f64().max(1e-9);
                             let hyb_gbps = (bytes as f64 * bench_iters as f64) / dt / 1e9;
-                            gpu.free(gbuf);
+                            engine.free_tensor_buf(tb);
                             println!("  HYBRID (gpu_ratio={:.2}): {:.2} GB/s", ratio, hyb_gbps);
                         }
                     }

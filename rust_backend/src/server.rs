@@ -496,6 +496,8 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 root.insert("agent_enabled".to_string(), json::Val::Bool(!state.no_agent));
                 root.insert("inprocess_agent".to_string(), json::Val::Bool(!state.no_agent));
                 root.insert("ferrum_backend".to_string(), json::Val::Str(state.model.engine.summary()));
+                root.insert("ferrum_multi_gpu".to_string(), json::Val::Str(state.model.multi_gpu_mode_tag().to_string()));
+                root.insert("ferrum_gpu_count".to_string(), json::Val::Num(if state.model.engine.gpu_peer.is_some() { 2.0 } else if state.model.engine.gpu.is_some() { 1.0 } else { 0.0 }));
                 root.insert("ferrum_gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
                 root.insert("ferrum_cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
                 root.insert("ferrum_prefix_cache_hits".to_string(), json::Val::Num(state.prefix_cache_hits.load(Ordering::Relaxed) as f64));

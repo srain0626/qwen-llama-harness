@@ -40,10 +40,19 @@ type HipStreamSynchronize = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipMemcpyAsync = unsafe extern "C" fn(*mut core::ffi::c_void, *const core::ffi::c_void, usize, i32, *mut core::ffi::c_void) -> i32;
 type HipMemsetAsync = unsafe extern "C" fn(*mut core::ffi::c_void, i32, usize, *mut core::ffi::c_void) -> i32;
 type HipEventCreate = unsafe extern "C" fn(*mut *mut core::ffi::c_void) -> i32;
+type HipEventCreateWithFlags = unsafe extern "C" fn(*mut *mut core::ffi::c_void, u32) -> i32;
 type HipEventRecord = unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> i32;
 type HipEventSynchronize = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipEventElapsedTime = unsafe extern "C" fn(*mut f32, *mut core::ffi::c_void, *mut core::ffi::c_void) -> i32;
 type HipEventDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+type HipStreamWaitEvent = unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, u32) -> i32;
+type HipDeviceCanAccessPeer = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
+type HipDeviceEnablePeerAccess = unsafe extern "C" fn(i32, u32) -> i32;
+type HipMemcpyPeerAsync = unsafe extern "C" fn(
+    *mut core::ffi::c_void, i32,
+    *const core::ffi::c_void, i32,
+    usize, *mut core::ffi::c_void,
+) -> i32;
 type HipModuleLoadData = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> i32;
 type HipModuleGetFunction = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_char) -> i32;
 type HipModuleUnload = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
@@ -76,7 +85,9 @@ const HIP_MEMCPY_H2D: i32 = 1;
 const HIP_MEMCPY_D2H: i32 = 2;
 const HIP_MEMCPY_D2D: i32 = 3;
 const HIP_STREAM_NON_BLOCKING: u32 = 1;
+const HIP_HOST_MALLOC_PORTABLE: u32 = 0x01;
 const HIP_HOST_MALLOC_MAPPED: u32 = 0x02;
+const HIP_EVENT_DISABLE_TIMING: u32 = 0x02;
 
 struct HipApi {
     _lib: DynLib,
@@ -96,10 +107,15 @@ struct HipApi {
     memcpy_async: HipMemcpyAsync,
     memset_async: Option<HipMemsetAsync>,
     event_create: Option<HipEventCreate>,
+    event_create_flags: Option<HipEventCreateWithFlags>,
     event_record: Option<HipEventRecord>,
     event_sync: Option<HipEventSynchronize>,
     event_elapsed: Option<HipEventElapsedTime>,
     event_destroy: Option<HipEventDestroy>,
+    stream_wait_event: Option<HipStreamWaitEvent>,
+    can_access_peer: Option<HipDeviceCanAccessPeer>,
+    enable_peer_access: Option<HipDeviceEnablePeerAccess>,
+    memcpy_peer_async: Option<HipMemcpyPeerAsync>,
     module_load: HipModuleLoadData,
     module_get_fn: HipModuleGetFunction,
     module_unload: HipModuleUnload,
@@ -208,10 +224,15 @@ fn load_hip_api() -> Result<HipApi, String> {
                     memcpy_async: std::mem::transmute(lib.raw_sym("hipMemcpyAsync")?),
                     memset_async: lib.raw_sym("hipMemsetAsync").ok().map(|p| std::mem::transmute(p)),
                     event_create: lib.raw_sym("hipEventCreate").ok().map(|p| std::mem::transmute(p)),
+                    event_create_flags: lib.raw_sym("hipEventCreateWithFlags").ok().map(|p| std::mem::transmute(p)),
                     event_record: lib.raw_sym("hipEventRecord").ok().map(|p| std::mem::transmute(p)),
                     event_sync: lib.raw_sym("hipEventSynchronize").ok().map(|p| std::mem::transmute(p)),
                     event_elapsed: lib.raw_sym("hipEventElapsedTime").ok().map(|p| std::mem::transmute(p)),
                     event_destroy: lib.raw_sym("hipEventDestroy").ok().map(|p| std::mem::transmute(p)),
+                    stream_wait_event: lib.raw_sym("hipStreamWaitEvent").ok().map(|p| std::mem::transmute(p)),
+                    can_access_peer: lib.raw_sym("hipDeviceCanAccessPeer").ok().map(|p| std::mem::transmute(p)),
+                    enable_peer_access: lib.raw_sym("hipDeviceEnablePeerAccess").ok().map(|p| std::mem::transmute(p)),
+                    memcpy_peer_async: lib.raw_sym("hipMemcpyPeerAsync").ok().map(|p| std::mem::transmute(p)),
                     module_load: std::mem::transmute(lib.raw_sym("hipModuleLoadData")?),
                     module_get_fn: std::mem::transmute(lib.raw_sym("hipModuleGetFunction")?),
                     module_unload: std::mem::transmute(lib.raw_sym("hipModuleUnload")?),
@@ -1326,6 +1347,108 @@ impl StreamGpuDevice for RocmBackend {
     }
     fn total_vram(&self) -> u64 {
         self.info.total_vram
+    }
+    fn device_index(&self) -> i32 {
+        self.info.index
+    }
+    fn raw_ctx_handle(&self) -> *mut core::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    fn try_enable_peer_access(&self, peer: &dyn StreamGpuDevice) -> bool {
+        let p_idx = peer.device_index();
+        if self.info.index == p_idx {
+            return true;
+        }
+        let (Some(can_fn), Some(en_fn)) = (self.api.can_access_peer, self.api.enable_peer_access) else {
+            return false;
+        };
+        let mut can = 0i32;
+        if unsafe { can_fn(&mut can, self.info.index, p_idx) } != 0 || can == 0 {
+            return false;
+        }
+        self.set_device_active();
+        let rc = unsafe { en_fn(p_idx, 0) };
+        rc == 0 || rc == 704
+    }
+    fn raw_alloc_mapped_portable(&self, bytes: usize) -> Result<(*mut core::ffi::c_void, *mut core::ffi::c_void), String> {
+        self.set_device_active();
+        let get_dp = self
+            .api
+            .host_get_dev_ptr
+            .ok_or_else(|| "hipHostGetDevicePointer unavailable".to_string())?;
+        let mut h: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (self.api.host_malloc)(
+                &mut h,
+                bytes.max(16),
+                HIP_HOST_MALLOC_PORTABLE | HIP_HOST_MALLOC_MAPPED,
+            )
+        };
+        if rc != 0 || h.is_null() {
+            return Err(format!("hipHostMalloc(portable|mapped, {}) failed: {}", bytes, rc));
+        }
+        let mut d: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc2 = unsafe { get_dp(&mut d, h, 0) };
+        if rc2 != 0 || d.is_null() {
+            unsafe { let _ = (self.api.host_free)(h); }
+            return Err(format!("hipHostGetDevicePointer(portable) failed: {}", rc2));
+        }
+        Ok((h, d))
+    }
+    fn raw_host_to_dev_ptr(&self, host_ptr: *mut core::ffi::c_void) -> Result<*mut core::ffi::c_void, String> {
+        self.set_device_active();
+        let get_dp = self
+            .api
+            .host_get_dev_ptr
+            .ok_or_else(|| "hipHostGetDevicePointer unavailable".to_string())?;
+        let mut d: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { get_dp(&mut d, host_ptr, 0) };
+        if rc != 0 || d.is_null() {
+            return Err(format!("hipHostGetDevicePointer(peer) failed: {}", rc));
+        }
+        Ok(d)
+    }
+    fn raw_event_create_fast(&self) -> Option<*mut core::ffi::c_void> {
+        self.set_device_active();
+        if let Some(f) = self.api.event_create_flags {
+            let mut ev: *mut core::ffi::c_void = std::ptr::null_mut();
+            if unsafe { f(&mut ev, HIP_EVENT_DISABLE_TIMING) } == 0 && !ev.is_null() {
+                return Some(ev);
+            }
+        }
+        RocmBackend::raw_event_create(self)
+    }
+    fn raw_stream_wait_event(&self, ev: *mut core::ffi::c_void) -> i32 {
+        if ev.is_null() {
+            return 0;
+        }
+        if let Some(f) = self.api.stream_wait_event {
+            self.set_device_active();
+            unsafe { f(self.stream, ev, 0) }
+        } else {
+            -1
+        }
+    }
+    unsafe fn raw_peer_copy_async(
+        &self,
+        dst: *mut core::ffi::c_void,
+        peer: &dyn StreamGpuDevice,
+        src: *const core::ffi::c_void,
+        bytes: usize,
+    ) -> i32 {
+        if bytes == 0 {
+            return 0;
+        }
+        let p_idx = peer.device_index();
+        if p_idx == self.info.index {
+            return RocmBackend::raw_d2d_async(self, dst, src, bytes);
+        }
+        if let Some(f) = self.api.memcpy_peer_async {
+            self.set_device_active();
+            f(dst, self.info.index, src, p_idx, bytes, self.stream)
+        } else {
+            -1
+        }
     }
     fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String> {
         RocmBackend::compile_module_from_src(self, src, name)

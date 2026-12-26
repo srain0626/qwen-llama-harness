@@ -68,6 +68,15 @@ type CuEventSynchronize = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type CuEventElapsedTime =
     unsafe extern "C" fn(*mut f32, *mut core::ffi::c_void, *mut core::ffi::c_void) -> i32;
 type CuEventDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+type CuStreamWaitEvent =
+    unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, u32) -> i32;
+type CuDeviceCanAccessPeer = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
+type CuCtxEnablePeerAccess = unsafe extern "C" fn(*mut core::ffi::c_void, u32) -> i32;
+type CuMemcpyPeerAsync = unsafe extern "C" fn(
+    *mut core::ffi::c_void, *mut core::ffi::c_void,
+    *const core::ffi::c_void, *mut core::ffi::c_void,
+    usize, *mut core::ffi::c_void,
+) -> i32;
 type CuModuleLoadData = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> i32;
 type CuModuleGetFunction =
     unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_char) -> i32;
@@ -100,6 +109,7 @@ const CU_CTX_MAP_HOST: u32 = 0x08;
 const CU_STREAM_NON_BLOCKING: u32 = 0x01;
 const CU_MEMHOSTALLOC_PORTABLE: u32 = 0x01;
 const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
+const CU_EVENT_DISABLE_TIMING: u32 = 0x02;
 const CU_DEVICE_ATTRIBUTE_CC_MAJOR: i32 = 75;
 const CU_DEVICE_ATTRIBUTE_CC_MINOR: i32 = 76;
 
@@ -135,6 +145,10 @@ struct CudaApi {
     event_sync: Option<CuEventSynchronize>,
     event_elapsed: Option<CuEventElapsedTime>,
     event_destroy: Option<CuEventDestroy>,
+    stream_wait_event: Option<CuStreamWaitEvent>,
+    can_access_peer: Option<CuDeviceCanAccessPeer>,
+    ctx_enable_peer: Option<CuCtxEnablePeerAccess>,
+    memcpy_peer_async: Option<CuMemcpyPeerAsync>,
     module_load: CuModuleLoadData,
     module_get_fn: CuModuleGetFunction,
     module_unload: CuModuleUnload,
@@ -245,6 +259,10 @@ fn load_cuda_api() -> Result<CudaApi, String> {
                     event_destroy: sym_v2(&lib, "cuEventDestroy_v2", "cuEventDestroy")
                         .ok()
                         .map(|p| std::mem::transmute(p)),
+                    stream_wait_event: lib.raw_sym("cuStreamWaitEvent").ok().map(|p| std::mem::transmute(p)),
+                    can_access_peer: lib.raw_sym("cuDeviceCanAccessPeer").ok().map(|p| std::mem::transmute(p)),
+                    ctx_enable_peer: lib.raw_sym("cuCtxEnablePeerAccess").ok().map(|p| std::mem::transmute(p)),
+                    memcpy_peer_async: lib.raw_sym("cuMemcpyPeerAsync").ok().map(|p| std::mem::transmute(p)),
                     module_load: std::mem::transmute(lib.raw_sym("cuModuleLoadData")?),
                     module_get_fn: std::mem::transmute(lib.raw_sym("cuModuleGetFunction")?),
                     module_unload: std::mem::transmute(lib.raw_sym("cuModuleUnload")?),
@@ -1473,6 +1491,106 @@ impl StreamGpuDevice for CudaBackend {
 
     fn total_vram(&self) -> u64 {
         self.info.total_vram
+    }
+
+    fn device_index(&self) -> i32 {
+        self.info.index
+    }
+
+    fn raw_ctx_handle(&self) -> *mut core::ffi::c_void {
+        self.ctx
+    }
+
+    fn try_enable_peer_access(&self, peer: &dyn StreamGpuDevice) -> bool {
+        let p_idx = peer.device_index();
+        if self.info.index == p_idx {
+            return true;
+        }
+        let (Some(can_fn), Some(en_fn)) = (self.api.can_access_peer, self.api.ctx_enable_peer) else {
+            return false;
+        };
+        let mut p_cu_dev = 0i32;
+        if unsafe { (self.api.device_get)(&mut p_cu_dev, p_idx) } != 0 {
+            return false;
+        }
+        let mut can = 0i32;
+        if unsafe { can_fn(&mut can, self.info.cu_dev, p_cu_dev) } != 0 || can == 0 {
+            return false;
+        }
+        let p_ctx = peer.raw_ctx_handle();
+        if p_ctx.is_null() {
+            return false;
+        }
+        self.ensure_ctx();
+        let rc = unsafe { en_fn(p_ctx, 0) };
+        rc == 0 || rc == 704
+    }
+
+    fn raw_alloc_mapped_portable(&self, bytes: usize) -> Result<(*mut core::ffi::c_void, *mut core::ffi::c_void), String> {
+        self.raw_alloc_mapped(bytes)
+    }
+
+    fn raw_host_to_dev_ptr(&self, host_ptr: *mut core::ffi::c_void) -> Result<*mut core::ffi::c_void, String> {
+        self.ensure_ctx();
+        let get_dp = self
+            .api
+            .host_get_dev_ptr
+            .ok_or_else(|| "cuMemHostGetDevicePointer unavailable".to_string())?;
+        let mut d: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { get_dp(&mut d, host_ptr, 0) };
+        if rc != 0 || d.is_null() {
+            return Err(format!("cuMemHostGetDevicePointer(peer) failed: {}", rc));
+        }
+        Ok(d)
+    }
+
+    fn raw_event_create_fast(&self) -> Option<*mut core::ffi::c_void> {
+        self.ensure_ctx();
+        let f = self.api.event_create?;
+        let mut ev: *mut core::ffi::c_void = std::ptr::null_mut();
+        if unsafe { f(&mut ev, CU_EVENT_DISABLE_TIMING) } == 0 && !ev.is_null() {
+            Some(ev)
+        } else {
+            None
+        }
+    }
+
+    fn raw_stream_wait_event(&self, ev: *mut core::ffi::c_void) -> i32 {
+        if ev.is_null() {
+            return 0;
+        }
+        if let Some(f) = self.api.stream_wait_event {
+            self.ensure_ctx();
+            unsafe { f(self.stream, ev, 0) }
+        } else {
+            -1
+        }
+    }
+
+    unsafe fn raw_peer_copy_async(
+        &self,
+        dst: *mut core::ffi::c_void,
+        peer: &dyn StreamGpuDevice,
+        src: *const core::ffi::c_void,
+        bytes: usize,
+    ) -> i32 {
+        if bytes == 0 {
+            return 0;
+        }
+        let p_idx = peer.device_index();
+        if p_idx == self.info.index {
+            return self.raw_d2d_async(dst, src, bytes);
+        }
+        if let Some(f) = self.api.memcpy_peer_async {
+            let p_ctx = peer.raw_ctx_handle();
+            if p_ctx.is_null() {
+                return -1;
+            }
+            self.ensure_ctx();
+            f(dst, self.ctx, src, p_ctx, bytes, self.stream)
+        } else {
+            -1
+        }
     }
 
     fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String> {
