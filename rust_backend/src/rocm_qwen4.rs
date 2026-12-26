@@ -39,6 +39,7 @@ pub trait StreamGpuDevice: Send + Sync {
     fn backend_tag(&self) -> &'static str;
     fn set_device_active(&self);
     fn free_vram(&self) -> u64;
+    fn total_vram(&self) -> u64;
     fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String>;
     fn module_get_fn(&self, module: *mut core::ffi::c_void, fn_name: &str) -> Result<*mut core::ffi::c_void, String>;
     fn module_unload(&self, module: *mut core::ffi::c_void);
@@ -3244,6 +3245,7 @@ impl RocmQwen4Plan {
         let snap_bufs = [snap0, snap1];
         let snap_prefill_host = if shared_snap_total > 0 {
             let (hp, _dp) = rocm.raw_alloc_mapped(shared_snap_total)?;
+            mapped_state_bytes += shared_snap_total as u64;
             hp
         } else {
             std::ptr::null_mut()
@@ -3261,7 +3263,21 @@ impl RocmQwen4Plan {
         let top_k = cfg.n_experts_used.max(1);
         let max_q8_blocks = mb * (hc_dim.max(max_ff * top_k).max(d * 2) / 32).max(1);
         let q8_blk_bytes = 40usize;
-        let alloc_f = |n: usize| rocm.raw_alloc_dev(n.max(4) * 4);
+        let scratch_vram_bytes = std::cell::Cell::new(0u64);
+        let mut scratch_mapped_bytes = 0u64;
+        let alloc_dev_tracked = |bytes: usize| -> Result<*mut core::ffi::c_void, String> {
+            let sz = bytes.max(16);
+            let p = rocm.raw_alloc_dev(sz)?;
+            scratch_vram_bytes.set(scratch_vram_bytes.get() + sz as u64);
+            Ok(p)
+        };
+        let mut alloc_mapped_tracked = |bytes: usize| -> Result<(*mut core::ffi::c_void, *mut core::ffi::c_void), String> {
+            let sz = bytes.max(16);
+            let pair = rocm.raw_alloc_mapped(sz)?;
+            scratch_mapped_bytes += sz as u64;
+            Ok(pair)
+        };
+        let alloc_f = |n: usize| alloc_dev_tracked(n.max(4) * 4);
 
         let align256 = |n: usize| (n.max(16) + 255) & !255;
         let q_dim = cfg.n_heads * cfg.head_dim;
@@ -3305,35 +3321,35 @@ impl RocmQwen4Plan {
         let moe_need = b_moe_h + b_down + 3 * b_sh + b_d;
         let mtp_need = 2 * b_hc + b_mtp_eh;
         let arena_bytes = hc_need.max(ple_need).max(dn_need).max(fa_need).max(moe_need).max(mtp_need);
-        let arena = rocm.raw_alloc_dev(arena_bytes)?;
+        let arena = alloc_dev_tracked(arena_bytes)?;
         let q_dn = align256(mb * (v_dim / 32).max(1) * q8_blk_bytes);
         let q_fa = align256(mb * (q_dim / 32).max(1) * q8_blk_bytes);
         let q_moe = align256(mb * top_k * (max_ff / 32).max(1) * q8_blk_bytes);
         let q_sh = align256(mb * (max_ff / 32).max(1) * q8_blk_bytes);
         let q_mtp = align256(mb * hc * ((d * 2) / 32).max(1) * q8_blk_bytes);
         let q_arena_bytes = q_dn.max(q_fa).max(q_moe).max(q_sh).max(q_mtp);
-        let q_arena = rocm.raw_alloc_dev(q_arena_bytes)?;
+        let q_arena = alloc_dev_tracked(q_arena_bytes)?;
         let at = |base: *mut core::ffi::c_void, off: usize| unsafe { (base as *mut u8).add(off) as *mut core::ffi::c_void };
 
-        let (emb_host, _emb_mapped_dev) = rocm.raw_alloc_mapped(mb * d * 4)?;
-        let (ple_emb_host, ple_emb_mapped_dev) = rocm.raw_alloc_mapped(mb * ple_in_dim.max(16) * 4)?;
-        let (logits_host, _) = rocm.raw_alloc_mapped(MAX_LOGIT_B * cfg.vocab_size * 4)?;
-        let (argmax_out_host, argmax_out_dev) = rocm.raw_alloc_mapped(mb * 4)?;
-        let (topk_out_host, topk_out_dev) = rocm.raw_alloc_mapped(MAX_LOGIT_B * MAX_GPU_TOPK * std::mem::size_of::<TopKPair>())?;
-        let (draft_out_host, draft_out_dev) = rocm.raw_alloc_mapped(4 * 4)?;
+        let (emb_host, _emb_mapped_dev) = alloc_mapped_tracked(mb * d * 4)?;
+        let (ple_emb_host, ple_emb_mapped_dev) = alloc_mapped_tracked(mb * ple_in_dim.max(16) * 4)?;
+        let (logits_host, _) = alloc_mapped_tracked(MAX_LOGIT_B * cfg.vocab_size * 4)?;
+        let (argmax_out_host, argmax_out_dev) = alloc_mapped_tracked(mb * 4)?;
+        let (topk_out_host, topk_out_dev) = alloc_mapped_tracked(MAX_LOGIT_B * MAX_GPU_TOPK * std::mem::size_of::<TopKPair>())?;
+        let (draft_out_host, draft_out_dev) = alloc_mapped_tracked(4 * 4)?;
         let sc = ScratchBufs {
             emb: alloc_f(mb * d)?,
             emb_host,
             ple_emb_host, ple_emb_mapped_dev,
             res_hc: alloc_f(mb * hc_dim)?,
             xn: at(arena, 0),
-            xq: rocm.raw_alloc_dev(max_q8_blocks * q8_blk_bytes)?,
+            xq: alloc_dev_tracked(max_q8_blocks * q8_blk_bytes)?,
             lo_inj: alloc_f(mb * max_lr)?,
             lo_act: alloc_f(mb * max_lr)?,
             inject: alloc_f(mb * hc)?,
             hc_gate: at(arena, b_hc),
             block_in: alloc_f(mb * d)?,
-            block_in_q: rocm.raw_alloc_dev(mb * (d / 32).max(1) * q8_blk_bytes)?,
+            block_in_q: alloc_dev_tracked(mb * (d / 32).max(1) * q8_blk_bytes)?,
             block_out: alloc_f(mb * d)?,
             arena,
             q_arena,
@@ -3369,12 +3385,12 @@ impl RocmQwen4Plan {
             fa_pl: at(arena, fa_union_off + b_sk_m),
             fa_pa: at(arena, fa_union_off + 2 * b_sk_m),
             router: alloc_f(mb * cfg.n_experts.max(4))?,
-            exp_ids: rocm.raw_alloc_dev(mb * top_k * 4)?,
+            exp_ids: alloc_dev_tracked(mb * top_k * 4)?,
             exp_w: alloc_f(mb * top_k)?,
-            u_eids: rocm.raw_alloc_dev(cfg.n_experts.max(4) * 4)?,
-            u_off: rocm.raw_alloc_dev((cfg.n_experts.max(4) + 1) * 4)?,
-            u_pairs: rocm.raw_alloc_dev(mb * top_k * 4)?,
-            u_cnt_dev: rocm.raw_alloc_dev(16)?,
+            u_eids: alloc_dev_tracked(cfg.n_experts.max(4) * 4)?,
+            u_off: alloc_dev_tracked((cfg.n_experts.max(4) + 1) * 4)?,
+            u_pairs: alloc_dev_tracked(mb * top_k * 4)?,
+            u_cnt_dev: alloc_dev_tracked(16)?,
             moe_h: at(arena, 0),
             moe_hq: q_arena,
             down_part: at(arena, b_moe_h),
@@ -3394,20 +3410,39 @@ impl RocmQwen4Plan {
             logits: alloc_f(MAX_LOGIT_B * cfg.vocab_size)?,
             logits_host,
             argmax_pv: alloc_f(MAX_LOGIT_B * 256)?,
-            argmax_pi: rocm.raw_alloc_dev(MAX_LOGIT_B * 256 * 4)?,
+            argmax_pi: alloc_dev_tracked(MAX_LOGIT_B * 256 * 4)?,
             argmax_out_host, argmax_out_dev,
             topk_pv: alloc_f(MAX_LOGIT_B * MAX_TOPK_BLOCKS * MAX_GPU_TOPK)?,
-            topk_pi: rocm.raw_alloc_dev(MAX_LOGIT_B * MAX_TOPK_BLOCKS * MAX_GPU_TOPK * 4)?,
+            topk_pi: alloc_dev_tracked(MAX_LOGIT_B * MAX_TOPK_BLOCKS * MAX_GPU_TOPK * 4)?,
             topk_out_host, topk_out_dev,
-            draft_tok_dev: rocm.raw_alloc_dev(16)?,
+            draft_tok_dev: alloc_dev_tracked(16)?,
             draft_out_host, draft_out_dev,
         };
         let _ = rocm.raw_stream_sync();
+        state_bytes_total += scratch_vram_bytes.get();
+        mapped_state_bytes += scratch_mapped_bytes;
 
         // 3. Priority-tiered weight upload: VRAM first (output -> dense trunk -> nextn dense -> trunk MoE),
         //    then zero-copy `HIP_HOST_MALLOC_MAPPED` for overflow MoE + nextn_exps + token_embd!
-        let reserve = vram_reserve_mb.saturating_mul(1024 * 1024);
-        let mut vram_rem = rocm.free_vram().saturating_sub(reserve);
+        let exact_override = std::env::var("FERRUM_VRAM_RESERVE_EXACT").ok().as_deref() == Some("1");
+        let ext_wddm_bytes = if cfg!(windows) {
+            crate::os::windows_external_gpu_dedicated_bytes()
+        } else {
+            0
+        };
+        let total_vram = rocm.total_vram();
+        let free_vram = rocm.free_vram();
+        let eff_reserve = crate::model::compute_effective_vram_reserve_bytes(
+            total_vram,
+            vram_reserve_mb,
+            ext_wddm_bytes,
+            exact_override,
+        );
+        let req_reserve = vram_reserve_mb.saturating_mul(1024 * 1024);
+        let already_hip = total_vram.saturating_sub(free_vram).max(state_bytes_total);
+        let phys_budget_rem = total_vram.saturating_sub(already_hip.saturating_add(eff_reserve));
+        let driver_free_rem = free_vram.saturating_sub(req_reserve);
+        let mut vram_rem = phys_budget_rem.min(driver_free_rem);
         let mut names: Vec<(u8, usize, String)> = gguf
             .tensors
             .keys()
@@ -3473,10 +3508,12 @@ impl RocmQwen4Plan {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.45);
         eprintln!(
-            "ferrum-{}-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
+            "ferrum-{}-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, reserve_mib={:.1}, ext_wddm_mib={:.1}, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
             rocm.backend_tag(),
             vram_used_bytes as f64 / (1024.0 * 1024.0),
             mapped_used_bytes as f64 / (1024.0 * 1024.0),
+            eff_reserve as f64 / (1024.0 * 1024.0),
+            ext_wddm_bytes as f64 / (1024.0 * 1024.0),
             vram_moe_set.len(),
             pcie_moe_set.len(),
             if kv_is_q8 { "q8_0" } else { "f16" },
@@ -5031,7 +5068,7 @@ impl RocmQwen4Plan {
     /// Run `blk.40` (MTP `nextn`) on 1+ queued `(emb, h_trunk, pos)` entries (e.g. KV refresh)
     /// and chain `n_draft` (1 or 2) greedy draft tokens + Draft-1 logit margin on GPU!
     #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn mtp_refresh_and_draft(
+    pub fn mtp_refresh_and_draft<F: FnOnce()>(
         &self,
         rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
@@ -5042,13 +5079,14 @@ impl RocmQwen4Plan {
         cur_emb: &[f32],         // [d]
         cur_pos: usize,          // MTP position (`trunk_pos - 1`)
         n_draft: usize,          // 1 or 2
+        on_before_sync: F,
     ) -> Result<(Vec<u32>, f32), String> {
         let _g = self.mu.lock().unwrap();
-        self.mtp_refresh_and_draft_unlocked(rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft)
+        self.mtp_refresh_and_draft_unlocked(rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft, on_before_sync)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mtp_refresh_and_draft_unlocked(
+    fn mtp_refresh_and_draft_unlocked<F: FnOnce()>(
         &self,
         rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
@@ -5059,13 +5097,17 @@ impl RocmQwen4Plan {
         cur_emb: &[f32],
         cur_pos: usize,
         n_draft: usize,
+        on_before_sync: F,
     ) -> Result<(Vec<u32>, f32), String> {
+        let mut on_before_sync = Some(on_before_sync);
         if cfg.n_nextn_layers == 0 || n_draft == 0 {
+            if let Some(cb) = on_before_sync.take() { cb(); }
             return Ok((Vec::new(), 0.0));
         }
         let mtp_l = cfg.n_layers;
         let pre = format!("blk.{}", mtp_l);
         if !self.weights.contains_key(&format!("{}.nextn.eh_proj.weight", pre)) {
+            if let Some(cb) = on_before_sync.take() { cb(); }
             return Ok((Vec::new(), 0.0));
         }
         rocm.set_device_active();
@@ -5111,6 +5153,7 @@ impl RocmQwen4Plan {
             let want_d2 = if n_draft >= 2 && cur_pos + 2 < self.slot_ctx {
                 if gate_d2 {
                     if let Some(k_eff) = self.launch_topk(rocm, cfg.vocab_size, 1, 16, self.sc.topk_out_dev) {
+                        if let Some(cb) = on_before_sync.take() { cb(); }
                         rocm.raw_stream_sync()?;
                         let pairs = std::slice::from_raw_parts(self.sc.topk_out_host as *const TopKPair, k_eff);
                         let mx = pairs[0].val;
@@ -5154,6 +5197,7 @@ impl RocmQwen4Plan {
             };
 
             self.prof_end(rocm, p_mtp, 7);
+            if let Some(cb) = on_before_sync.take() { cb(); }
             rocm.raw_stream_sync()?;
             let mut out = vec![0u32; actual_draft];
             std::ptr::copy_nonoverlapping(self.sc.draft_out_host as *const u32, out.as_mut_ptr(), actual_draft);
@@ -5340,7 +5384,7 @@ impl RocmQwen4Plan {
 
 impl<'a> DecodeStepGuard<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub fn mtp_refresh_and_draft(
+    pub fn mtp_refresh_and_draft<F: FnOnce()>(
         &self,
         rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
@@ -5351,9 +5395,10 @@ impl<'a> DecodeStepGuard<'a> {
         cur_emb: &[f32],
         cur_pos: usize,
         n_draft: usize,
+        on_before_sync: F,
     ) -> Result<(Vec<u32>, f32), String> {
         self.plan.mtp_refresh_and_draft_unlocked(
-            rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft,
+            rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft, on_before_sync,
         )
     }
 

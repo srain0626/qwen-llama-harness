@@ -1471,6 +1471,10 @@ impl StreamGpuDevice for CudaBackend {
         CudaBackend::free_vram(self)
     }
 
+    fn total_vram(&self) -> u64 {
+        self.info.total_vram
+    }
+
     fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String> {
         self.ensure_ctx();
         let code = compile_or_load_cuda_src(self.info.cc_major, self.info.cc_minor, src, name)?;

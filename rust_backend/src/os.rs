@@ -5,6 +5,8 @@
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 pub fn cpu_threads() -> usize {
     std::thread::available_parallelism()
@@ -90,24 +92,80 @@ impl MmapFile {
 
     #[allow(dead_code)]
     pub fn prefetch_range(&self, offset: usize, len: usize) {
-        if len == 0 || offset >= self.len {
+        self.prefetch_ranges(&[(offset, len)]);
+    }
+
+    pub fn prefetch_ranges(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() || self.ptr.is_null() || self.len == 0 {
             return;
         }
-        let clamped = len.min(self.len - offset);
         #[cfg(unix)]
         unsafe {
             let page = 4096usize;
-            let aligned_off = offset & !(page - 1);
-            let adj_len = clamped + (offset - aligned_off);
-            let addr = self.ptr.add(aligned_off) as *mut core::ffi::c_void;
-            // MADV_WILLNEED = 3 on Linux/BSD/macOS
-            let _ = madvise(addr, adj_len, 3);
+            for &(offset, len) in ranges {
+                if len == 0 || offset >= self.len {
+                    continue;
+                }
+                let clamped = len.min(self.len - offset);
+                let aligned_off = offset & !(page - 1);
+                let adj_len = clamped + (offset - aligned_off);
+                let addr = self.ptr.add(aligned_off) as *mut core::ffi::c_void;
+                // MADV_WILLNEED = 3 on Linux/BSD/macOS
+                let _ = madvise(addr, adj_len, 3);
+            }
         }
         #[cfg(windows)]
         {
-            let _ = clamped;
-            // Touch-free hint via PrefetchVirtualMemory is optional on Windows 8+.
-            // For small reads OS file cache handles paging automatically.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct Win32MemoryRangeEntry {
+                virtual_address: *mut core::ffi::c_void,
+                number_of_bytes: usize,
+            }
+            type FnPrefetchVirtualMemory = unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                usize,
+                *const Win32MemoryRangeEntry,
+                u32,
+            ) -> i32;
+            static PREFETCH_FN: OnceLock<Option<FnPrefetchVirtualMemory>> = OnceLock::new();
+            let Some(func) = *PREFETCH_FN.get_or_init(|| {
+                DynLib::open("kernel32.dll").ok().and_then(|lib| {
+                    // Keep kernel32 resident for process lifetime.
+                    let sym = lib.raw_sym("PrefetchVirtualMemory").ok()?;
+                    std::mem::forget(lib);
+                    Some(unsafe { std::mem::transmute::<_, FnPrefetchVirtualMemory>(sym) })
+                })
+            }) else {
+                return;
+            };
+            let mut entries = [Win32MemoryRangeEntry {
+                virtual_address: std::ptr::null_mut(),
+                number_of_bytes: 0,
+            }; 64];
+            let mut count = 0usize;
+            for &(offset, len) in ranges {
+                if len == 0 || offset >= self.len {
+                    continue;
+                }
+                let clamped = len.min(self.len - offset);
+                entries[count] = Win32MemoryRangeEntry {
+                    virtual_address: unsafe { self.ptr.add(offset) as *mut core::ffi::c_void },
+                    number_of_bytes: clamped,
+                };
+                count += 1;
+                if count == entries.len() {
+                    unsafe {
+                        let _ = func(GetCurrentProcess(), count, entries.as_ptr(), 0);
+                    }
+                    count = 0;
+                }
+            }
+            if count > 0 {
+                unsafe {
+                    let _ = func(GetCurrentProcess(), count, entries.as_ptr(), 0);
+                }
+            }
         }
     }
 
@@ -121,6 +179,7 @@ impl MmapFile {
         const FILE_SHARE_WRITE: u32 = 0x0000_0002;
         const OPEN_EXISTING: u32 = 3;
         const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
         const PAGE_READONLY: u32 = 0x02;
         const FILE_MAP_READ: u32 = 0x04;
         let invalid = (-1isize) as *mut core::ffi::c_void;
@@ -132,7 +191,7 @@ impl MmapFile {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
                 std::ptr::null_mut(),
             );
             if fh.is_null() || fh == invalid {
@@ -374,6 +433,7 @@ extern "system" {
         lp_proc_name: *const core::ffi::c_char,
     ) -> *mut core::ffi::c_void;
     fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
+    fn GetCurrentProcess() -> *mut core::ffi::c_void;
     fn GetLastError() -> u32;
 }
 
@@ -744,6 +804,8 @@ mod win_pdh {
         arrays: HashMap<&'static str, *mut core::ffi::c_void>,
         fallback_cpu: super::CpuTracker,
         n_cpu: f64,
+        last_heavy_instant: Option<std::time::Instant>,
+        cached_heavy: Option<SysSnapshot>,
     }
 
     unsafe impl Send for PdhCollector {}
@@ -777,6 +839,8 @@ mod win_pdh {
                 arrays: HashMap::new(),
                 fallback_cpu: super::CpuTracker::default(),
                 n_cpu,
+                last_heavy_instant: None,
+                cached_heavy: None,
             }
         }
     }
@@ -944,91 +1008,114 @@ mod win_pdh {
                     self.open_query(self.gpu_pid);
                 }
                 if !self.query.is_null() {
-                    if let Some(fc) = self.fn_collect {
-                        let _ = unsafe { fc(self.query) };
-                    }
-                    // Pick the largest-WS `ferrum` process != self (so TUI tracks ferrum-server!)
-                    let self_pid = std::process::id();
-                    let pids: HashMap<String, u32> = self
-                        .read_array("proc_pid")
-                        .into_iter()
-                        .filter(|(n, _)| {
-                            let low = n.to_ascii_lowercase();
-                            low == "ferrum" || low.starts_with("ferrum#")
-                        })
-                        .map(|(n, v)| (n, v as u32))
-                        .collect();
-                    let wss: HashMap<String, f64> = self.read_array("proc_ws").into_iter().collect();
-                    let privs: HashMap<String, f64> = self.read_array("proc_priv").into_iter().collect();
-                    let elaps: HashMap<String, f64> = self.read_array("proc_elapsed").into_iter().collect();
-                    let pcpus: HashMap<String, f64> = self.read_array("proc_cpu").into_iter().collect();
+                    let refresh_heavy = self
+                        .last_heavy_instant
+                        .map(|t| t.elapsed() >= std::time::Duration::from_millis(2000))
+                        .unwrap_or(true);
+                    if refresh_heavy {
+                        if let Some(fc) = self.fn_collect {
+                            let _ = unsafe { fc(self.query) };
+                        }
+                        // Pick the largest-WS `ferrum` process != self (so TUI tracks ferrum-server!)
+                        let self_pid = std::process::id();
+                        let pids: HashMap<String, u32> = self
+                            .read_array("proc_pid")
+                            .into_iter()
+                            .filter(|(n, _)| {
+                                let low = n.to_ascii_lowercase();
+                                low == "ferrum" || low.starts_with("ferrum#")
+                            })
+                            .map(|(n, v)| (n, v as u32))
+                            .collect();
+                        let wss: HashMap<String, f64> = self.read_array("proc_ws").into_iter().collect();
+                        let privs: HashMap<String, f64> = self.read_array("proc_priv").into_iter().collect();
+                        let elaps: HashMap<String, f64> = self.read_array("proc_elapsed").into_iter().collect();
+                        let pcpus: HashMap<String, f64> = self.read_array("proc_cpu").into_iter().collect();
 
-                    let mut best: Option<(String, u32, f64)> = None;
-                    for (inst, pid) in &pids {
-                        if *pid == self_pid || *pid == 0 {
-                            continue;
-                        }
-                        let ws = wss.get(inst).copied().unwrap_or(0.0);
-                        if best.as_ref().map(|b| ws > b.2).unwrap_or(true) {
-                            best = Some((inst.clone(), *pid, ws));
-                        }
-                    }
-                    let target_pid = best.as_ref().map(|b| b.1);
-                    if target_pid != self.gpu_pid {
-                        self.open_query(target_pid);
-                        if !self.query.is_null() {
-                            if let Some(fc) = self.fn_collect {
-                                let _ = unsafe { fc(self.query) };
+                        let mut best: Option<(String, u32, f64)> = None;
+                        for (inst, pid) in &pids {
+                            if *pid == self_pid || *pid == 0 {
+                                continue;
+                            }
+                            let ws = wss.get(inst).copied().unwrap_or(0.0);
+                            if best.as_ref().map(|b| ws > b.2).unwrap_or(true) {
+                                best = Some((inst.clone(), *pid, ws));
                             }
                         }
+                        let target_pid = best.as_ref().map(|b| b.1);
+                        if target_pid != self.gpu_pid {
+                            self.open_query(target_pid);
+                            if !self.query.is_null() {
+                                if let Some(fc) = self.fn_collect {
+                                    let _ = unsafe { fc(self.query) };
+                                }
+                            }
+                        }
+
+                        let mut heavy = SysSnapshot::default();
+                        if let Some((inst, pid, ws)) = best {
+                            heavy.ferrum_pid = Some(pid);
+                            heavy.ferrum_ws = Some(ws);
+                            heavy.ferrum_private = privs.get(&inst).copied();
+                            heavy.ferrum_elapsed = elaps.get(&inst).copied();
+                            heavy.ferrum_cpu = pcpus.get(&inst).map(|c| (c / self.n_cpu).clamp(0.0, 100.0));
+                        }
+                        let mut cores: Vec<(usize, f64)> = self
+                            .read_array("cores")
+                            .into_iter()
+                            .filter_map(|(n, v)| n.parse::<usize>().ok().map(|idx| (idx, v.clamp(0.0, 100.0))))
+                            .collect();
+                        cores.sort_by_key(|x| x.0);
+                        heavy.cores = cores.into_iter().map(|x| x.1).collect();
+
+                        heavy.vram_ded = self
+                            .read_array("vram_ded")
+                            .into_iter()
+                            .map(|(_, v)| v)
+                            .reduce(f64::max);
+                        heavy.vram_shared = self
+                            .read_array("vram_shared")
+                            .into_iter()
+                            .map(|(_, v)| v)
+                            .reduce(f64::max);
+                        let gpu_vals: Vec<f64> = self.read_array("gpu").into_iter().map(|(_, v)| v).collect();
+                        if !gpu_vals.is_empty() {
+                            heavy.gpu_util = Some(gpu_vals.iter().sum::<f64>().clamp(0.0, 100.0));
+                        } else if target_pid.is_some() {
+                            heavy.gpu_util = Some(0.0);
+                        }
+                        let net_sum: f64 = self
+                            .read_array("net")
+                            .into_iter()
+                            .filter(|(n, _)| {
+                                let low = n.to_ascii_lowercase();
+                                !low.contains("loopback") && !low.contains("isatap")
+                            })
+                            .map(|(_, v)| v)
+                            .sum();
+                        heavy.net_bps = Some(net_sum);
+
+                        self.cached_heavy = Some(heavy);
+                        self.last_heavy_instant = Some(std::time::Instant::now());
                     }
-                    if let Some((inst, pid, ws)) = best {
-                        snap.ferrum_pid = Some(pid);
-                        snap.ferrum_ws = Some(ws);
-                        snap.ferrum_private = privs.get(&inst).copied();
-                        snap.ferrum_elapsed = elaps.get(&inst).copied();
-                        snap.ferrum_cpu = pcpus.get(&inst).map(|c| (c / self.n_cpu).clamp(0.0, 100.0));
+
+                    if let Some(ref heavy) = self.cached_heavy {
+                        snap.ferrum_pid = heavy.ferrum_pid;
+                        snap.ferrum_ws = heavy.ferrum_ws;
+                        snap.ferrum_private = heavy.ferrum_private;
+                        snap.ferrum_elapsed = heavy.ferrum_elapsed;
+                        snap.ferrum_cpu = heavy.ferrum_cpu;
+                        snap.cores = heavy.cores.clone();
+                        snap.vram_ded = heavy.vram_ded;
+                        snap.vram_shared = heavy.vram_shared;
+                        snap.gpu_util = heavy.gpu_util;
+                        snap.net_bps = heavy.net_bps;
                     }
 
                     snap.cpu_total = self.read_single("cpu_total").or(fb.cpu_pct);
                     snap.committed_pct = self.read_single("committed_pct");
                     snap.disk_r = self.read_single("disk_r");
                     snap.disk_w = self.read_single("disk_w");
-
-                    let mut cores: Vec<(usize, f64)> = self
-                        .read_array("cores")
-                        .into_iter()
-                        .filter_map(|(n, v)| n.parse::<usize>().ok().map(|idx| (idx, v.clamp(0.0, 100.0))))
-                        .collect();
-                    cores.sort_by_key(|x| x.0);
-                    snap.cores = cores.into_iter().map(|x| x.1).collect();
-
-                    snap.vram_ded = self
-                        .read_array("vram_ded")
-                        .into_iter()
-                        .map(|(_, v)| v)
-                        .reduce(f64::max);
-                    snap.vram_shared = self
-                        .read_array("vram_shared")
-                        .into_iter()
-                        .map(|(_, v)| v)
-                        .reduce(f64::max);
-                    let gpu_vals: Vec<f64> = self.read_array("gpu").into_iter().map(|(_, v)| v).collect();
-                    if !gpu_vals.is_empty() {
-                        snap.gpu_util = Some(gpu_vals.iter().sum::<f64>().clamp(0.0, 100.0));
-                    } else if target_pid.is_some() {
-                        snap.gpu_util = Some(0.0);
-                    }
-                    let net_sum: f64 = self
-                        .read_array("net")
-                        .into_iter()
-                        .filter(|(n, _)| {
-                            let low = n.to_ascii_lowercase();
-                            !low.contains("loopback") && !low.contains("isatap")
-                        })
-                        .map(|(_, v)| v)
-                        .sum();
-                    snap.net_bps = Some(net_sum);
                 }
             }
             if snap.cpu_total.is_none() {
@@ -1036,6 +1123,104 @@ mod win_pdh {
             }
             snap
         }
+    }
+
+    pub fn external_gpu_dedicated_bytes() -> u64 {
+        let Ok(lib) = DynLib::open("pdh.dll") else {
+            return 0;
+        };
+        let (fo, fa, fc, far, fcl) = unsafe {
+            let (Some(fo), Some(fa), Some(fc), Some(far), Some(fcl)) = (
+                lib.raw_sym("PdhOpenQueryW").ok().map(|p| std::mem::transmute::<_, FnOpenQuery>(p)),
+                lib.raw_sym("PdhAddEnglishCounterW").ok().map(|p| std::mem::transmute::<_, FnAddCounter>(p)),
+                lib.raw_sym("PdhCollectQueryData").ok().map(|p| std::mem::transmute::<_, FnCollect>(p)),
+                lib.raw_sym("PdhGetFormattedCounterArrayW").ok().map(|p| std::mem::transmute::<_, FnGetArray>(p)),
+                lib.raw_sym("PdhCloseQuery").ok().map(|p| std::mem::transmute::<_, FnCloseQuery>(p)),
+            ) else {
+                return 0;
+            };
+            (fo, fa, fc, far, fcl)
+        };
+        let mut q: *mut core::ffi::c_void = std::ptr::null_mut();
+        if unsafe { fo(std::ptr::null(), 0, &mut q) } != 0 || q.is_null() {
+            return 0;
+        }
+        let mut h_proc: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut h_adap: *mut core::ffi::c_void = std::ptr::null_mut();
+        let w_proc = wide_z(r"\GPU Process Memory(*)\Dedicated Usage");
+        let w_adap = wide_z(r"\GPU Adapter Memory(*)\Dedicated Usage");
+        let ok_p = unsafe { fa(q, w_proc.as_ptr(), 0, &mut h_proc) } == 0 && !h_proc.is_null();
+        let ok_a = unsafe { fa(q, w_adap.as_ptr(), 0, &mut h_adap) } == 0 && !h_adap.is_null();
+        if !ok_p && !ok_a {
+            unsafe { let _ = fcl(q); }
+            return 0;
+        }
+        let _ = unsafe { fc(q) };
+
+        let read_arr = |h: *mut core::ffi::c_void| -> Vec<(String, f64)> {
+            let mut buf_sz: u32 = 0;
+            let mut count: u32 = 0;
+            unsafe {
+                let _ = far(h, PDH_FMT_DOUBLE, &mut buf_sz, &mut count, std::ptr::null_mut());
+            }
+            if buf_sz == 0 || buf_sz > 8 * 1024 * 1024 {
+                return Vec::new();
+            }
+            let words = (buf_sz as usize + 7) / 8;
+            let mut backing = vec![0u64; words];
+            let mut out_sz = (words * 8) as u32;
+            let rc = unsafe { far(h, PDH_FMT_DOUBLE, &mut out_sz, &mut count, backing.as_mut_ptr() as *mut u8) };
+            if rc != 0 || count == 0 {
+                return Vec::new();
+            }
+            let item_sz = std::mem::size_of::<PdhFmtCounterValueItemW>();
+            if (count as usize).saturating_mul(item_sz) > words * 8 {
+                return Vec::new();
+            }
+            let ptr = backing.as_ptr() as *const PdhFmtCounterValueItemW;
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..(count as usize) {
+                let it = unsafe { &*ptr.add(i) };
+                if it.fmt_value.c_status == 0 && it.fmt_value.double_value.is_finite() {
+                    let name = unsafe { ptr_to_string(it.sz_name) };
+                    out.push((name, it.fmt_value.double_value));
+                }
+            }
+            out
+        };
+
+        let self_pid = std::process::id();
+        let mut other_sum = 0.0f64;
+        let mut self_sum = 0.0f64;
+        if ok_p {
+            for (name, val) in read_arr(h_proc) {
+                if val <= 0.0 {
+                    continue;
+                }
+                let pid = name
+                    .strip_prefix("pid_")
+                    .and_then(|r| r.split('_').next())
+                    .and_then(|s| s.parse::<u32>().ok());
+                if pid == Some(self_pid) {
+                    self_sum += val;
+                } else if pid.is_some() {
+                    other_sum += val;
+                }
+            }
+        }
+        let adap_max = if ok_a {
+            read_arr(h_adap)
+                .into_iter()
+                .map(|(_, v)| v.max(0.0))
+                .fold(0.0f64, f64::max)
+        } else {
+            0.0
+        };
+        unsafe { let _ = fcl(q); }
+
+        let other_u64 = other_sum.max(0.0) as u64;
+        let adap_ext_u64 = (adap_max - self_sum).max(0.0) as u64;
+        other_u64.max(adap_ext_u64)
     }
 
     impl Drop for PdhCollector {
@@ -1644,6 +1829,17 @@ pub fn poll_console_key(timeout_ms: u64) -> Option<ConsoleKey> {
     }
 }
 
+pub fn windows_external_gpu_dedicated_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        win_pdh::external_gpu_dedicated_bytes()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1665,5 +1861,16 @@ mod tests {
         let m = ct.sample();
         assert!(m.ram_total_mb > 0);
         assert!(m.ram_used_mb <= m.ram_total_mb);
+    }
+
+    #[test]
+    fn mmap_prefetch_ranges_and_external_gpu_probe_are_safe() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_mmap_pf_{}.bin", std::process::id()));
+        std::fs::write(&tmp, vec![7u8; 64 * 1024]).unwrap();
+        let mm = MmapFile::open(&tmp).unwrap();
+        mm.prefetch_ranges(&[(0, 4096), (32 * 1024, 256), (999_999, 1024), (1024, 0)]);
+        mm.prefetch_range(4096, 4096);
+        let _ = std::fs::remove_file(&tmp);
+        let _ext = windows_external_gpu_dedicated_bytes();
     }
 }

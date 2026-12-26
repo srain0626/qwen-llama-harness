@@ -5772,7 +5772,8 @@ def _msg_chars(m: dict) -> int:
 def observe_mask(h: Harness, messages: list[dict],
                  keep_recent: int = MASK_KEEP_DEFAULT,
                  min_chars: int = MASK_MIN_CHARS_DEFAULT,
-                 min_batch: int = 1) -> tuple[int, int]:
+                 min_batch: int = 1,
+                 min_save_chars: int = 0) -> tuple[int, int]:
     """Stage 1 observation masking (The Complexity Trap, arXiv:2508.21433)
     with hysteresis batching to avoid KV prefix-cache thrashing."""
     call_meta: dict[str, tuple[str, str]] = {}
@@ -5798,6 +5799,10 @@ def observe_mask(h: Harness, messages: list[dict],
         eligible.append((idx, m, content, tname, thint))
     if len(eligible) < min_batch:
         return 0, 0
+    if min_save_chars > 0:
+        est_saved = sum(max(0, len(c) - 160) for _, _, c, _, _ in eligible)
+        if est_saved < min_save_chars:
+            return 0, 0
     masked, saved = 0, 0
     for _, m, content, tname, thint in eligible:
         lines = content.splitlines()
@@ -11361,11 +11366,15 @@ def run_agent(task: str, cfg: dict | None = None, think: str | None = None,
 
             est_tokens = _est_tokens(total_chars)
             if est_tokens > budgets["mask_at_tokens"]:
-                need_batch = (1 if est_tokens > budgets["compact_at_tokens"] - 3000
-                              else budgets["mask_min_batch"])
+                emergency_mask = est_tokens + 3072 >= budgets["compact_at_tokens"]
+                need_batch = 1 if emergency_mask else budgets["mask_min_batch"]
+                n_ctx_b = int(budgets.get("n_ctx") or 0)
+                min_save_toks = min(max(256, n_ctx_b // 10), 8192, max(256, budgets["mask_at_tokens"] // 4))
+                min_save_chars = 0 if emergency_mask else int(min_save_toks * max(1.5, chars_per_tok))
                 masked_n, _ = observe_mask(
                     h, messages, keep_recent=budgets["mask_keep_recent"],
                     min_chars=budgets["mask_min_chars"], min_batch=need_batch,
+                    min_save_chars=min_save_chars,
                 )
                 if masked_n:
                     ctx_chars = sum(_msg_chars(m) for m in messages)

@@ -472,6 +472,158 @@ impl ModelConfig {
     }
 }
 
+const PLE_CACHE_SHARDS: usize = 64;
+const PLE_CACHE_WAYS: usize = 4;
+
+struct PleCacheShard {
+    tags: Vec<u32>,
+    ages: Vec<u16>,
+    data: Vec<f32>,
+    clock: u16,
+}
+
+/// 64-shard 4-way set-associative hot row cache for dequantized Engram PLE embeddings.
+/// Keeps hot N-gram rows in compact non-mmap heap RAM (default `<= 24 MiB`) to avoid
+/// random 5+ GiB mmap hard page-faults on every target + MTP draft token.
+struct PleRowCache {
+    h_dim: usize,
+    sets_per_shard: usize,
+    shards: Vec<std::sync::Mutex<PleCacheShard>>,
+}
+
+impl PleRowCache {
+    fn new(h_dim: usize, cap_bytes: usize) -> Option<Self> {
+        if h_dim == 0 || cap_bytes == 0 {
+            return None;
+        }
+        let entry_bytes = h_dim.saturating_mul(4).saturating_add(8);
+        let denom = PLE_CACHE_SHARDS
+            .saturating_mul(PLE_CACHE_WAYS)
+            .saturating_mul(entry_bytes);
+        let sets_per_shard = cap_bytes / denom.max(1);
+        if sets_per_shard == 0 {
+            return None;
+        }
+        let slots = sets_per_shard.saturating_mul(PLE_CACHE_WAYS);
+        let mut shards = Vec::with_capacity(PLE_CACHE_SHARDS);
+        for _ in 0..PLE_CACHE_SHARDS {
+            shards.push(std::sync::Mutex::new(PleCacheShard {
+                tags: vec![u32::MAX; slots],
+                ages: vec![0u16; slots],
+                data: vec![0.0f32; slots.saturating_mul(h_dim)],
+                clock: 0,
+            }));
+        }
+        Some(Self {
+            h_dim,
+            sets_per_shard,
+            shards,
+        })
+    }
+
+    #[inline]
+    fn locate(&self, row_idx: u32) -> (usize, usize) {
+        let k = row_idx as u64;
+        let shard_idx = (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+        let set_idx = (k.wrapping_mul(0xBF58_476D_1CE4_E5B9) as usize) % self.sets_per_shard;
+        (shard_idx, set_idx * PLE_CACHE_WAYS)
+    }
+
+    fn get_into(&self, row_idx: u32, dst: &mut [f32]) -> bool {
+        if row_idx == u32::MAX || dst.len() < self.h_dim {
+            return false;
+        }
+        let (si, base) = self.locate(row_idx);
+        let Ok(mut shard) = self.shards[si].lock() else {
+            return false;
+        };
+        for w in 0..PLE_CACHE_WAYS {
+            let slot = base + w;
+            if shard.tags[slot] == row_idx {
+                shard.clock = shard.clock.wrapping_add(1);
+                shard.ages[slot] = shard.clock;
+                let off = slot * self.h_dim;
+                dst[..self.h_dim].copy_from_slice(&shard.data[off..off + self.h_dim]);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn put(&self, row_idx: u32, src: &[f32]) {
+        if row_idx == u32::MAX || src.len() < self.h_dim {
+            return;
+        }
+        let (si, base) = self.locate(row_idx);
+        let Ok(mut shard) = self.shards[si].lock() else {
+            return;
+        };
+        let mut victim = base;
+        let mut found_empty = false;
+        let mut max_age = 0u16;
+        let now = shard.clock.wrapping_add(1);
+        shard.clock = now;
+        for w in 0..PLE_CACHE_WAYS {
+            let slot = base + w;
+            if shard.tags[slot] == row_idx {
+                victim = slot;
+                found_empty = true;
+                break;
+            }
+            if shard.tags[slot] == u32::MAX {
+                victim = slot;
+                found_empty = true;
+                break;
+            }
+            let age = now.wrapping_sub(shard.ages[slot]);
+            if w == 0 || age > max_age {
+                max_age = age;
+                victim = slot;
+            }
+        }
+        let _ = found_empty;
+        shard.tags[victim] = row_idx;
+        shard.ages[victim] = now;
+        let off = victim * self.h_dim;
+        shard.data[off..off + self.h_dim].copy_from_slice(&src[..self.h_dim]);
+    }
+}
+
+pub fn compute_effective_vram_reserve_bytes_for_os(
+    total_vram: u64,
+    requested_reserve_mb: u64,
+    ext_wddm_bytes: u64,
+    exact_override: bool,
+    is_windows: bool,
+) -> u64 {
+    let req = requested_reserve_mb.saturating_mul(1024 * 1024);
+    if exact_override || !is_windows || total_vram < 8 * 1024 * 1024 * 1024 {
+        return req;
+    }
+    let wddm_floor_mb: u64 = if total_vram >= 12 * 1024 * 1024 * 1024 {
+        1792
+    } else {
+        1024
+    };
+    let dynamic_need = ext_wddm_bytes.saturating_add(768 * 1024 * 1024);
+    req.max(wddm_floor_mb * 1024 * 1024).max(dynamic_need)
+}
+
+pub fn compute_effective_vram_reserve_bytes(
+    total_vram: u64,
+    requested_reserve_mb: u64,
+    ext_wddm_bytes: u64,
+    exact_override: bool,
+) -> u64 {
+    compute_effective_vram_reserve_bytes_for_os(
+        total_vram,
+        requested_reserve_mb,
+        ext_wddm_bytes,
+        exact_override,
+        cfg!(windows),
+    )
+}
+
 pub struct Model {
     pub gguf: Arc<GgufModelFile>,
     pub cfg: ModelConfig,
@@ -481,6 +633,7 @@ pub struct Model {
     pub model_alias: String,
     gpu_bufs: HashMap<String, GpuBuffer>,
     f32_cache: HashMap<String, Vec<f32>>,
+    ple_cache: Option<PleRowCache>,
     rocm_qwen4: Option<RocmQwen4Plan>,
     pub gpu_bytes_uploaded: u64,
     pub cpu_bytes_resident: u64,
@@ -561,16 +714,33 @@ impl Model {
         let mut n_gpu_tensors = 0usize;
         let mut n_cpu_tensors = 0usize;
 
-        let eff_vram_reserve_mb = if cfg!(windows)
-            && engine.gpu.as_ref().map(|g| g.total_vram() >= 8 * 1024 * 1024 * 1024).unwrap_or(false)
-            && opts.vram_reserve_mb < 384
-            && std::env::var("FERRUM_VRAM_RESERVE_EXACT").ok().as_deref() != Some("1")
-        {
-            384
+        let exact_override = std::env::var("FERRUM_VRAM_RESERVE_EXACT").ok().as_deref() == Some("1");
+        let ext_wddm_bytes = if cfg!(windows) {
+            crate::os::windows_external_gpu_dedicated_bytes()
         } else {
-            opts.vram_reserve_mb
+            0
+        };
+        let eff_vram_reserve_mb = match engine.gpu.as_ref() {
+            Some(g) => {
+                let b = compute_effective_vram_reserve_bytes(
+                    g.total_vram(),
+                    opts.vram_reserve_mb,
+                    ext_wddm_bytes,
+                    exact_override,
+                );
+                (b + (1024 * 1024 - 1)) / (1024 * 1024)
+            }
+            None => opts.vram_reserve_mb,
         };
         let reserve = eff_vram_reserve_mb.saturating_mul(1024 * 1024);
+        let ple_cache_mb = std::env::var("FERRUM_PLE_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(24);
+        let ple_cache = gguf
+            .tensors
+            .get("per_layer_token_embd.weight")
+            .and_then(|ti| PleRowCache::new(ti.cols(), ple_cache_mb.saturating_mul(1024 * 1024)));
         let mut rocm_qwen4: Option<RocmQwen4Plan> = None;
 
         // Fast path: 100% GPU-resident single-stream CUDA / ROCm engine for `qwen4exp`.
@@ -673,6 +843,7 @@ impl Model {
             model_alias,
             gpu_bufs,
             f32_cache,
+            ple_cache,
             rocm_qwen4,
             gpu_bytes_uploaded,
             cpu_bytes_resident,
@@ -815,6 +986,9 @@ impl Model {
             }
         }
         let bucket_fallback = (ple_rows / n_h).max(1);
+        let mut heads_stack = [(0usize, 0usize); 32];
+        let mut head_cnt = 0usize;
+        let use_stack = n_h <= heads_stack.len();
         for n in 2..=ngram {
             let mut mixed = ctx[0].wrapping_mul(c.ple_layer_multipliers.first().copied().unwrap_or(23703573157769));
             for j in 1..n {
@@ -828,11 +1002,59 @@ impl Model {
                 let vsz = c.ple_head_vocab_sizes.get(hi).copied().unwrap_or(bucket_fallback as u64).max(1);
                 let off = c.ple_head_offsets.get(hi).copied().unwrap_or((hi * bucket_fallback) as u64);
                 let row_idx = ((mixed % vsz).wrapping_add(off) as usize).min(ple_rows - 1);
+                if use_stack && head_cnt < heads_stack.len() {
+                    heads_stack[head_cnt] = (hi, row_idx);
+                    head_cnt += 1;
+                } else {
+                    let dst = &mut out[hi * h_dim..(hi + 1) * h_dim];
+                    let hit = self
+                        .ple_cache
+                        .as_ref()
+                        .and_then(|pc| u32::try_from(row_idx).ok().map(|ri| pc.get_into(ri, dst)))
+                        .unwrap_or(false);
+                    if !hit {
+                        dequantize_row(
+                            emb_ti.qtype,
+                            &raw_emb[row_idx * rb..(row_idx + 1) * rb],
+                            dst,
+                        );
+                        if let (Some(pc), Ok(ri)) = (&self.ple_cache, u32::try_from(row_idx)) {
+                            pc.put(ri, dst);
+                        }
+                    }
+                }
+            }
+        }
+        if use_stack {
+            let mut misses = [(0usize, 0usize); 32];
+            let mut miss_ranges = [(0usize, 0usize); 32];
+            let mut miss_cnt = 0usize;
+            for &(hi, row_idx) in &heads_stack[..head_cnt] {
+                let dst = &mut out[hi * h_dim..(hi + 1) * h_dim];
+                let hit = self
+                    .ple_cache
+                    .as_ref()
+                    .and_then(|pc| u32::try_from(row_idx).ok().map(|ri| pc.get_into(ri, dst)))
+                    .unwrap_or(false);
+                if !hit {
+                    misses[miss_cnt] = (hi, row_idx);
+                    miss_ranges[miss_cnt] = (row_idx * rb, rb);
+                    miss_cnt += 1;
+                }
+            }
+            if miss_cnt >= 2 || (cfg!(windows) && miss_cnt > 0) {
+                self.gguf.prefetch_tensor_ranges(emb_ti, &miss_ranges[..miss_cnt]);
+            }
+            for &(hi, row_idx) in &misses[..miss_cnt] {
+                let dst = &mut out[hi * h_dim..(hi + 1) * h_dim];
                 dequantize_row(
                     emb_ti.qtype,
                     &raw_emb[row_idx * rb..(row_idx + 1) * rb],
-                    &mut out[hi * h_dim..(hi + 1) * h_dim],
+                    dst,
                 );
+                if let (Some(pc), Ok(ri)) = (&self.ple_cache, u32::try_from(row_idx)) {
+                    pc.put(ri, dst);
+                }
             }
         }
         true
@@ -1132,7 +1354,7 @@ impl Model {
         let step_guard = plan.lock_decode_step();
         let mut cur_emb = vec![0.0f32; d];
         self.embed_row(cur_tok, &mut cur_emb);
-        let mut drafts = if eff_draft > 0 {
+        let (r_embs, r_h_idx, r_pos0) = if eff_draft > 0 {
             let mut r_embs = Vec::new();
             let mut r_h_idx = Vec::new();
             let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
@@ -1143,11 +1365,33 @@ impl Model {
                 r_h_idx.push(bi);
             }
             slot.pending_mtp_refresh.clear();
-            let (mut ds, d1_margin) = step_guard.mtp_refresh_and_draft(
+            (r_embs, r_h_idx, r_pos0)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+        let base_hist_len = slot.ple_token_hist.len();
+        slot.ple_token_hist.push(cur_tok);
+        let mut cur_ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+        let ple_hist_for_overlap = &slot.ple_token_hist;
+        let mut drafts = if eff_draft > 0 {
+            let (mut ds, d1_margin) = match step_guard.mtp_refresh_and_draft(
                 rocm, &self.cfg, slot.id,
                 &r_embs, &r_h_idx, r_pos0,
                 &cur_emb, pos - 1, eff_draft,
-            )?;
+                || {
+                    // Overlap `cur_tok` PLE lookup / prefetch on CPU while GPU executes `blk.40` MTP!
+                    if has_ple {
+                        self.gather_ple_row(ple_hist_for_overlap, &mut cur_ple);
+                    }
+                },
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    drop(step_guard);
+                    slot.ple_token_hist.truncate(base_hist_len);
+                    return Err(e);
+                }
+            };
             // Confidence-gated adaptive draft depth: when Draft 1 has low logit margin against
             // competing vocab blocks (`d1_margin < plan.mtp_d2_margin()`), Draft 2 rarely survives
             // while adding ~8 extra PCIe MoE expert reads across overflow layers. Truncating before
@@ -1164,6 +1408,9 @@ impl Model {
             }
             ds
         } else {
+            if has_ple {
+                self.gather_ple_row(ple_hist_for_overlap, &mut cur_ple);
+            }
             Vec::new()
         };
         let _ = &mut drafts;
@@ -1176,10 +1423,8 @@ impl Model {
             self.embed_row(dt, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
         }
         let mut ple_batch = if has_ple { vec![0.0f32; b_cnt * ple_in_dim] } else { Vec::new() };
-        let base_hist_len = slot.ple_token_hist.len();
-        slot.ple_token_hist.push(cur_tok);
         if has_ple {
-            self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[..ple_in_dim]);
+            ple_batch[..ple_in_dim].copy_from_slice(&cur_ple);
         }
         for (i, &dt) in drafts.iter().enumerate() {
             slot.ple_token_hist.push(dt);
@@ -3021,5 +3266,30 @@ pub mod tests {
         assert_eq!(names[5], "blk.40.ffn_gate_exps.weight");
         assert_eq!(names[6], "blk.0.ffn_gate_exps.weight");
         assert_eq!(names[7], "token_embd.weight");
+    }
+
+    #[test]
+    fn wddm_vram_reserve_and_ple_row_cache_work_deterministically() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        // Windows 16 GiB GPU with 1,100 MiB external apps -> 1,100 + 768 = 1,868 MiB (> 1,792 floor)
+        let r_dyn = compute_effective_vram_reserve_bytes_for_os(16 * gib, 128, 1100 * mib, false, true);
+        assert_eq!(r_dyn, 1868 * mib);
+        // Windows 16 GiB GPU with 200 MiB external apps -> hits 1,792 MiB floor
+        let r_floor = compute_effective_vram_reserve_bytes_for_os(16 * gib, 128, 200 * mib, false, true);
+        assert_eq!(r_floor, 1792 * mib);
+        // Exact override or non-Windows honors requested reserve directly
+        assert_eq!(compute_effective_vram_reserve_bytes_for_os(16 * gib, 128, 1100 * mib, true, true), 128 * mib);
+        assert_eq!(compute_effective_vram_reserve_bytes_for_os(16 * gib, 128, 1100 * mib, false, false), 128 * mib);
+
+        // PleRowCache miss -> put -> hit -> eviction test
+        let pc = PleRowCache::new(8, 64 * 4 * 2 * (8 * 4 + 8)).unwrap();
+        let mut out = [0.0f32; 8];
+        assert!(!pc.get_into(42, &mut out));
+        let src = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        pc.put(42, &src);
+        assert!(pc.get_into(42, &mut out));
+        assert_eq!(out, src);
+        assert!(!pc.get_into(u32::MAX, &mut out));
     }
 }

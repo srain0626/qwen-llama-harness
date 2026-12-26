@@ -5288,7 +5288,7 @@ fn build_tool_id_name_map(messages: &[json::Val]) -> HashMap<String, String> {
     map
 }
 
-pub fn observe_mask_aligned(
+pub fn observe_mask_aligned_with_budget(
     h: &mut AgentSession,
     messages: &mut [json::Val],
     keep_recent: usize,
@@ -5298,6 +5298,7 @@ pub fn observe_mask_aligned(
     chars_per_tok: f64,
     est_tokens: usize,
     compact_at_tokens: usize,
+    min_save_chars: usize,
 ) -> usize {
     let id_to_name = build_tool_id_name_map(messages);
     let tool_indices: Vec<usize> = messages
@@ -5326,9 +5327,15 @@ pub fn observe_mask_aligned(
         })
         .collect();
 
+    let est_saved_sum = |items: &[(usize, String, usize)]| -> usize {
+        items.iter().map(|(_, _, len)| len.saturating_sub(140)).sum()
+    };
+    let emergency = est_tokens.saturating_add(3072) >= compact_at_tokens;
+    let eff_min_save = if emergency { 0 } else { min_save_chars };
+
     // Recurrent DeltaNet checkpoint alignment: when not under emergency compaction pressure,
-    // preserve observations inside the latest reusable GPU/CPU checkpoint prefix so masking
-    // triggers an O(1) checkpoint restore instead of re-prefilling from token 0!
+    // preserve observations inside the latest reusable GPU/CPU checkpoint prefix (up to 88%
+    // of the prompt) so masking minimizes KV re-prefill instead of resetting near token 0!
     let mut chosen = all_candidates.clone();
     if est_tokens + 2048 < compact_at_tokens && total_chars > 0 {
         if let Some(ref tel) = h.last_ferrum_telemetry {
@@ -5340,7 +5347,7 @@ pub fn observe_mask_aligned(
                     msg_tok_start[i] = (running_chars as f64 / cpt) as usize;
                     running_chars += msg_chars(m);
                 }
-                let max_anchor = (est_tokens as f64 * 0.60) as usize;
+                let max_anchor = (est_tokens as f64 * 0.88) as usize;
                 for &ck in tel.checkpoint_positions.iter().rev() {
                     if ck < 512 || ck > max_anchor {
                         continue;
@@ -5350,7 +5357,7 @@ pub fn observe_mask_aligned(
                         .filter(|(idx, _, _)| msg_tok_start[*idx] >= ck)
                         .cloned()
                         .collect();
-                    if post_ck.len() >= min_batch {
+                    if post_ck.len() >= min_batch && est_saved_sum(&post_ck) >= eff_min_save {
                         h.event("sys", "observe-mask-ck", &format!("aligned to recurrent checkpoint pos={}", ck));
                         chosen = post_ck;
                         break;
@@ -5359,7 +5366,7 @@ pub fn observe_mask_aligned(
             }
         }
     }
-    if chosen.len() < min_batch {
+    if chosen.len() < min_batch || est_saved_sum(&chosen) < eff_min_save {
         return 0;
     }
     let mut saved = 0usize;
@@ -5382,6 +5389,32 @@ pub fn observe_mask_aligned(
     h.inc_stat("mask_saved_chars", saved);
     h.event("sys", "observe-mask", &format!("masked {} observations (saved {} chars)", count, saved));
     count
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn observe_mask_aligned(
+    h: &mut AgentSession,
+    messages: &mut [json::Val],
+    keep_recent: usize,
+    min_chars: usize,
+    min_batch: usize,
+    total_chars: usize,
+    chars_per_tok: f64,
+    est_tokens: usize,
+    compact_at_tokens: usize,
+) -> usize {
+    observe_mask_aligned_with_budget(
+        h,
+        messages,
+        keep_recent,
+        min_chars,
+        min_batch,
+        total_chars,
+        chars_per_tok,
+        est_tokens,
+        compact_at_tokens,
+        0,
+    )
 }
 
 #[allow(dead_code)]
@@ -6633,7 +6666,13 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
             } else {
                 budgets.mask_min_batch
             };
-            if observe_mask_aligned(
+            let min_save_toks = (budgets.n_ctx / 10).clamp(256, 8192).min(budgets.mask_at_tokens / 4);
+            let min_save_chars = if est_tokens + 3072 >= budgets.compact_at_tokens {
+                0
+            } else {
+                (min_save_toks as f64 * chars_per_tok.max(1.5)) as usize
+            };
+            if observe_mask_aligned_with_budget(
                 h,
                 &mut messages,
                 budgets.mask_keep_recent,
@@ -6643,6 +6682,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                 chars_per_tok,
                 est_tokens,
                 budgets.compact_at_tokens,
+                min_save_chars,
             ) > 0
             {
                 ctx_chars = messages.iter().map(msg_chars).sum();
@@ -8730,6 +8770,28 @@ mod tests {
         assert_eq!(masked, 1);
         assert!(!msgs[2].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
         assert!(msgs[4].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
+
+        // 2b. Amortization guard skips premature small masks, then aligns to high (0.85x) checkpoint!
+        let mut msgs2 = vec![
+            json::parse(&format!(r#"{{"role":"system","content":"{}"}}"#, "s".repeat(25500))).unwrap(),
+            json::parse(r#"{"role":"assistant","tool_calls":[{"id":"t1","function":{"name":"read_file","arguments":"{}"}}]}"#).unwrap(),
+            json::parse(&format!(r#"{{"role":"tool","tool_call_id":"t1","content":"{}"}}"#, "a".repeat(2000))).unwrap(),
+            json::parse(r#"{"role":"assistant","tool_calls":[{"id":"t2","function":{"name":"read_file","arguments":"{}"}}]}"#).unwrap(),
+            json::parse(r#"{"role":"tool","tool_call_id":"t2","content":"recent"}"#).unwrap(),
+        ];
+        sess.last_ferrum_telemetry = Some(FerrumTelemetry {
+            slot_id: 0,
+            slot_n_ctx: 65536,
+            n_past: 10000,
+            free_kv_tokens: 55536,
+            reuse_n: 9000,
+            mtp_accept_ema: 0.7,
+            checkpoint_positions: vec![8500],
+        });
+        assert_eq!(observe_mask_aligned_with_budget(&mut sess, &mut msgs2, 1, 100, 1, 30000, 3.0, 10000, 50000, 3000), 0);
+        assert!(!msgs2[2].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
+        assert_eq!(observe_mask_aligned_with_budget(&mut sess, &mut msgs2, 1, 100, 1, 30000, 3.0, 10000, 50000, 1500), 1);
+        assert!(msgs2[2].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
 
         // 3. RL UCB1 + MemRL + RSI online rule promotion
         let rl_ctx = select_rl_context(&mut sess, "fix bug in parser", "fix", false);

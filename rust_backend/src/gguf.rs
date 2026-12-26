@@ -236,6 +236,29 @@ impl GgufModelFile {
         &shard[info.data_offset..info.data_offset + info.byte_len]
     }
 
+    pub fn prefetch_tensor_ranges(&self, info: &TensorInfo, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() || info.shard_idx >= self.shards.len() {
+            return;
+        }
+        let mut buf = [(0usize, 0usize); 64];
+        let mut n = 0usize;
+        for &(rel_off, len) in ranges {
+            if len == 0 || rel_off >= info.byte_len {
+                continue;
+            }
+            let clamped = len.min(info.byte_len - rel_off);
+            buf[n] = (info.data_offset.saturating_add(rel_off), clamped);
+            n += 1;
+            if n == buf.len() {
+                self.shards[info.shard_idx].prefetch_ranges(&buf[..n]);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            self.shards[info.shard_idx].prefetch_ranges(&buf[..n]);
+        }
+    }
+
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).and_then(|v| v.as_str())
     }
