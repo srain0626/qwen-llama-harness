@@ -10,6 +10,7 @@ mod backend_vulkan;
 mod chat;
 mod gguf;
 mod hybrid;
+mod installer;
 mod kv_cache;
 mod llm_shell;
 mod model;
@@ -20,11 +21,14 @@ mod sampler;
 mod server;
 mod spirv;
 mod tokenizer;
+mod tui;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::backend_cpu::benchmark_cpu_gemv_gbps;
+use crate::chat::json;
 use crate::hybrid::{print_all_devices, BackendChoice, HybridEngine};
 use crate::kv_cache::KvQuant;
 use crate::model::{LoadOptions, Model, PlacementRule, SpecType};
@@ -32,27 +36,34 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.5.1";
+pub const FERRUM_VERSION: &str = "0.6.0";
 
 fn print_help() {
     println!(
-        "ferrum v{} — zero-dependency Rust CUDA / ROCm / Vulkan / Hybrid CPU+GPU LLM backend\n\
+        "ferrum v{} — zero-dependency Rust CUDA / ROCm / Vulkan / Hybrid CPU+GPU LLM backend + agent harness\n\
          \n\
          Usage:\n\
            ferrum --version\n\
            ferrum --list-devices\n\
-           ferrum serve -m <model.gguf> [options]\n\
-           ferrum agent \"<task>\" [-c qwen-harness.json] [--think auto|low|med|high|xhigh] [--doctor|--chat|--init]\n\
+           ferrum install [--mode full|backend] [--port PORT] [--gen-api-key]\n\
+           ferrum uninstall [--install-dir DIR] [--purge-data]\n\
+           ferrum serve -m <model.gguf> [--server-config ferrum-server.json] [options]\n\
+           ferrum agent -m <model.gguf> \"<task>\" [options]     (zero-HTTP in-process fusion)\n\
+           ferrum agent \"<task>\" [-c qwen-harness.json] [--evolve|--report|--export-dataset DIR]\n\
+           ferrum tui [-c qwen-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
          Options:\n\
            -m, --model PATH          GGUF model path (multi-shard auto-discovered)\n\
+           --server-config PATH      Load server defaults from ferrum-server.json\n\
            --host HOST               Bind address (default: 127.0.0.1)\n\
            --port PORT               Listen port (default: 8080)\n\
            --alias NAME              Model alias advertised on /v1/models and /props\n\
            --api-key KEY             Optional Bearer API key\n\
+           --api-key-file PATH       Read Bearer API key from file (never exposed on argv)\n\
+           --no-agent                Disable /v1/agent/*, /a2a, and /ui (backend-only mode)\n\
            --backend MODE            auto | cuda | rocm | vulkan | cpu (default: auto)\n\
            --device N                GPU device index\n\
            --hybrid-auto             Live bandwidth benchmark to pick concurrent GPU/CPU split\n\
@@ -63,7 +74,7 @@ fn print_help() {
            -ot, --override-tensor S  Placement rule PATTERN=CPU|GPU (repeatable)\n\
            -np, --parallel N         Number of concurrent KV slots (default: 1)\n\
            -kvu, --kv-unified        Share unified KV pool across slots\n\
-           -c, --ctx-size N          Context size (default: 4096)\n\
+           -c, --ctx-size N          Context size (or path to ferrum-server.json)\n\
            -ctk, --cache-type-k T    KV key cache type: f16 | q8_0 | f32 (default: f16)\n\
            -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | f32 (default: f16)\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
@@ -99,6 +110,15 @@ fn main() {
     if matches!(args.first().map(|s| s.as_str()), Some("sh" | "lsh" | "shell")) {
         std::process::exit(llm_shell::run_cli_sh(&args[1..]));
     }
+    if matches!(args.first().map(|s| s.as_str()), Some("tui" | "dash" | "ui")) {
+        std::process::exit(tui::run_cli_tui(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("install") {
+        std::process::exit(installer::run_cli_install(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("uninstall") {
+        std::process::exit(installer::run_cli_uninstall(&args[1..]));
+    }
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
         return;
@@ -126,6 +146,9 @@ fn main() {
     let mut port = 8080u16;
     let mut alias: Option<String> = None;
     let mut api_key: Option<String> = None;
+    let mut api_key_file: Option<PathBuf> = None;
+    let mut server_cfg_path: Option<PathBuf> = None;
+    let mut no_agent = false;
     let mut backend_choice = BackendChoice::Auto;
     let mut device_idx: Option<usize> = None;
     let mut hybrid_auto = false;
@@ -138,6 +161,79 @@ fn main() {
     let mut bench_cols = 2048usize;
     let mut bench_iters = 20usize;
     let mut bench_qtype = GgmlType::Q4K;
+
+    // Pass 1: discover `--server-config` (or `-c file.json`) so explicit CLI flags override defaults.
+    let mut pre = start_idx;
+    while pre + 1 < args.len() {
+        let f = args[pre].as_str();
+        let val = args[pre + 1].as_str();
+        if f == "--server-config" || (f == "-c" && val.to_ascii_lowercase().ends_with(".json")) {
+            server_cfg_path = Some(PathBuf::from(val));
+            break;
+        }
+        pre += 1;
+    }
+    let mut agent_cfg_dir: Option<PathBuf> = None;
+    if let Some(ref cp) = server_cfg_path {
+        if let Ok(txt) = std::fs::read_to_string(cp) {
+            if let Ok(v) = json::parse(&txt) {
+                let cdir = std::fs::canonicalize(cp)
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                agent_cfg_dir = Some(cdir.clone());
+                if let Some(m) = v.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    model_path = m.to_string();
+                }
+                if let Some(h) = v.get("host").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    host = h.to_string();
+                }
+                if let Some(p) = v.get("port").and_then(|x| x.as_usize()) {
+                    port = p as u16;
+                }
+                if let Some(al) = v.get("alias").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    alias = Some(al.to_string());
+                }
+                if let Some(kf) = v.get("api_key_file").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    let kp = Path::new(kf);
+                    api_key_file = Some(if kp.is_absolute() { kp.to_path_buf() } else { cdir.join(kp) });
+                }
+                if let Some(be) = v.get("backend").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    backend_choice = BackendChoice::parse(be);
+                }
+                if let Some(ngl) = v.get("n_gpu_layers").and_then(|x| x.as_usize()) {
+                    opts.n_gpu_layers = ngl;
+                }
+                if let Some(ncm) = v.get("n_cpu_moe").and_then(|x| x.as_usize()) {
+                    opts.n_cpu_moe = ncm;
+                }
+                if let Some(cx) = v.get("ctx_size").and_then(|x| x.as_usize()) {
+                    opts.n_ctx = cx.max(64);
+                }
+                if let Some(np) = v.get("parallel").and_then(|x| x.as_usize()) {
+                    opts.n_slots = np.max(1);
+                }
+                if let Some(kvu) = v.get("kv_unified").and_then(|x| x.as_bool()) {
+                    opts.unified_kv = kvu;
+                }
+                if let Some(ctk) = v.get("cache_type_k").and_then(|x| x.as_str()) {
+                    opts.ctk = KvQuant::parse(ctk);
+                }
+                if let Some(ctv) = v.get("cache_type_v").and_then(|x| x.as_str()) {
+                    opts.ctv = KvQuant::parse(ctv);
+                }
+                if let Some(st) = v.get("spec_type").and_then(|x| x.as_str()) {
+                    opts.spec_type = SpecType::parse(st);
+                }
+                if let Some(sdm) = v.get("spec_draft_n_max").and_then(|x| x.as_usize()) {
+                    opts.spec_draft_n_max = sdm;
+                }
+                if let Some(na) = v.get("no_agent").and_then(|x| x.as_bool()) {
+                    no_agent = na;
+                }
+            }
+        }
+    }
 
     let mut i = start_idx;
     while i < args.len() {
@@ -152,6 +248,7 @@ fn main() {
         };
         match a {
             "-m" | "--model" => model_path = next(&mut i),
+            "--server-config" => { let _ = next(&mut i); }
             "--host" => host = next(&mut i),
             "--port" => port = next(&mut i).parse().unwrap_or(8080),
             "--alias" => alias = Some(next(&mut i)),
@@ -159,6 +256,11 @@ fn main() {
                 let k = next(&mut i);
                 if !k.is_empty() { api_key = Some(k); }
             }
+            "--api-key-file" => {
+                let p = next(&mut i);
+                if !p.is_empty() { api_key_file = Some(PathBuf::from(p)); }
+            }
+            "--no-agent" => no_agent = true,
             "--backend" => backend_choice = BackendChoice::parse(&next(&mut i)),
             "--device" => device_idx = next(&mut i).parse().ok(),
             "--hybrid-auto" => hybrid_auto = true,
@@ -173,7 +275,12 @@ fn main() {
             }
             "-np" | "--parallel" => opts.n_slots = next(&mut i).parse().unwrap_or(1).max(1),
             "-kvu" | "--kv-unified" => opts.unified_kv = true,
-            "-c" | "--ctx-size" => opts.n_ctx = next(&mut i).parse().unwrap_or(4096).max(64),
+            "-c" | "--ctx-size" => {
+                let val = next(&mut i);
+                if let Ok(n) = val.parse::<usize>() {
+                    opts.n_ctx = n.max(64);
+                }
+            }
             "-ctk" | "--cache-type-k" => opts.ctk = KvQuant::parse(&next(&mut i)),
             "-ctv" | "--cache-type-v" => opts.ctv = KvQuant::parse(&next(&mut i)),
             "-t" | "--threads" => n_threads = next(&mut i).parse().unwrap_or(n_threads).max(1),
@@ -375,7 +482,32 @@ fn main() {
                 model.n_cpu_tensors,
                 model.cpu_bytes_resident as f64 / (1024.0 * 1024.0)
             );
-            let state = Arc::new(ServerState::new(model, api_key));
+            if api_key.is_none() {
+                if let Some(ref kf) = api_key_file {
+                    match std::fs::read_to_string(kf) {
+                        Ok(txt) => {
+                            let k = txt.trim().to_string();
+                            if !k.is_empty() {
+                                api_key = Some(k);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("ferrum: failed reading --api-key-file {}: {}", kf.display(), e);
+                            std::process::exit(1);
+                        }
+                    }
+                } else if let Ok(ek) = std::env::var("FERRUM_API_KEY") {
+                    if !ek.trim().is_empty() {
+                        api_key = Some(ek.trim().to_string());
+                    }
+                }
+            }
+            let state = Arc::new(ServerState::new_with_options(
+                model,
+                api_key,
+                no_agent,
+                agent_cfg_dir,
+            ));
             if let Err(e) = serve(state, &host, port) {
                 eprintln!("ferrum: {}", e);
                 std::process::exit(1);

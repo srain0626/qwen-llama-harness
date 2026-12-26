@@ -6,7 +6,12 @@
 
 ## 주요 특징
 
-- **외부 의존성 0개**: 단일 파일 코어(`harness.py`, Python 3.10+), 메모리 수십 MB 수준.
+- **외부 의존성 0개**: 단일 파일 코어(`harness.py`, Python 3.10+) + 외부 크레이트 0개 순수 Rust `ferrum` 단일 바이너리(약 `2 MB`, `std` 전용), 메모리 수십 MB 수준.
+- **v3.18.0 / `ferrum 0.6.0` — 백엔드·하네스 단일 바이너리 통합 · 최적화 · 인스톨러**:
+  - **무HTTP 인프로세스 통합 실행(Python 불필요)**: `ferrum agent -m <model.gguf> "<작업>"`으로 모델을 직접 메모리에 로드해 HTTP/TCP 직렬화 오버헤드 0으로 에이전트 루프를 실행합니다. `ferrum serve`는 `/v1/agent/run`, `/v1/agent/status`, 내장 웹 대시보드 `/ui`를 함께 제공하며, 백엔드 전용 모드(`--no-agent`)에서는 cleanly 비활성화됩니다.
+  - **순수 Rust 기능 완전 이식**: 맥락형 UCB1 전술 밴딧(`rl_policy.json`), MemRL $Q$-값 에피소딕 은행(`episodic_memory.json`), 온라인 RSI 규칙 진화(`evolved_rules.json`·`--evolve`), 적대적 반증 프로브(`adversarial_probe`), `--export-dataset`(`openai-sft`/`sharegpt`/`dpo`/`grpo`), `--report`, 순수 Rust 대시보드(`ferrum tui` / `ferrum dash` / `--once`).
+  - **백엔드 맞춤형 하네스 공동 최적화**: 시스템+도구 영역 BPE 프리픽스 토큰 캐시(특수 토큰 경계 100% 일치), `SlotRole`(`main`/`aux`) 멀티슬롯 격리로 `critic`/`probe`/하위 에이전트 호출 시 `slot 0` 핫 KV 캐시 100% 보존, 로컬호스트 HTTP/1.1 Keep-Alive 소켓 재사용, `ferrum_telemetry` 기반 Qwen4 Gated DeltaNet **체크포인트 정렬 관찰 마스킹**(`observe_mask_aligned`).
+  - **크로스플랫폼 대화형/CLI 인스톨러(`install.ps1` / `install.sh` / `ferrum install` / `ferrum uninstall`)**: **백엔드+하네스 통합(`full`) vs 백엔드 전용(`backend`)** 선택, 바인드 호스트·**서버 포트** 선택(실시간 포트 점유 검사 및 빈 포트 추천), **OS CSPRNG API Key 자동 생성**(`fk-<40 hex>`, `BCryptGenRandom`/`/dev/urandom`, `api-key.txt` `0600` 권한 저장 및 `--api-key-file` 전달로 명령줄·로그 비밀정보 노출 원천 차단), 사용자 `PATH` 등록/제거 지원.
 - **llama.cpp 자동 감지**: `/health`, `/v1/models`, `/props`를 조회해 모델 ID와 `n_ctx`를 자동 감지합니다(16K / 32K / 65K / 131K+ 대응).
 - **실측 토큰 기반 2단계 하이브리드 컨텍스트 관리**:
   - 매 스텝 `usage.prompt_tokens`로 실제 `chars/token` 비율(`1.8~5.0`, 초기 `3.0`)을 자동 보정합니다.
@@ -100,6 +105,26 @@
 - **MCP / A2A 지원**: HTTP+SSE 및 stdio MCP 클라이언트, A2A 클라이언트 및 선택 실행 A2A 서버(`ThreadingHTTPServer`, Bearer 상수 시간 인증, 태스크별 체크포인트 격리).
 
 ## 빠른 시작
+
+### 0. 원커맨드 설치 (백엔드 전용 vs 백엔드 + 하네스 통합)
+
+```powershell
+# Windows 대화형 마법사 (설치 구성 / 서버 포트 / CSPRNG API Key 선택)
+.\install.ps1
+
+# 비대화형 CLI 설치
+.\bin\ferrum.exe install --mode full --port 8080 --gen-api-key --yes
+.\bin\ferrum.exe install --mode backend --port 8080 --gen-api-key --yes
+```
+
+```sh
+# Linux / macOS
+./install.sh
+
+# Python 없이 단일 바이너리로 무HTTP 인프로세스 실행 & 내장 TUI
+ferrum agent -m /path/to/model.gguf "실패하는 테스트를 찾아 수정해줘"
+ferrum tui
+```
 
 ### 1. `llama-server` 실행
 

@@ -87,7 +87,7 @@ import zipfile
 import zlib
 import tarfile
 
-VERSION = "3.17.0"
+VERSION = "3.18.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Thinking presets: (enable_thinking, reasoning_budget, max_tokens)
@@ -575,6 +575,7 @@ _REDACT_PATTERNS = (
     (re.compile(r"(\btoken\s+)[A-Za-z0-9._~+/=-]{8,}", re.I),
      r"\g<1><redacted>"),
     (re.compile(r"\btvly-[A-Za-z0-9_-]{8,}"), "tvly-<redacted>"),
+    (re.compile(r"\bfk-[0-9a-fA-F]{24,}"), "fk-<redacted>"),
 )
 
 DEFAULT_TRAILER = (

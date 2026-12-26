@@ -6,7 +6,12 @@ An ultra-lightweight, **zero-dependency** (Python standard library only + zero-c
 
 ## Features
 
-- **Zero external dependencies**: single-file core (`harness.py`, Python 3.10+ stdlib only), tens of MB RAM.
+- **Zero external dependencies**: single-file core (`harness.py`, Python 3.10+ stdlib only) + zero-crate pure-Rust `ferrum` single binary (~`2 MB`, `std` only), tens of MB RAM.
+- **Unified backend + harness fusion & installer (`v3.18.0` / `ferrum 0.6.0`)**:
+  - **Single-binary zero-Python execution**: `ferrum agent -m <model.gguf> "<task>"` runs the full agent loop directly in-process via `Arc<ServerState>` with zero HTTP/TCP serialization overhead. `ferrum serve` also exposes `/v1/agent/run`, `/v1/agent/status`, and the self-contained `/ui` web studio (disabled cleanly with `--no-agent` in backend-only installs).
+  - **Pure-Rust parity**: adds contextual UCB1 tactic bandit (`rl_policy.json`), MemRL $Q$-value episodic bank (`episodic_memory.json`), online RSI rule evolution (`evolved_rules.json` + `--evolve`), read/probe `adversarial_probe` subagent, `--export-dataset` (`openai-sft`/`sharegpt`/`dpo`/`grpo`), `--report`, and built-in pure-Rust terminal dashboard (`ferrum tui` / `ferrum dash` / `--once`).
+  - **Backend-harness co-optimizations**: `server.rs` system+tools BPE prefix token cache (special-token-boundary exact), `SlotRole` (`main` vs `aux`) multi-slot affinity protecting `slot 0`'s hot KV cache, localhost HTTP/1.1 Keep-Alive connection reuse, and `ferrum_telemetry` piggybacking driving recurrent DeltaNet checkpoint-aligned observation masking (`observe_mask_aligned`).
+  - **Interactive & CLI cross-platform installer (`install.ps1` / `install.sh` / `ferrum install` / `ferrum uninstall`)**: lets users choose **`full` (backend + harness + TUI + `lsh`)** vs **`backend` (inference server only)**, pick bind host and **port** (with live port-availability check & next-free suggestion), and configure **OS CSPRNG API keys** (`fk-<40 hex>` via Windows `BCryptGenRandom` / Unix `/dev/urandom`, saved to `api-key.txt` with restricted permissions and loaded via `--api-key-file` so secrets never leak onto process command lines or logs).
 - **Auto-discovery for llama.cpp**: probes `/health`, `/v1/models`, and `/props` to auto-detect the active model ID and `n_ctx` (works with 16K / 32K / 65K / 131K+ windows out of the box).
 - **Token-calibrated 2-stage hybrid context management**:
   - Auto-calibrates `chars/token` from real `usage.prompt_tokens` (clamped `1.8–5.0`, seed `3.0`).
@@ -99,6 +104,26 @@ An ultra-lightweight, **zero-dependency** (Python standard library only + zero-c
 - **Great DX**: `--doctor`, `--init`, `--chat` interactive REPL, `--output-format json`, live event stream (`@@think`/`@@say`/`@@cmd`/`@@result`/`@@sys`), and atomic `status.json`.
 
 ## Quick Start
+
+### 0. One-Command Install (Backend Only or Full Backend + Harness)
+
+```powershell
+# Windows (interactive wizard: choose backend vs full, port, CSPRNG API key)
+.\install.ps1
+
+# Or non-interactive CLI
+.\bin\ferrum.exe install --mode full --port 8080 --gen-api-key --yes
+.\bin\ferrum.exe install --mode backend --port 8080 --gen-api-key --yes
+```
+
+```sh
+# Linux / macOS
+./install.sh
+
+# Single-binary zero-Python in-process agent & built-in TUI
+ferrum agent -m /path/to/model.gguf "Inspect failing tests and fix them"
+ferrum tui
+```
 
 ### 1. Start `llama-server`
 

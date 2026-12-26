@@ -720,6 +720,16 @@ fn condense_and_spill(
 }
 
 // ---------- Path Helpers ----------
+pub(crate) fn strip_win_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 fn normalize_lex(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -821,11 +831,16 @@ impl LlmShell {
         quiet_io: bool,
         has_remote: bool,
     ) -> Self {
-        let cwd = write_root.clone();
+        let wr = strip_win_verbatim(&write_root);
+        let clean_roots = roots
+            .into_iter()
+            .map(|(k, v)| (k, strip_win_verbatim(&v)))
+            .collect();
+        let cwd = wr.clone();
         Self {
-            write_root,
-            roots,
-            state_dir,
+            write_root: wr,
+            roots: clean_roots,
+            state_dir: strip_win_verbatim(&state_dir),
             prev_cwd: cwd.clone(),
             cwd,
             env: BTreeMap::new(),
@@ -876,7 +891,7 @@ impl LlmShell {
         let exp = expand_tilde(p);
         let joined = if exp.is_absolute() { exp } else { base.join(exp) };
         let norm = normalize_lex(&joined);
-        let canon = fs::canonicalize(&norm).unwrap_or_else(|_| {
+        let canon_raw = fs::canonicalize(&norm).unwrap_or_else(|_| {
             if let Some(parent) = norm.parent() {
                 if let Ok(cp) = fs::canonicalize(parent) {
                     if let Some(fnm) = norm.file_name() {
@@ -886,6 +901,7 @@ impl LlmShell {
             }
             norm
         });
+        let canon = strip_win_verbatim(&canon_raw);
         let ok = if write {
             canon == self.write_root || canon.starts_with(&self.write_root)
         } else {
@@ -1193,18 +1209,7 @@ impl LlmShell {
             }
         }
         let mut cmd_proc = headless_command(&exe);
-        let cwd_clean = {
-            let s = self.cwd.to_string_lossy();
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
-                    PathBuf::from(rest)
-                } else {
-                    self.cwd.clone()
-                }
-            } else {
-                self.cwd.clone()
-            }
-        };
+        let cwd_clean = strip_win_verbatim(&self.cwd);
         cmd_proc.args(args).current_dir(&cwd_clean);
         for (k, v) in &self.env {
             cmd_proc.env(k, v);
@@ -2066,7 +2071,7 @@ pub fn run_cli_sh(args: &[String]) -> i32 {
         i += 1;
     }
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let root_canon = fs::canonicalize(&root).unwrap_or(root);
+    let root_canon = strip_win_verbatim(&fs::canonicalize(&root).unwrap_or(root));
     let mut roots = BTreeMap::new();
     roots.insert("workspace".to_string(), root_canon.clone());
     let state_dir = root_canon.join(".qwen-harness");

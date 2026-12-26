@@ -7,6 +7,26 @@ use std::sync::Arc;
 
 use crate::quant::{f16_to_f32, f32_to_f16};
 
+/// Explicit multi-slot scheduling role affinity.
+/// `Main` anchors cold trajectories on `slot 0`; `Aux` isolates critic, probe,
+/// subagent, and compaction requests onto secondary slots (`1..N`) whenever available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotRole {
+    Auto,
+    Main,
+    Aux,
+}
+
+impl SlotRole {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "main" | "primary" => Self::Main,
+            "aux" | "critic" | "subagent" | "probe" | "compact" => Self::Aux,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Lock-free per-slot telemetry snapshot read by `GET /slots` while generation holds the `Slot`.
 #[derive(Default)]
 pub struct SlotLive {
@@ -416,11 +436,11 @@ impl Slot {
             return;
         };
         let pos = ck.pos;
-        self.tokens = ck.tokens;
         self.n_past = pos;
-        self.n_decoded = 0;
+        self.tokens = ck.tokens;
         self.ple_token_hist = ck.ple_token_hist;
         self.last_h_nextn = ck.last_h_nextn;
+        self.n_decoded = 0;
         self.pending_mtp_refresh.clear();
         for (l, snap) in self.layers.iter_mut().zip(ck.layers.into_iter()) {
             l.ssm_state = snap.ssm_state;
@@ -428,6 +448,12 @@ impl Slot {
             l.ple_conv_state = snap.ple_conv_state;
         }
         self.checkpoints.retain(|c| c.pos <= pos);
+    }
+
+    pub fn checkpoint_positions(&self) -> Vec<usize> {
+        let mut pos: Vec<usize> = self.checkpoints.iter().map(|c| c.pos).collect();
+        pos.sort_unstable();
+        pos
     }
 
     pub fn reset(&mut self) {
@@ -504,15 +530,26 @@ impl KvPool {
         Self { slots, unified, total_ctx, clock: 0 }
     }
 
-    /// Select the best idle slot using cache-preserving longest-common-prefix (LCP) similarity.
-    /// Never overwrites a large hot slot (`n_past >= 128`) for a trivial 0..31-token BOS/header
-    /// match (`critic_review`, subagent, or unrelated chat) when an empty/smaller idle slot exists.
-    /// Returns `(slot_id, reuse_len, lcp_similarity)`.
+    /// Explicit scheduling affinity for multi-slot pools.
+    /// Auxiliary calls (`critic`, `probe`, `subagent`, `compact`) stay on slots `1..N`
+    /// whenever `-np >= 2` so `slot 0`'s hot main agent trajectory cache is never disturbed.
     pub fn acquire_slot(&mut self, prompt: &[u32]) -> Option<(usize, usize, f32)> {
+        self.acquire_slot_with_role(prompt, SlotRole::Auto)
+    }
+
+    /// Select the best idle slot respecting `SlotRole` affinity and cache-preserving
+    /// longest-common-prefix (LCP) similarity.
+    /// Returns `(slot_id, reuse_len, lcp_similarity)`.
+    pub fn acquire_slot_with_role(&mut self, prompt: &[u32], role: SlotRole) -> Option<(usize, usize, f32)> {
+        let multi = self.slots.len() >= 2;
+        let has_idle_aux = multi && self.slots.iter().any(|s| s.id >= 1 && !s.busy);
         // (slot_id, effective, sig_effective, slot_n_past, last_used_seq, sim, ckpt_idx)
         let mut best: Option<(usize, usize, usize, usize, u64, f32, Option<usize>)> = None;
         for s in &self.slots {
             if s.busy {
+                continue;
+            }
+            if role == SlotRole::Aux && has_idle_aux && s.id == 0 {
                 continue;
             }
             let max_cmp = s.tokens.len().min(prompt.len());
@@ -573,10 +610,16 @@ impl KvPool {
                 Some((_, b_eff, b_sig, b_past, b_seq, _, _)) => {
                     if sig_eff != b_sig {
                         sig_eff > b_sig
+                    } else if role == SlotRole::Main && sig_eff == 0 && multi && s.id == 0 {
+                        true
                     } else if s.n_past != b_past {
                         // Equal (or zero!) significant prefix reuse: prefer the empty / smallest
                         // slot so `critic_review` / subagents NEVER wipe a 15K-token agent slot!
-                        s.n_past < b_past
+                        if role == SlotRole::Main && sig_eff == 0 && multi {
+                            false
+                        } else {
+                            s.n_past < b_past
+                        }
                     } else if effective != b_eff {
                         effective > b_eff
                     } else {
@@ -778,5 +821,35 @@ mod tests {
         let (sa, ra, _) = pool.acquire_slot(&agent_next).unwrap();
         assert_eq!(sa, 0);
         assert_eq!(ra, agent_toks.len());
+    }
+
+    #[test]
+    fn slot_role_aux_protects_main_slot0_cache() {
+        let mut pool = KvPool::new(2, 4096, true, 1, 16, KvQuant::F16, KvQuant::F16, 0, 0, 0, false);
+        // Even when both slots are empty, Aux MUST choose Slot 1 so Slot 0 stays reserved for Main.
+        let (cold_aux, _, _) = pool.acquire_slot_with_role(&[9, 8, 7], SlotRole::Aux).unwrap();
+        assert_eq!(cold_aux, 1);
+        pool.release_slot(1);
+
+        // Main anchors on Slot 0 with 500 cached tokens.
+        let main_toks: Vec<u32> = (1..501).collect();
+        let (sm, _, _) = pool.acquire_slot_with_role(&main_toks, SlotRole::Main).unwrap();
+        assert_eq!(sm, 0);
+        pool.slots[0].tokens = main_toks.clone();
+        pool.slots[0].n_past = main_toks.len();
+        pool.release_slot(0);
+
+        // Even if Aux shares a 400-token prefix with Slot 0, Aux MUST take Slot 1 while Slot 1 is idle!
+        let (sa, _, _) = pool.acquire_slot_with_role(&main_toks[..400], SlotRole::Aux).unwrap();
+        assert_eq!(sa, 1);
+        assert_eq!(pool.slots[0].n_past, 500);
+        pool.release_slot(1);
+
+        // If Slot 1 is busy, Aux cleanly falls back to Slot 0 instead of failing.
+        pool.slots[1].busy = true;
+        let (fb, _, _) = pool.acquire_slot_with_role(&[42, 43], SlotRole::Aux).unwrap();
+        assert_eq!(fb, 0);
+        pool.release_slot(0);
+        pool.release_slot(1);
     }
 }

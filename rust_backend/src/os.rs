@@ -396,3 +396,74 @@ extern "C" {
     fn dlclose(handle: *mut core::ffi::c_void) -> i32;
     fn dlerror() -> *const core::ffi::c_char;
 }
+
+// ---------------------------------------------------------------------------
+// Zero-crate OS CSPRNG (Windows BCryptGenRandom / Unix /dev/urandom)
+// ---------------------------------------------------------------------------
+
+pub fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        type BCryptGenRandomFn = unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            *mut u8,
+            u32,
+            u32,
+        ) -> i32;
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let lib = DynLib::open("bcrypt.dll")?;
+        let sym = lib.raw_sym("BCryptGenRandom")?;
+        let func: BCryptGenRandomFn = unsafe { std::mem::transmute(sym) };
+        let status = unsafe {
+            func(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!("BCryptGenRandom failed: NTSTATUS 0x{:08x}", status as u32));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("open /dev/urandom failed: {}", e))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("read /dev/urandom failed: {}", e))
+    }
+}
+
+/// Generate a 160-bit CSPRNG API key formatted as `fk-<40 lowercase hex chars>`.
+pub fn generate_api_key() -> Result<String, String> {
+    let mut raw = [0u8; 20];
+    fill_csprng(&mut raw)?;
+    let mut out = String::with_capacity(43);
+    out.push_str("fk-");
+    for b in raw {
+        out.push_str(&format!("{:02x}", b));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csprng_generates_unique_160bit_api_keys() {
+        let k1 = generate_api_key().expect("k1");
+        let k2 = generate_api_key().expect("k2");
+        assert!(k1.starts_with("fk-") && k1.len() == 43, "bad k1 len={}", k1.len());
+        assert!(k2.starts_with("fk-") && k2.len() == 43, "bad k2 len={}", k2.len());
+        assert!(k1[3..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(k2[3..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(k1, k2);
+    }
+}

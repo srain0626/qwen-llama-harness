@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "3.17.0";
+pub const HARNESS_RS_VERSION: &str = "3.18.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -392,6 +392,40 @@ pub fn normalize_api_urls(raw: &str) -> (String, String) {
     }
 }
 
+pub fn probe_inprocess(state: &crate::server::ServerState) -> BackendProbe {
+    let model = state
+        .model
+        .model_alias
+        .split(',')
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("ferrum-local")
+        .to_string();
+    let is_muse = state.model.cfg.arch.is_muse_glimmer();
+    let kv_mutates = is_muse || state.model.cfg.arch.is_qwen4();
+    let levels = if is_muse {
+        vec!["low", "medium", "high", "xhigh"]
+    } else {
+        vec!["low", "high", "xhigh"]
+    }
+    .into_iter()
+    .map(|s| s.to_string())
+    .collect();
+    BackendProbe {
+        api_v1: "inprocess://ferrum/v1".to_string(),
+        api_root: "inprocess://ferrum".to_string(),
+        healthy: true,
+        model,
+        n_ctx: state.model.opts.n_ctx.max(512),
+        total_slots: state.model.opts.n_slots.max(1),
+        provider: "ferrum".to_string(),
+        supports_reasoning_effort: true,
+        reasoning_effort_levels: levels,
+        supports_thinking_budget: true,
+        kv_prefix_mutates_on_effort: kv_mutates,
+    }
+}
+
 pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) -> BackendProbe {
     let (api_v1, api_root) = normalize_api_urls(api_url);
     let mut hdrs = Vec::new();
@@ -668,9 +702,48 @@ pub struct BgJob {
     pub started_at: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FerrumTelemetry {
+    pub slot_id: usize,
+    pub slot_n_ctx: usize,
+    pub n_past: usize,
+    pub free_kv_tokens: usize,
+    pub reuse_n: usize,
+    pub mtp_accept_ema: f64,
+    pub checkpoint_positions: Vec<usize>,
+}
+
+impl FerrumTelemetry {
+    fn from_json(v: &json::Val) -> Option<Self> {
+        if !matches!(v, json::Val::Obj(_)) {
+            return None;
+        }
+        let ck_pos = v
+            .get("checkpoint_positions")
+            .and_then(|x| x.as_arr())
+            .map(|a| a.iter().filter_map(|n| n.as_usize()).collect())
+            .unwrap_or_default();
+        Some(Self {
+            slot_id: v.get("slot_id").and_then(|x| x.as_usize()).unwrap_or(0),
+            slot_n_ctx: v.get("slot_n_ctx").and_then(|x| x.as_usize()).unwrap_or(0),
+            n_past: v.get("n_past").and_then(|x| x.as_usize()).unwrap_or(0),
+            free_kv_tokens: v.get("free_kv_tokens").and_then(|x| x.as_usize()).unwrap_or(0),
+            reuse_n: v.get("reuse_n").and_then(|x| x.as_usize()).unwrap_or(0),
+            mtp_accept_ema: v.get("mtp_accept_ema").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            checkpoint_positions: ck_pos,
+        })
+    }
+}
+
 pub struct AgentSession {
     pub cfg: json::Val,
     pub cfg_dir: PathBuf,
+    pub inprocess_server: Option<Arc<crate::server::ServerState>>,
+    pub last_ferrum_telemetry: Option<FerrumTelemetry>,
+    pub active_rl_bucket: String,
+    pub active_rl_tactic: String,
+    pub active_episode_ids: Vec<String>,
+    pub active_rule_ids: Vec<String>,
     pub write_root: PathBuf,
     pub roots: BTreeMap<String, PathBuf>,
     pub state_dir: PathBuf,
@@ -811,6 +884,12 @@ impl AgentSession {
         Self {
             cfg,
             cfg_dir,
+            inprocess_server: None,
+            last_ferrum_telemetry: None,
+            active_rl_bucket: String::new(),
+            active_rl_tactic: String::new(),
+            active_episode_ids: Vec::new(),
+            active_rule_ids: Vec::new(),
             write_root,
             roots,
             state_dir,
@@ -947,6 +1026,13 @@ impl AgentSession {
         root.insert("error".to_string(), err.map(jstr).unwrap_or(json::Val::Null));
 
         let serialized = redact_secrets(&json::Val::Obj(root).to_json());
+        if let Some(ref st) = self.inprocess_server {
+            if !self.is_subagent {
+                if let Ok(parsed) = json::parse(&serialized) {
+                    *st.active_agent_status.lock().unwrap() = Some(parsed);
+                }
+            }
+        }
         let _ = atomic_write_str(&self.status_path, &serialized);
     }
 
@@ -3507,6 +3593,7 @@ impl AgentSession {
         let focus = args.get("focus").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let base_cfg = self.cfg.clone();
         let cfg_dir = self.cfg_dir.clone();
+        let inproc = self.inprocess_server.clone();
         let results: Vec<(usize, String, String)> = std::thread::scope(|scope| {
             let handles: Vec<_> = tasks
                 .iter()
@@ -3520,6 +3607,7 @@ impl AgentSession {
                         m.insert("a2a".to_string(), json::Val::Obj(BTreeMap::new()));
                     }
                     let cd = cfg_dir.clone();
+                    let ip = inproc.clone();
                     let prompt = if focus.is_empty() {
                         sub_task.clone()
                     } else {
@@ -3528,6 +3616,7 @@ impl AgentSession {
                     let st = sub_task.clone();
                     scope.spawn(move || {
                         let mut child = AgentSession::new(sub_cfg, cd);
+                        child.inprocess_server = ip;
                         child.is_subagent = true;
                         child.quiet_io = true;
                         child.lsh.is_subagent = true;
@@ -3892,12 +3981,16 @@ fn build_tool_id_name_map(messages: &[json::Val]) -> HashMap<String, String> {
     map
 }
 
-pub fn observe_mask(
+pub fn observe_mask_aligned(
     h: &mut AgentSession,
     messages: &mut [json::Val],
     keep_recent: usize,
     min_chars: usize,
     min_batch: usize,
+    total_chars: usize,
+    chars_per_tok: f64,
+    est_tokens: usize,
+    compact_at_tokens: usize,
 ) -> usize {
     let id_to_name = build_tool_id_name_map(messages);
     let tool_indices: Vec<usize> = messages
@@ -3910,25 +4003,61 @@ pub fn observe_mask(
         return 0;
     }
     let cutoff = tool_indices.len() - keep_recent;
-    let mut candidates = Vec::new();
-    for &idx in &tool_indices[..cutoff] {
-        let content = messages[idx].get("content").and_then(|v| v.as_str()).unwrap_or("");
-        if content.len() < min_chars || content.starts_with("[omitted observation:") {
-            continue;
+    let all_candidates: Vec<(usize, String, usize)> = tool_indices[..cutoff]
+        .iter()
+        .filter_map(|&idx| {
+            let content = messages[idx].get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if content.len() < min_chars || content.starts_with("[omitted observation:") {
+                return None;
+            }
+            let cid = messages[idx].get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tname = id_to_name.get(cid).map(|s| s.as_str()).unwrap_or("tool");
+            if matches!(tname, "todo" | "note" | "memory_append" | "git_commit") {
+                return None;
+            }
+            Some((idx, tname.to_string(), content.len()))
+        })
+        .collect();
+
+    // Recurrent DeltaNet checkpoint alignment: when not under emergency compaction pressure,
+    // preserve observations inside the latest reusable GPU/CPU checkpoint prefix so masking
+    // triggers an O(1) checkpoint restore instead of re-prefilling from token 0!
+    let mut chosen = all_candidates.clone();
+    if est_tokens + 2048 < compact_at_tokens && total_chars > 0 {
+        if let Some(ref tel) = h.last_ferrum_telemetry {
+            if !tel.checkpoint_positions.is_empty() {
+                let cpt = chars_per_tok.max(1.5);
+                let mut msg_tok_start = vec![0usize; messages.len()];
+                let mut running_chars = 0usize;
+                for (i, m) in messages.iter().enumerate() {
+                    msg_tok_start[i] = (running_chars as f64 / cpt) as usize;
+                    running_chars += msg_chars(m);
+                }
+                let max_anchor = (est_tokens as f64 * 0.60) as usize;
+                for &ck in tel.checkpoint_positions.iter().rev() {
+                    if ck < 512 || ck > max_anchor {
+                        continue;
+                    }
+                    let post_ck: Vec<(usize, String, usize)> = all_candidates
+                        .iter()
+                        .filter(|(idx, _, _)| msg_tok_start[*idx] >= ck)
+                        .cloned()
+                        .collect();
+                    if post_ck.len() >= min_batch {
+                        h.event("sys", "observe-mask-ck", &format!("aligned to recurrent checkpoint pos={}", ck));
+                        chosen = post_ck;
+                        break;
+                    }
+                }
+            }
         }
-        let cid = messages[idx].get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
-        let tname = id_to_name.get(cid).map(|s| s.as_str()).unwrap_or("tool");
-        if matches!(tname, "todo" | "note" | "memory_append" | "git_commit") {
-            continue;
-        }
-        candidates.push((idx, tname.to_string(), content.len()));
     }
-    if candidates.len() < min_batch {
+    if chosen.len() < min_batch {
         return 0;
     }
     let mut saved = 0usize;
-    let count = candidates.len();
-    for (idx, tname, orig_len) in candidates {
+    let count = chosen.len();
+    for (idx, tname, orig_len) in chosen {
         let old_c = messages[idx].get("content").and_then(|v| v.as_str()).unwrap_or("");
         let first_ln = old_c.lines().next().unwrap_or("");
         let stub = format!(
@@ -3946,6 +4075,17 @@ pub fn observe_mask(
     h.inc_stat("mask_saved_chars", saved);
     h.event("sys", "observe-mask", &format!("masked {} observations (saved {} chars)", count, saved));
     count
+}
+
+#[allow(dead_code)]
+pub fn observe_mask(
+    h: &mut AgentSession,
+    messages: &mut [json::Val],
+    keep_recent: usize,
+    min_chars: usize,
+    min_batch: usize,
+) -> usize {
+    observe_mask_aligned(h, messages, keep_recent, min_chars, min_batch, 0, CHARS_PER_TOK_INIT, 0, usize::MAX)
 }
 
 pub fn compact_messages_extractive(h: &mut AgentSession, messages: Vec<json::Val>) -> Vec<json::Val> {
@@ -4020,6 +4160,291 @@ pub fn repair_dangling_tool_calls(messages: &mut Vec<json::Val>) -> usize {
     count
 }
 
+// ---------- Internal RL (UCB1 + MemRL) & Recursive Self-Improvement ----------
+const TACTIC_ARMS: &[(&str, &str)] = &[
+    ("structured_verify_first", "Tactic: Define explicit acceptance probes before editing, then verify immediately after each change."),
+    ("fast_locate_then_edit", "Tactic: Locate exact file:line symbols with find_files/grep first, then apply minimal targeted edits."),
+    ("hypothesis_bisect", "Tactic: Record 2+ falsifiable hypotheses and bisect with minimal probes before changing code."),
+    ("minimal_diff_surgical", "Tactic: Keep edits strictly scoped to the root cause; re-check diffs and caller contracts."),
+    ("adversarial_five_vector", "Tactic: Check disconfirming hypotheses, base..head diff, callers/callees, boundary conditions, and positive controls."),
+];
+
+fn classify_rl_bucket(task: &str, tier: &str, adversarial: bool) -> String {
+    if adversarial {
+        return "adversarial_review".to_string();
+    }
+    let tl = task.to_ascii_lowercase();
+    if ["bug", "fix", "error", "fail", "crash", "오류", "수정", "버그", "고쳐"].iter().any(|k| tl.contains(k)) {
+        return "debug_fix".to_string();
+    }
+    if ["test", "verify", "audit", "검증", "테스트", "리뷰"].iter().any(|k| tl.contains(k)) {
+        return "verify_audit".to_string();
+    }
+    match tier {
+        "scan" => "scan_explore".to_string(),
+        "fix" => "debug_fix".to_string(),
+        "verify" => "verify_audit".to_string(),
+        _ => "general_eng".to_string(),
+    }
+}
+
+fn tokenize_keywords(s: &str) -> HashSet<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| w.len() >= 3)
+        .take(48)
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn select_rl_context(
+    h: &mut AgentSession,
+    task: &str,
+    tier: &str,
+    adversarial: bool,
+) -> String {
+    if h.is_subagent || !h.cfg.get("rl").and_then(|r| r.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true) {
+        return String::new();
+    }
+    let bucket = classify_rl_bucket(task, tier, adversarial);
+    let policy_path = h.state_dir.join("rl_policy.json");
+    let policy = fs::read_to_string(&policy_path)
+        .ok()
+        .and_then(|s| json::parse(&s).ok())
+        .unwrap_or_else(|| json::Val::Obj(BTreeMap::new()));
+    let bucket_obj = policy.get("buckets").and_then(|b| b.get(&bucket));
+
+    let mut total_n = 0usize;
+    for &(arm, _) in TACTIC_ARMS {
+        total_n += bucket_obj
+            .and_then(|b| b.get(arm))
+            .and_then(|a| a.get("n"))
+            .and_then(|x| x.as_usize())
+            .unwrap_or(0);
+    }
+    let explore_c = h
+        .cfg
+        .get("rl")
+        .and_then(|r| r.get("explore_c"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.35);
+    let mut best_arm = TACTIC_ARMS[0];
+    let mut best_ucb = f64::NEG_INFINITY;
+    for &(arm, hint) in TACTIC_ARMS {
+        let entry = bucket_obj.and_then(|b| b.get(arm));
+        let n = entry.and_then(|a| a.get("n")).and_then(|x| x.as_usize()).unwrap_or(0);
+        let mean = entry.and_then(|a| a.get("mean")).and_then(|x| x.as_f64()).unwrap_or(0.5);
+        let ucb = if n == 0 {
+            1.0 + if adversarial && arm == "adversarial_five_vector" { 0.25 } else { 0.0 }
+        } else {
+            mean + explore_c * (((total_n as f64 + 1.0).ln()) / (n as f64)).sqrt()
+        };
+        if ucb > best_ucb {
+            best_ucb = ucb;
+            best_arm = (arm, hint);
+        }
+    }
+    h.active_rl_bucket = bucket;
+    h.active_rl_tactic = best_arm.0.to_string();
+
+    let mut sections = vec![format!("[RL Policy: {}] {}", best_arm.0, best_arm.1)];
+
+    // MemRL episodic case recall (top-2 by keyword overlap weighted by Q-value)
+    let ep_path = h.state_dir.join("episodic_memory.json");
+    if let Ok(txt) = fs::read_to_string(&ep_path) {
+        if let Ok(json::Val::Arr(eps)) = json::parse(&txt) {
+            let q_kw = tokenize_keywords(task);
+            let mut scored: Vec<(f64, String, String)> = Vec::new();
+            for ep in &eps {
+                let id = ep.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let summary = ep.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                let lesson = ep.get("lesson").and_then(|v| v.as_str()).unwrap_or("");
+                let qv = ep.get("q").and_then(|v| v.as_f64()).unwrap_or(0.5);
+                let ekw = tokenize_keywords(&format!("{} {}", summary, lesson));
+                let overlap = q_kw.intersection(&ekw).count();
+                if overlap > 0 {
+                    let score = (overlap as f64) * (0.5 + qv.clamp(0.0, 1.5));
+                    scored.push((score, id, format!("- (Q={:.2}) {}: {}", qv, truncate_chars(summary, 90), truncate_chars(lesson, 140))));
+                }
+            }
+            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            if !scored.is_empty() {
+                sections.push("[MemRL Similar Cases]".to_string());
+                for (_, id, line) in scored.into_iter().take(2) {
+                    if !id.is_empty() {
+                        h.active_episode_ids.push(id);
+                    }
+                    sections.push(line);
+                }
+            }
+        }
+    }
+
+    // Active evolved self-improvement rules
+    let rules_path = h.state_dir.join("evolved_rules.json");
+    if let Ok(txt) = fs::read_to_string(&rules_path) {
+        if let Ok(json::Val::Arr(rules)) = json::parse(&txt) {
+            let active: Vec<(String, String)> = rules
+                .iter()
+                .filter(|r| r.get("active").and_then(|v| v.as_bool()).unwrap_or(true))
+                .filter_map(|r| {
+                    let id = r.get("id").and_then(|v| v.as_str())?.to_string();
+                    let text = r.get("rule").and_then(|v| v.as_str())?.to_string();
+                    Some((id, text))
+                })
+                .take(4)
+                .collect();
+            if !active.is_empty() {
+                sections.push("[Evolved Harness Rules]".to_string());
+                for (id, text) in active {
+                    h.active_rule_ids.push(id);
+                    sections.push(format!("- {}", text));
+                }
+            }
+        }
+    }
+    sections.join("\n")
+}
+
+fn update_rl_and_rsi_after_run(h: &AgentSession, task: &str, phase: &str, reward: f64) {
+    if h.is_subagent || h.active_rl_bucket.is_empty() || h.active_rl_tactic.is_empty() {
+        return;
+    }
+    // 1. Update Contextual UCB1 policy (`rl_policy.json`)
+    let policy_path = h.state_dir.join("rl_policy.json");
+    let mut root = fs::read_to_string(&policy_path)
+        .ok()
+        .and_then(|s| json::parse(&s).ok())
+        .and_then(|v| if let json::Val::Obj(m) = v { Some(m) } else { None })
+        .unwrap_or_default();
+    let mut buckets = match root.remove("buckets") {
+        Some(json::Val::Obj(m)) => m,
+        _ => BTreeMap::new(),
+    };
+    let mut bmap = match buckets.remove(&h.active_rl_bucket) {
+        Some(json::Val::Obj(m)) => m,
+        _ => BTreeMap::new(),
+    };
+    let mut amap = match bmap.remove(&h.active_rl_tactic) {
+        Some(json::Val::Obj(m)) => m,
+        _ => BTreeMap::new(),
+    };
+    let prev_n = amap.get("n").and_then(|v| v.as_usize()).unwrap_or(0);
+    let prev_mean = amap.get("mean").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let new_n = prev_n + 1;
+    let new_mean = (prev_mean * prev_n as f64 + reward) / (new_n as f64);
+    amap.insert("n".to_string(), jnum(new_n as f64));
+    amap.insert("mean".to_string(), jnum((new_mean * 10000.0).round() / 10000.0));
+    bmap.insert(h.active_rl_tactic.clone(), json::Val::Obj(amap));
+    buckets.insert(h.active_rl_bucket.clone(), json::Val::Obj(bmap));
+    root.insert("schema".to_string(), jnum(1.0));
+    root.insert("updated_at".to_string(), jstr(iso_timestamp_now()));
+    root.insert("buckets".to_string(), json::Val::Obj(buckets));
+    let _ = atomic_write_str(&policy_path, &json::Val::Obj(root).to_json());
+
+    // 2. Update MemRL episodic memory bank (`episodic_memory.json`, max 200 entries)
+    let ep_path = h.state_dir.join("episodic_memory.json");
+    let mut eps: Vec<json::Val> = fs::read_to_string(&ep_path)
+        .ok()
+        .and_then(|s| json::parse(&s).ok())
+        .and_then(|v| if let json::Val::Arr(a) = v { Some(a) } else { None })
+        .unwrap_or_default();
+    let alpha = 0.25_f64;
+    for ep in &mut eps {
+        if let json::Val::Obj(ref mut em) = ep {
+            let id = em.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if h.active_episode_ids.iter().any(|aid| aid == id) {
+                let q0 = em.get("q").and_then(|v| v.as_f64()).unwrap_or(0.5);
+                let q1 = q0 + alpha * (reward - q0);
+                em.insert("q".to_string(), jnum((q1 * 1000.0).round() / 1000.0));
+            }
+        }
+    }
+    let ep_id = format!("ep-{}-{}", unix_now_secs(), fnv1a64_hex(task.as_bytes())[..6].to_string());
+    let lesson = if phase == "completed" {
+        format!("tactic={} succeeded (tools={}, gate_rej={})", h.active_rl_tactic, h.get_stat("tool_calls"), h.get_stat("gate_rejections"))
+    } else {
+        format!("phase={} tactic={} (parse_err={}, gate_rej={})", phase, h.active_rl_tactic, h.get_stat("parse_failures"), h.get_stat("gate_rejections"))
+    };
+    let mut new_ep = BTreeMap::new();
+    new_ep.insert("id".to_string(), jstr(ep_id));
+    new_ep.insert("bucket".to_string(), jstr(h.active_rl_bucket.clone()));
+    new_ep.insert("tactic".to_string(), jstr(h.active_rl_tactic.clone()));
+    new_ep.insert("summary".to_string(), jstr(truncate_chars(&redact_secrets(task), 120)));
+    new_ep.insert("lesson".to_string(), jstr(lesson));
+    new_ep.insert("q".to_string(), jnum(reward.clamp(-1.0, 1.5)));
+    new_ep.insert("created_at".to_string(), jstr(iso_timestamp_now()));
+    eps.push(json::Val::Obj(new_ep));
+    if eps.len() > 200 {
+        eps.drain(..eps.len() - 200);
+    }
+    let _ = atomic_write_str(&ep_path, &json::Val::Arr(eps).to_json());
+
+    // 3. Track recurring failure modes for online RSI rule promotion (`evolved_rules.json`)
+    let mut triggered: Vec<(&str, &str)> = Vec::new();
+    if h.get_stat("parse_failures") > 0 {
+        triggered.push(("parse_failures", "Emit compact, valid JSON tool arguments; write long scripts via write_file instead of inlining."));
+    }
+    if h.get_stat("oversized_arg_blocks") > 0 {
+        triggered.push(("oversized_arg_blocks", "Keep inline shell/command arguments under 4000 chars by staging scripts into files first."));
+    }
+    if h.get_stat("gate_rejections") >= 2 {
+        triggered.push(("repeat_gate_rejections", "Before concluding, confirm plan/evidence/verify/reflect notes, close todos, and include head:/verify: lines."));
+    }
+    if !triggered.is_empty() || !h.active_rule_ids.is_empty() {
+        let rules_path = h.state_dir.join("evolved_rules.json");
+        let mut rules: Vec<json::Val> = fs::read_to_string(&rules_path)
+            .ok()
+            .and_then(|s| json::parse(&s).ok())
+            .and_then(|v| if let json::Val::Arr(a) = v { Some(a) } else { None })
+            .unwrap_or_default();
+        for (rid, rtext) in triggered {
+            let mut found = false;
+            for rv in &mut rules {
+                if let json::Val::Obj(ref mut rm) = rv {
+                    if rm.get("id").and_then(|v| v.as_str()) == Some(rid) {
+                        let cnt = rm.get("hits").and_then(|v| v.as_usize()).unwrap_or(0) + 1;
+                        rm.insert("hits".to_string(), jnum(cnt as f64));
+                        if cnt >= 2 && !rm.get("active").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            rm.insert("active".to_string(), jbool(true));
+                            append_jsonl(&h.state_dir.join("rule_archive.jsonl"), &json::Val::Obj(rm.clone()));
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                let mut rm = BTreeMap::new();
+                rm.insert("id".to_string(), jstr(rid));
+                rm.insert("rule".to_string(), jstr(rtext));
+                rm.insert("hits".to_string(), jnum(1.0));
+                rm.insert("active".to_string(), jbool(false));
+                rm.insert("uses".to_string(), jnum(0.0));
+                rm.insert("mean_reward".to_string(), jnum(reward));
+                rules.push(json::Val::Obj(rm));
+            }
+        }
+        for rv in &mut rules {
+            if let json::Val::Obj(ref mut rm) = rv {
+                let id = rm.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if h.active_rule_ids.iter().any(|aid| aid == id) {
+                    let u0 = rm.get("uses").and_then(|v| v.as_usize()).unwrap_or(0);
+                    let m0 = rm.get("mean_reward").and_then(|v| v.as_f64()).unwrap_or(reward);
+                    let u1 = u0 + 1;
+                    let m1 = (m0 * u0 as f64 + reward) / u1 as f64;
+                    rm.insert("uses".to_string(), jnum(u1 as f64));
+                    rm.insert("mean_reward".to_string(), jnum((m1 * 1000.0).round() / 1000.0));
+                    if u1 >= 6 && m1 < 0.2 {
+                        rm.insert("active".to_string(), jbool(false));
+                    }
+                }
+            }
+        }
+        let _ = atomic_write_str(&rules_path, &json::Val::Arr(rules).to_json());
+    }
+}
+
 // ---------- LLM Chat Completion Call ----------
 struct ChatReply {
     content: String,
@@ -4029,8 +4454,10 @@ struct ChatReply {
     prompt_tokens: usize,
     completion_tokens: usize,
     raw_timings: Option<json::Val>,
+    telemetry: Option<FerrumTelemetry>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_chat_completion(
     cfg: &json::Val,
     probe: &BackendProbe,
@@ -4044,6 +4471,8 @@ fn call_chat_completion(
     effort: Option<&str>,
     reasoning_budget: usize,
     temperature_override: Option<f64>,
+    slot_role: &str,
+    inprocess: Option<&Arc<crate::server::ServerState>>,
 ) -> Result<ChatReply, String> {
     let is_muse = is_muse_glimmer_id(model);
     let default_temp = if is_muse { 1.0 } else { 0.6 };
@@ -4089,6 +4518,9 @@ fn call_chat_completion(
             payload.insert("reasoning_budget".to_string(), jnum(reasoning_budget as f64));
         }
     }
+    if probe.provider == "ferrum" {
+        payload.insert("slot_role".to_string(), jstr(slot_role));
+    }
     if let Some(ts) = tools {
         if !ts.is_empty() {
             payload.insert("tools".to_string(), json::Val::Arr(ts.to_vec()));
@@ -4096,30 +4528,35 @@ fn call_chat_completion(
         }
     }
 
-    let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
-    if !api_key.is_empty() {
-        hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
-    }
-    let url = format!("{}/chat/completions", probe.api_v1);
-    let body_str = json::Val::Obj(payload).to_json();
-    let retry_s = cfg.get("connect_retry_s").and_then(|v| v.as_usize()).unwrap_or(36);
-    let max_tries = (retry_s / 2).max(1);
-    let mut attempt = 0usize;
-    let resp = loop {
-        attempt += 1;
-        match http_request("POST", &url, &hdrs, Some(body_str.as_bytes()), timeout_s) {
-            Ok(r) => break r,
-            Err(e) if e.starts_with("connect ") && attempt < max_tries => {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-            Err(e) => return Err(e),
+    let v = if let Some(st) = inprocess {
+        crate::server::complete_chat_value(st, &json::Val::Obj(payload), true)
+            .map_err(|(code, msg)| format!("HTTP {}: {}", code, msg))?
+    } else {
+        let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if !api_key.is_empty() {
+            hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
         }
+        let url = format!("{}/chat/completions", probe.api_v1);
+        let body_str = json::Val::Obj(payload).to_json();
+        let retry_s = cfg.get("connect_retry_s").and_then(|v| v.as_usize()).unwrap_or(36);
+        let max_tries = (retry_s / 2).max(1);
+        let mut attempt = 0usize;
+        let resp = loop {
+            attempt += 1;
+            match http_request("POST", &url, &hdrs, Some(body_str.as_bytes()), timeout_s) {
+                Ok(r) => break r,
+                Err(e) if e.starts_with("connect ") && attempt < max_tries => {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let resp_txt = String::from_utf8_lossy(&resp.body);
+        if resp.status >= 400 {
+            return Err(format!("HTTP {}: {}", resp.status, truncate_chars(&resp_txt, 400)));
+        }
+        json::parse(&resp_txt).map_err(|e| format!("invalid completion JSON: {}", e))?
     };
-    let resp_txt = String::from_utf8_lossy(&resp.body);
-    if resp.status >= 400 {
-        return Err(format!("HTTP {}: {}", resp.status, truncate_chars(&resp_txt, 400)));
-    }
-    let v = json::parse(&resp_txt).map_err(|e| format!("invalid completion JSON: {}", e))?;
     let pt = v
         .get("usage")
         .and_then(|u| u.get("prompt_tokens"))
@@ -4202,6 +4639,7 @@ fn call_chat_completion(
         prompt_tokens: pt,
         completion_tokens: ct,
         raw_timings: v.get("timings").cloned(),
+        telemetry: v.get("ferrum_telemetry").and_then(FerrumTelemetry::from_json),
     })
 }
 
@@ -4408,8 +4846,12 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
         .unwrap_or("llama.cpp")
         .to_string();
     let api_key = resolve_api_key(&h.cfg, &h.cfg_dir);
-    let mut probe = probe_backend(&api_url, &api_key, &provider_cfg);
-    if !probe.healthy {
+    let mut probe = if let Some(ref st) = h.inprocess_server {
+        probe_inprocess(st)
+    } else {
+        probe_backend(&api_url, &api_key, &provider_cfg)
+    };
+    if !probe.healthy && h.inprocess_server.is_none() {
         let wait_s = h.cfg.get("connect_retry_s").and_then(|v| v.as_usize()).unwrap_or(36);
         let tries = wait_s / 2;
         for _ in 0..tries {
@@ -4532,6 +4974,11 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
     if !mem_ctx.is_empty() {
         sys_prompt.push_str("\n\n");
         sys_prompt.push_str(&mem_ctx);
+    }
+    let rl_ctx = select_rl_context(h, &req.task, &step_tier, adversarial);
+    if !rl_ctx.is_empty() {
+        sys_prompt.push_str("\n\n");
+        sys_prompt.push_str(&rl_ctx);
     }
 
     let mut start_step = 0usize;
@@ -4661,6 +5108,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
 
         let elapsed_s = (h.started_instant.elapsed().as_secs_f64() * 100.0).round() / 100.0;
         if !h.is_subagent {
+            update_rl_and_rsi_after_run(h, &req.task, phase, reward);
             let mut run_rec = BTreeMap::new();
             run_rec.insert("timestamp".to_string(), jstr(iso_timestamp_now()));
             run_rec.insert("engine".to_string(), jstr("ferrum-agent-rs"));
@@ -4799,7 +5247,18 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
             } else {
                 budgets.mask_min_batch
             };
-            if observe_mask(h, &mut messages, budgets.mask_keep_recent, budgets.mask_min_chars, min_b) > 0 {
+            if observe_mask_aligned(
+                h,
+                &mut messages,
+                budgets.mask_keep_recent,
+                budgets.mask_min_chars,
+                min_b,
+                total_chars,
+                chars_per_tok,
+                est_tokens,
+                budgets.compact_at_tokens,
+            ) > 0
+            {
                 ctx_chars = messages.iter().map(msg_chars).sum();
                 total_chars = ctx_chars + schema_chars;
                 est_tokens = est_tok(total_chars, last_prompt_tokens, last_sent_chars, chars_per_tok);
@@ -4878,6 +5337,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
 
         let t0 = Instant::now();
         let mut http_retries = 0usize;
+        let main_role = if h.is_subagent { "aux" } else { "main" };
         let reply = loop {
             match call_chat_completion(
                 &h.cfg,
@@ -4892,6 +5352,8 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                 effort_str,
                 reasoning_budget,
                 None,
+                main_role,
+                h.inprocess_server.as_ref(),
             ) {
                 Ok(r) => break r,
                 Err(e) => {
@@ -4936,6 +5398,14 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
         h.inc_stat("prompt_tokens", reply.prompt_tokens);
         h.inc_stat("completion_tokens", reply.completion_tokens);
         think_router.used_reasoning_tokens += reply.reasoning.len() / 4;
+        if let Some(ref tel) = reply.telemetry {
+            if !h.is_subagent {
+                h.last_ferrum_telemetry = Some(tel.clone());
+                if tel.n_past > last_prompt_tokens {
+                    last_prompt_tokens = tel.n_past;
+                }
+            }
+        }
         if reply.prompt_tokens > 0 {
             last_prompt_tokens = reply.prompt_tokens;
             last_sent_chars = total_chars;
@@ -4953,6 +5423,16 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
             lrec.insert("completion_tokens".to_string(), jnum(reply.completion_tokens as f64));
             if let Some(tim) = &reply.raw_timings {
                 lrec.insert("timings".to_string(), tim.clone());
+            }
+            if let Some(ref tel) = reply.telemetry {
+                let mut tm = BTreeMap::new();
+                tm.insert("slot_id".to_string(), jnum(tel.slot_id as f64));
+                tm.insert("slot_n_ctx".to_string(), jnum(tel.slot_n_ctx as f64));
+                tm.insert("n_past".to_string(), jnum(tel.n_past as f64));
+                tm.insert("free_kv_tokens".to_string(), jnum(tel.free_kv_tokens as f64));
+                tm.insert("reuse_n".to_string(), jnum(tel.reuse_n as f64));
+                tm.insert("mtp_accept_ema".to_string(), jnum(tel.mtp_accept_ema));
+                lrec.insert("ferrum_telemetry".to_string(), json::Val::Obj(tm));
             }
             append_jsonl(&metrics_dir.join("llm_calls.jsonl"), &json::Val::Obj(lrec));
         }
@@ -5063,6 +5543,37 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                     &think_router,
                     dpo_rejected_gate,
                 ));
+            }
+
+            // Adversarial Refutation Probe (read-only subagent on aux slot before critic)
+            let want_probe = adversarial
+                && h.cfg
+                    .get("quality")
+                    .and_then(|q| q.get("adversarial_probe"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+                && h.get_stat("adversarial_probes") == 0;
+            if want_probe {
+                let (probe_ok, probe_note) =
+                    run_adversarial_probe(h, &probe, &api_key, &model, &req.task, &draft);
+                if !probe_ok {
+                    boost_next = "adversarial-probe".to_string();
+                    let mut am = BTreeMap::new();
+                    am.insert("role".to_string(), jstr("assistant"));
+                    am.insert("content".to_string(), jstr(draft));
+                    messages.push(json::Val::Obj(am));
+                    let mut um = BTreeMap::new();
+                    um.insert("role".to_string(), jstr("user"));
+                    um.insert(
+                        "content".to_string(),
+                        jstr(format!(
+                            "[Adversarial Refutation Probe]\n{}\nVerify or remove any disproved claim, update ledger, and revise.",
+                            probe_note
+                        )),
+                    );
+                    messages.push(json::Val::Obj(um));
+                    continue;
+                }
             }
 
             // Evaluator-Optimizer Critic Loop
@@ -5301,6 +5812,119 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
     ))
 }
 
+fn run_adversarial_probe(
+    h: &mut AgentSession,
+    probe: &BackendProbe,
+    api_key: &str,
+    model: &str,
+    task: &str,
+    draft: &str,
+) -> (bool, String) {
+    h.inc_stat("adversarial_probes", 1);
+    let mut child = AgentSession::new(h.cfg.clone(), h.cfg_dir.clone());
+    child.inprocess_server = h.inprocess_server.clone();
+    child.is_subagent = true;
+    child.quiet_io = true;
+    child.lsh.is_subagent = true;
+    child.lsh.quiet_io = true;
+    let ro_tools = child.active_tool_schemas();
+    let ro_names: Vec<String> = ro_tools
+        .iter()
+        .filter_map(|s| {
+            s.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|x| x.to_string())
+        })
+        .collect();
+
+    let mut sm = BTreeMap::new();
+    sm.insert("role".to_string(), jstr("system"));
+    sm.insert(
+        "content".to_string(),
+        jstr("You are a tool-equipped read-only adversarial falsification reviewer. Verify suspicious draft claims directly against files or read-only probes (never mutate). Look for claims contradicting the tool fact log, lacking exact file:line or probe evidence, or claiming zero matches without positive control. When done, start line 1 with SUPPORTED or DISPROVED, then concise evidence."),
+    );
+    let mut um = BTreeMap::new();
+    um.insert("role".to_string(), jstr("user"));
+    um.insert(
+        "content".to_string(),
+        jstr(format!(
+            "[Task]\n{}\n\n[Fact Log]\n{}\n\n[Draft]\n{}",
+            truncate_chars(task, 2500),
+            h.fact_log_text(),
+            truncate_chars(draft, 5000)
+        )),
+    );
+    let mut msgs = vec![json::Val::Obj(sm), json::Val::Obj(um)];
+    let mut final_txt = String::new();
+    for turn in 0..4 {
+        let offer_tools = if turn < 3 && !ro_tools.is_empty() {
+            Some(ro_tools.as_slice())
+        } else {
+            None
+        };
+        let known = if offer_tools.is_some() { ro_names.as_slice() } else { &[] };
+        match call_chat_completion(
+            &h.cfg,
+            probe,
+            api_key,
+            model,
+            &msgs,
+            offer_tools,
+            known,
+            2048,
+            true,
+            Some("low"),
+            768,
+            Some(0.2),
+            "aux",
+            h.inprocess_server.as_ref(),
+        ) {
+            Ok(rep) => {
+                h.inc_stat("prompt_tokens", rep.prompt_tokens);
+                h.inc_stat("completion_tokens", rep.completion_tokens);
+                if rep.tool_calls.is_empty() || offer_tools.is_none() {
+                    final_txt = rep.content.trim().to_string();
+                    break;
+                }
+                let mut am = BTreeMap::new();
+                am.insert("role".to_string(), jstr("assistant"));
+                am.insert(
+                    "content".to_string(),
+                    if rep.content.is_empty() { json::Val::Null } else { jstr(rep.content.clone()) },
+                );
+                am.insert(
+                    "tool_calls".to_string(),
+                    json::Val::Arr(rep.tool_calls.iter().map(|tc| tc.to_openai_json()).collect()),
+                );
+                msgs.push(json::Val::Obj(am));
+                for tc in &rep.tool_calls {
+                    let args_map = match json::parse(&tc.arguments) {
+                        Ok(json::Val::Obj(m)) => m,
+                        _ => BTreeMap::new(),
+                    };
+                    let res = child.execute_tool(&tc.name, args_map, 1);
+                    let mut tm = BTreeMap::new();
+                    tm.insert("role".to_string(), jstr("tool"));
+                    tm.insert("tool_call_id".to_string(), jstr(tc.id.clone()));
+                    tm.insert("content".to_string(), jstr(truncate_chars(&res, 2500)));
+                    msgs.push(json::Val::Obj(tm));
+                }
+                if turn == 2 {
+                    let mut fm = BTreeMap::new();
+                    fm.insert("role".to_string(), jstr("user"));
+                    fm.insert("content".to_string(), jstr("Emit your final verdict now starting line 1 with SUPPORTED or DISPROVED."));
+                    msgs.push(json::Val::Obj(fm));
+                }
+            }
+            Err(_) => return (true, String::new()),
+        }
+    }
+    h.event("sys", "adv-probe", &truncate_chars(&final_txt, 600));
+    let first = final_txt.lines().next().unwrap_or("").trim().to_ascii_uppercase();
+    (!first.starts_with("DISPROVED"), final_txt)
+}
+
 fn run_critic_review(
     h: &mut AgentSession,
     probe: &BackendProbe,
@@ -5350,6 +5974,8 @@ fn run_critic_review(
         Some("low"),
         1024,
         Some(0.2),
+        "aux",
+        h.inprocess_server.as_ref(),
     ) {
         Ok(rep) => {
             h.inc_stat("prompt_tokens", rep.prompt_tokens);
@@ -5437,10 +6063,16 @@ pub fn load_agent_config(explicit_path: Option<&str>, workspace: Option<&str>) -
     candidates.push(PathBuf::from("qwen-harness.json"));
     candidates.push(expand_tilde("~/.qwen-harness/config.json"));
 
+    let mut file_had_write_root = false;
     for c in candidates {
         if c.is_file() {
             if let Ok(txt) = fs::read_to_string(&c) {
                 if let Ok(parsed) = json::parse(&txt) {
+                    file_had_write_root = parsed
+                        .get("write_root")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty() && s != "$CWD")
+                        .unwrap_or(false);
                     deep_merge_json(&mut cfg, parsed);
                     found_path = fs::canonicalize(&c).ok().or(Some(c));
                     break;
@@ -5455,17 +6087,25 @@ pub fn load_agent_config(explicit_path: Option<&str>, workspace: Option<&str>) -
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Resolve relative write_root against config file directory when not overridden by --workspace
+    // Resolve write_root: explicit --workspace wins; otherwise resolve a config-specified
+    // relative path against cfg_dir, or default global installs to the caller's cwd.
     if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
         if let json::Val::Obj(ref mut m) = cfg {
             m.insert("write_root".to_string(), jstr(ws));
         }
-    } else if let Some(wr) = cfg.get("write_root").and_then(|v| v.as_str()) {
-        let exp = expand_tilde(wr);
-        if !exp.is_absolute() {
-            if let json::Val::Obj(ref mut m) = cfg {
-                m.insert("write_root".to_string(), jstr(cfg_dir.join(exp).to_string_lossy().into_owned()));
+    } else if file_had_write_root {
+        if let Some(wr) = cfg.get("write_root").and_then(|v| v.as_str()) {
+            let exp = expand_tilde(wr);
+            if !exp.is_absolute() {
+                if let json::Val::Obj(ref mut m) = cfg {
+                    m.insert("write_root".to_string(), jstr(cfg_dir.join(exp).to_string_lossy().into_owned()));
+                }
             }
+        }
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if let json::Val::Obj(ref mut m) = cfg {
+            m.insert("write_root".to_string(), jstr(cwd.to_string_lossy().into_owned()));
         }
     }
     (cfg, cfg_dir)
@@ -5665,23 +6305,305 @@ fn handle_a2a_conn(
     Ok(())
 }
 
+fn resolve_state_dir(cfg: &json::Val, cfg_dir: &Path) -> PathBuf {
+    let wr_raw = cfg.get("write_root").and_then(|v| v.as_str()).unwrap_or(".");
+    let wr = expand_tilde(wr_raw);
+    let wr_abs = if wr.is_absolute() { wr } else { cfg_dir.join(wr) };
+    let sd_raw = cfg.get("state_dir").and_then(|v| v.as_str()).unwrap_or(".qwen-harness");
+    let sd = expand_tilde(sd_raw);
+    if sd.is_absolute() { sd } else { wr_abs.join(sd) }
+}
+
+fn cmd_evolve(cfg: &json::Val, cfg_dir: &Path) -> i32 {
+    let sd = resolve_state_dir(cfg, cfg_dir);
+    let policy_p = sd.join("rl_policy.json");
+    let ep_p = sd.join("episodic_memory.json");
+    let rules_p = sd.join("evolved_rules.json");
+
+    let mut promoted = 0usize;
+    let mut pruned = 0usize;
+    let mut rules: Vec<json::Val> = fs::read_to_string(&rules_p)
+        .ok()
+        .and_then(|s| json::parse(&s).ok())
+        .and_then(|v| if let json::Val::Arr(a) = v { Some(a) } else { None })
+        .unwrap_or_default();
+    for rv in &mut rules {
+        if let json::Val::Obj(ref mut rm) = rv {
+            let hits = rm.get("hits").and_then(|v| v.as_usize()).unwrap_or(0);
+            let active = rm.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+            let uses = rm.get("uses").and_then(|v| v.as_usize()).unwrap_or(0);
+            let mr = rm.get("mean_reward").and_then(|v| v.as_f64()).unwrap_or(0.5);
+            if !active && hits >= 2 {
+                rm.insert("active".to_string(), jbool(true));
+                append_jsonl(&sd.join("rule_archive.jsonl"), &json::Val::Obj(rm.clone()));
+                promoted += 1;
+            } else if active && uses >= 6 && mr < 0.2 {
+                rm.insert("active".to_string(), jbool(false));
+                pruned += 1;
+            }
+        }
+    }
+    let _ = fs::create_dir_all(&sd);
+    let _ = atomic_write_str(&rules_p, &json::Val::Arr(rules.clone()).to_json());
+    let ep_count = fs::read_to_string(&ep_p)
+        .ok()
+        .and_then(|s| json::parse(&s).ok())
+        .and_then(|v| v.as_arr().map(|a| a.len()))
+        .unwrap_or(0);
+    let bucket_count = fs::read_to_string(&policy_p)
+        .ok()
+        .and_then(|s| json::parse(&s).ok())
+        .and_then(|v| v.get("buckets").and_then(|b| if let json::Val::Obj(m) = b { Some(m.len()) } else { None }))
+        .unwrap_or(0);
+    let active_rules = rules
+        .iter()
+        .filter(|r| r.get("active").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    println!(
+        "ferrum agent --evolve: state_dir={} buckets={} episodes={} rules_total={} active={} promoted={} pruned={}",
+        sd.display(),
+        bucket_count,
+        ep_count,
+        rules.len(),
+        active_rules,
+        promoted,
+        pruned
+    );
+    0
+}
+
+pub fn export_dataset(
+    state_dir: &Path,
+    out_dir: &Path,
+    fmt: &str,
+    min_reward: f64,
+) -> Result<json::Val, String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {}", out_dir.display(), e))?;
+    let ft_dir = state_dir.join("finetune");
+    let want_all = fmt.eq_ignore_ascii_case("all");
+    let want_oai = want_all || fmt.eq_ignore_ascii_case("openai-sft");
+    let want_sg = want_all || fmt.eq_ignore_ascii_case("sharegpt");
+    let want_dpo = want_all || fmt.eq_ignore_ascii_case("dpo");
+    let want_grpo = want_all || fmt.eq_ignore_ascii_case("grpo");
+
+    let mut oai_n = 0usize;
+    let mut sg_n = 0usize;
+    let mut grpo_n = 0usize;
+    let mut dpo_n = 0usize;
+    let mut oai_lines = Vec::new();
+    let mut sg_lines = Vec::new();
+    let mut grpo_lines = Vec::new();
+    let mut dpo_lines = Vec::new();
+
+    let sft_path = ft_dir.join("trajectories_sft.jsonl");
+    if let Ok(txt) = fs::read_to_string(&sft_path) {
+        for ln in txt.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(v) = json::parse(ln) else { continue };
+            let reward = v.get("reward").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if reward < min_reward {
+                continue;
+            }
+            let msgs: Vec<json::Val> = v.get("messages").and_then(|x| x.as_arr()).map(|s| s.to_vec()).unwrap_or_default();
+            if msgs.is_empty() {
+                continue;
+            }
+            if want_oai {
+                let mut row = BTreeMap::new();
+                row.insert("messages".to_string(), json::Val::Arr(msgs.clone()));
+                row.insert("reward".to_string(), jnum(reward));
+                oai_lines.push(redact_secrets(&json::Val::Obj(row).to_json()));
+                oai_n += 1;
+            }
+            if want_sg {
+                let convs: Vec<json::Val> = msgs
+                    .iter()
+                    .map(|m| {
+                        let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("user");
+                        let from = match role {
+                            "system" => "system",
+                            "assistant" => "gpt",
+                            "tool" => "observation",
+                            _ => "human",
+                        };
+                        let val = m.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                        let mut c = BTreeMap::new();
+                        c.insert("from".to_string(), jstr(from));
+                        c.insert("value".to_string(), jstr(val));
+                        json::Val::Obj(c)
+                    })
+                    .collect();
+                let mut row = BTreeMap::new();
+                row.insert("conversations".to_string(), json::Val::Arr(convs));
+                row.insert("reward".to_string(), jnum(reward));
+                sg_lines.push(redact_secrets(&json::Val::Obj(row).to_json()));
+                sg_n += 1;
+            }
+            if want_grpo {
+                let prompt = msgs
+                    .iter()
+                    .find(|m| m.get("role").and_then(|x| x.as_str()) == Some("user"))
+                    .and_then(|m| m.get("content").and_then(|x| x.as_str()))
+                    .unwrap_or("");
+                let mut row = BTreeMap::new();
+                row.insert("prompt".to_string(), jstr(prompt));
+                row.insert("reward".to_string(), jnum(reward));
+                grpo_lines.push(redact_secrets(&json::Val::Obj(row).to_json()));
+                grpo_n += 1;
+            }
+        }
+    }
+    let dpo_path = ft_dir.join("preference_dpo.jsonl");
+    if want_dpo {
+        if let Ok(txt) = fs::read_to_string(&dpo_path) {
+            for ln in txt.lines().filter(|l| !l.trim().is_empty()) {
+                if json::parse(ln).is_ok() {
+                    dpo_lines.push(redact_secrets(ln.trim()));
+                    dpo_n += 1;
+                }
+            }
+        }
+    }
+
+    if want_oai {
+        atomic_write_str(&out_dir.join("openai_sft.jsonl"), &oai_lines.join("\n"))?;
+    }
+    if want_sg {
+        atomic_write_str(&out_dir.join("sharegpt_sft.jsonl"), &sg_lines.join("\n"))?;
+    }
+    if want_dpo {
+        atomic_write_str(&out_dir.join("dpo_preferences.jsonl"), &dpo_lines.join("\n"))?;
+    }
+    if want_grpo {
+        atomic_write_str(&out_dir.join("grpo_prompts.jsonl"), &grpo_lines.join("\n"))?;
+    }
+    let mut manifest = BTreeMap::new();
+    manifest.insert("format".to_string(), jstr(fmt));
+    manifest.insert("min_reward".to_string(), jnum(min_reward));
+    manifest.insert("openai_sft".to_string(), jnum(oai_n as f64));
+    manifest.insert("sharegpt_sft".to_string(), jnum(sg_n as f64));
+    manifest.insert("dpo_preferences".to_string(), jnum(dpo_n as f64));
+    manifest.insert("grpo_prompts".to_string(), jnum(grpo_n as f64));
+    let mv = json::Val::Obj(manifest);
+    atomic_write_str(&out_dir.join("export_manifest.json"), &mv.to_json())?;
+    Ok(mv)
+}
+
+pub fn build_benchmark_report(state_dir: &Path) -> json::Val {
+    #[derive(Default)]
+    struct Agg {
+        runs: usize,
+        completed: usize,
+        steps: usize,
+        reward_sum: f64,
+        prompt_tok: usize,
+        comp_tok: usize,
+        tool_calls: usize,
+        tps_sum: f64,
+        tps_n: usize,
+    }
+    let mut by_model: BTreeMap<String, Agg> = BTreeMap::new();
+    if let Ok(txt) = fs::read_to_string(state_dir.join("metrics").join("agent_runs.jsonl")) {
+        for ln in txt.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(v) = json::parse(ln) else { continue };
+            let m = v.get("model").and_then(|x| x.as_str()).unwrap_or("unknown").to_string();
+            let a = by_model.entry(m).or_default();
+            a.runs += 1;
+            if v.get("phase").and_then(|x| x.as_str()) == Some("completed") {
+                a.completed += 1;
+            }
+            a.steps += v.get("steps").and_then(|x| x.as_usize()).unwrap_or(0);
+            a.reward_sum += v.get("reward").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            a.prompt_tok += v.get("prompt_tokens").and_then(|x| x.as_usize()).unwrap_or(0);
+            a.comp_tok += v.get("completion_tokens").and_then(|x| x.as_usize()).unwrap_or(0);
+            a.tool_calls += v.get("tool_calls").and_then(|x| x.as_usize()).unwrap_or(0);
+        }
+    }
+    if let Ok(txt) = fs::read_to_string(state_dir.join("metrics").join("llm_calls.jsonl")) {
+        for ln in txt.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(v) = json::parse(ln) else { continue };
+            let m = v.get("model").and_then(|x| x.as_str()).unwrap_or("unknown").to_string();
+            if let Some(tg) = v.get("timings").and_then(|t| t.get("predicted_per_second")).and_then(|x| x.as_f64()) {
+                if tg > 0.0 {
+                    let a = by_model.entry(m).or_default();
+                    a.tps_sum += tg;
+                    a.tps_n += 1;
+                }
+            }
+        }
+    }
+    let mut models_obj = BTreeMap::new();
+    for (m, a) in by_model {
+        let mut o = BTreeMap::new();
+        let n = a.runs.max(1) as f64;
+        o.insert("runs".to_string(), jnum(a.runs as f64));
+        o.insert("completion_rate".to_string(), jnum((a.completed as f64 / n * 1000.0).round() / 10.0));
+        o.insert("avg_steps".to_string(), jnum((a.steps as f64 / n * 10.0).round() / 10.0));
+        o.insert("avg_reward".to_string(), jnum((a.reward_sum / n * 1000.0).round() / 1000.0));
+        o.insert("avg_prompt_tokens".to_string(), jnum((a.prompt_tok as f64 / n).round()));
+        o.insert("avg_completion_tokens".to_string(), jnum((a.comp_tok as f64 / n).round()));
+        o.insert("total_tool_calls".to_string(), jnum(a.tool_calls as f64));
+        o.insert(
+            "avg_tg_tps".to_string(),
+            jnum(if a.tps_n > 0 { (a.tps_sum / a.tps_n as f64 * 10.0).round() / 10.0 } else { 0.0 }),
+        );
+        models_obj.insert(m, json::Val::Obj(o));
+    }
+    let mut root = BTreeMap::new();
+    root.insert("state_dir".to_string(), jstr(state_dir.display().to_string()));
+    root.insert("models".to_string(), json::Val::Obj(models_obj));
+    json::Val::Obj(root)
+}
+
+fn cmd_report(cfg: &json::Val, cfg_dir: &Path, as_json: bool) -> i32 {
+    let sd = resolve_state_dir(cfg, cfg_dir);
+    let rep = build_benchmark_report(&sd);
+    if as_json {
+        println!("{}", rep.to_json());
+        return 0;
+    }
+    println!("ferrum agent --report ({})", sd.display());
+    println!("{:<28} {:>5} {:>7} {:>7} {:>7} {:>8}", "MODEL", "RUNS", "DONE%", "STEPS", "REWARD", "TG t/s");
+    if let Some(json::Val::Obj(models)) = rep.get("models") {
+        if models.is_empty() {
+            println!("  (no recorded runs yet)");
+        }
+        for (m, o) in models {
+            println!(
+                "{:<28} {:>5} {:>6.1}% {:>7.1} {:>7.3} {:>8.1}",
+                truncate_chars(m, 28),
+                o.get("runs").and_then(|v| v.as_usize()).unwrap_or(0),
+                o.get("completion_rate").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                o.get("avg_steps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                o.get("avg_reward").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                o.get("avg_tg_tps").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            );
+        }
+    }
+    0
+}
+
 pub fn print_agent_help() {
     println!(
         "ferrum agent v{} — ultra-lightweight zero-dependency pure-Rust agent harness\n\
          \n\
          Usage:\n\
            ferrum agent \"<task>\" [options]\n\
+           ferrum agent -m <model.gguf> \"<task>\" [backend options]   (zero-HTTP in-process fusion!)\n\
            ferrum agent --doctor [-c qwen-harness.json]\n\
            ferrum agent --init [DIR]\n\
            ferrum agent --chat [-c qwen-harness.json]\n\
+           ferrum agent --evolve [-c qwen-harness.json]\n\
+           ferrum agent --report [--json] [-c qwen-harness.json]\n\
+           ferrum agent --export-dataset <DIR> [--dataset-format all|openai-sft|sharegpt|dpo|grpo] [--min-reward 0.55]\n\
            ferrum agent --a2a-server <PORT> [-c qwen-harness.json]\n\
            ferrum agent --task-stdin [--json-out FILE | --json]\n\
          \n\
          Options:\n\
            -c, --config PATH       Path to qwen-harness.json\n\
            -w, --workspace DIR     Override workspace write_root\n\
+           -m, --model-path PATH   Load GGUF model directly in-process (zero HTTP overhead)\n\
            --api-base URL          Override inference server URL (default: http://127.0.0.1:8080/v1)\n\
-           --model ID              Override model ID (default: auto)\n\
+           --model ID              Override model ID (default: auto; auto-loads if .gguf file exists)\n\
            --think MODE            auto | off | low | med | high | xhigh\n\
            --quality MODE          strict | standard | fast\n\
            --max-steps N           Explicit step cap\n\
@@ -5690,6 +6612,9 @@ pub fn print_agent_help() {
            --no-adversarial        Disable adversarial PR review protocol\n\
            --task-id ID            Task ID for checkpoint resume & status\n\
            --title TEXT            Short task title for live status\n\
+           --backend MODE          In-process backend: auto | cuda | rocm | vulkan | cpu\n\
+           --ctx-size N            In-process context size (default: 65536)\n\
+           --parallel N            In-process KV slots (default: 2)\n\
            --json                  Print {{\"answer\":...,\"summary\":...}} JSON to stdout\n\
            --json-out FILE         Write {{\"answer\":...,\"summary\":...}} JSON to FILE",
         HARNESS_RS_VERSION
@@ -5706,12 +6631,25 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut workspace: Option<String> = None;
     let mut api_base: Option<String> = None;
     let mut model_ovr: Option<String> = None;
+    let mut gguf_model_path: Option<String> = None;
+    let mut backend_mode = "auto".to_string();
+    let mut device_idx: Option<usize> = None;
+    let mut hybrid_auto = false;
+    let mut load_opts = crate::model::LoadOptions::default();
+    load_opts.n_ctx = 65536;
+    load_opts.n_slots = 2;
+    let mut n_threads = crate::os::cpu_threads();
     let mut think_ovr: Option<String> = None;
     let mut quality_ovr: Option<String> = None;
     let mut max_steps_ovr: Option<usize> = None;
     let mut tier_ovr: Option<String> = None;
     let mut adv_ovr: Option<bool> = None;
     let mut doctor = false;
+    let mut evolve = false;
+    let mut report = false;
+    let mut export_dir: Option<String> = None;
+    let mut dataset_format = "all".to_string();
+    let mut min_reward = 0.55_f64;
     let mut init_dir: Option<Option<String>> = None;
     let mut chat_repl = false;
     let mut a2a_port: Option<u16> = None;
@@ -5736,8 +6674,29 @@ pub fn run_cli(args: &[String]) -> i32 {
         match a {
             "-c" | "--config" => cfg_path = Some(next(&mut i)),
             "-w" | "--workspace" => workspace = Some(next(&mut i)),
+            "-m" | "--model-path" => gguf_model_path = Some(next(&mut i)),
             "--api-base" => api_base = Some(next(&mut i)),
-            "--model" => model_ovr = Some(next(&mut i)),
+            "--model" => {
+                let mv = next(&mut i);
+                if mv.to_ascii_lowercase().ends_with(".gguf") && Path::new(&mv).is_file() {
+                    gguf_model_path = Some(mv);
+                } else {
+                    model_ovr = Some(mv);
+                }
+            }
+            "--backend" => backend_mode = next(&mut i),
+            "--device" => device_idx = next(&mut i).parse().ok(),
+            "--hybrid-auto" => hybrid_auto = true,
+            "-ngl" | "--n-gpu-layers" => load_opts.n_gpu_layers = next(&mut i).parse().unwrap_or(999),
+            "--n-cpu-moe" => load_opts.n_cpu_moe = next(&mut i).parse().unwrap_or(0),
+            "--ctx-size" => load_opts.n_ctx = next(&mut i).parse().unwrap_or(65536).max(128),
+            "-np" | "--parallel" => load_opts.n_slots = next(&mut i).parse().unwrap_or(2).max(1),
+            "-kvu" | "--kv-unified" => load_opts.unified_kv = true,
+            "-ctk" | "--cache-type-k" => load_opts.ctk = crate::kv_cache::KvQuant::parse(&next(&mut i)),
+            "-ctv" | "--cache-type-v" => load_opts.ctv = crate::kv_cache::KvQuant::parse(&next(&mut i)),
+            "-t" | "--threads" => n_threads = next(&mut i).parse().unwrap_or(n_threads).max(1),
+            "--spec-type" => load_opts.spec_type = crate::model::SpecType::parse(&next(&mut i)),
+            "--spec-draft-n-max" => load_opts.spec_draft_n_max = next(&mut i).parse().unwrap_or(0),
             "--think" => think_ovr = Some(next(&mut i)),
             "--quality" => quality_ovr = Some(next(&mut i)),
             "--max-steps" => max_steps_ovr = next(&mut i).parse().ok(),
@@ -5749,6 +6708,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--header" => req.header = next(&mut i),
             "--context" => req.context = next(&mut i),
             "--doctor" => doctor = true,
+            "--evolve" => evolve = true,
+            "--report" => report = true,
+            "--export-dataset" => export_dir = Some(next(&mut i)),
+            "--dataset-format" => dataset_format = next(&mut i),
+            "--min-reward" => min_reward = next(&mut i).parse().unwrap_or(0.55),
             "--init" => {
                 let d = if i + 1 < args.len() && !args[i + 1].starts_with('-') {
                     i += 1;
@@ -5821,8 +6785,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         if let Some(u) = api_base {
             m.insert("api_base".to_string(), jstr(u));
         }
-        if let Some(mo) = model_ovr {
-            m.insert("model".to_string(), jstr(mo));
+        if let Some(ref mo) = model_ovr {
+            m.insert("model".to_string(), jstr(mo.clone()));
         }
         if let Some(ms) = max_steps_ovr {
             m.insert("max_steps".to_string(), jnum(ms as f64));
@@ -5839,9 +6803,60 @@ pub fn run_cli(args: &[String]) -> i32 {
     if doctor {
         return cmd_doctor(&cfg, &cfg_dir);
     }
+    if evolve {
+        return cmd_evolve(&cfg, &cfg_dir);
+    }
+    if report {
+        return cmd_report(&cfg, &cfg_dir, json_stdout);
+    }
+    if let Some(ref out_d) = export_dir {
+        let sd = resolve_state_dir(&cfg, &cfg_dir);
+        return match export_dataset(&sd, Path::new(out_d), &dataset_format, min_reward) {
+            Ok(mv) => {
+                println!("{}", mv.to_json());
+                0
+            }
+            Err(e) => {
+                eprintln!("ferrum agent --export-dataset error: {}", e);
+                1
+            }
+        };
+    }
     if let Some(port) = a2a_port {
         return serve_a2a_rust(port, cfg, cfg_dir);
     }
+
+    let inproc_state: Option<Arc<crate::server::ServerState>> = if let Some(ref mp) = gguf_model_path {
+        let bc = crate::hybrid::BackendChoice::parse(&backend_mode);
+        let mut eng = crate::hybrid::HybridEngine::init(bc, device_idx, n_threads, None);
+        if hybrid_auto {
+            eng.calibrate(crate::quant::GgmlType::Q4K);
+        }
+        match crate::model::Model::load(mp, eng, load_opts, model_ovr.clone()) {
+            Ok(m) => {
+                eprintln!(
+                    "ferrum agent in-process loaded {} (ctx={}, slots={}, backend={})",
+                    m.model_alias,
+                    m.opts.n_ctx,
+                    m.opts.n_slots,
+                    m.engine.summary()
+                );
+                Some(Arc::new(crate::server::ServerState::new_with_options(
+                    Arc::new(m),
+                    None,
+                    false,
+                    Some(cfg_dir.clone()),
+                )))
+            }
+            Err(e) => {
+                eprintln!("ferrum agent: failed loading GGUF {}: {}", mp, e);
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
     if chat_repl {
         println!("ferrum agent v{} interactive chat (type 'exit' to quit)", HARNESS_RS_VERSION);
         let stdin = io::stdin();
@@ -5860,6 +6875,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 break;
             }
             let mut sess = AgentSession::new(cfg.clone(), cfg_dir.clone());
+            sess.inprocess_server = inproc_state.clone();
             sess.interactive = true;
             let r = RunRequest {
                 task: t.to_string(),
@@ -5886,6 +6902,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     req.adversarial_override = adv_ovr;
 
     let mut sess = AgentSession::new(cfg, cfg_dir);
+    sess.inprocess_server = inproc_state;
     sess.quiet_io = quiet;
     match run_agent(&mut sess, &req) {
         Ok((answer, summary)) => {
@@ -6172,6 +7189,114 @@ mod tests {
         assert!(si.contains("cpu_threads=") && !si.contains("TOKEN="), "got: {}", si);
         let au = sess.execute_tool("ask_user", BTreeMap::from([("question".to_string(), jstr("Proceed?")), ("default".to_string(), jstr("yes"))]), 1);
         assert!(au.contains("Autonomous non-interactive session"), "got: {}", au);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inprocess_fusion_checkpoint_mask_rl_rsi_and_dataset_export() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_fusion_rl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. In-process zero-HTTP probe + direct ServerState chat call
+        let gguf = tmp.join("mini_inproc.gguf");
+        fs::write(&gguf, crate::model::tests::build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Cpu, None, 2, None);
+        let mut opts = crate::model::LoadOptions::default();
+        opts.n_slots = 2;
+        opts.n_ctx = 128;
+        let model = Arc::new(crate::model::Model::load(&gguf, eng, opts, Some("inproc-mini".to_string())).unwrap());
+        let st = Arc::new(crate::server::ServerState::new(model, None));
+        let pr = probe_inprocess(&st);
+        assert!(pr.healthy && pr.provider == "ferrum" && pr.model == "inproc-mini");
+        let rep = call_chat_completion(
+            &default_agent_config(),
+            &pr,
+            "",
+            "inproc-mini",
+            &[json::parse(r#"{"role":"user","content":"hi"}"#).unwrap()],
+            None,
+            &[],
+            4,
+            false,
+            None,
+            0,
+            Some(0.0),
+            "main",
+            Some(&st),
+        )
+        .unwrap();
+        assert!(rep.telemetry.is_some());
+        assert_eq!(rep.telemetry.unwrap().slot_id, 0);
+
+        // 2. Recurrent checkpoint-aligned observe_mask preserves pre-checkpoint observations!
+        let mut cfg = default_agent_config();
+        if let json::Val::Obj(ref mut m) = cfg {
+            m.insert("write_root".to_string(), jstr(tmp.to_string_lossy().into_owned()));
+        }
+        let mut sess = AgentSession::new(cfg, tmp.clone());
+        sess.quiet_io = true;
+        sess.last_ferrum_telemetry = Some(FerrumTelemetry {
+            slot_id: 0,
+            slot_n_ctx: 65536,
+            n_past: 4000,
+            free_kv_tokens: 61536,
+            reuse_n: 3000,
+            mtp_accept_ema: 0.7,
+            checkpoint_positions: vec![1000],
+        });
+        let big_obs = "x".repeat(3600);
+        let mut msgs = vec![
+            json::parse(&format!(r#"{{"role":"system","content":"{}"}}"#, "s".repeat(1200))).unwrap(),
+            json::parse(&format!(r#"{{"role":"assistant","tool_calls":[{{"id":"t1","function":{{"name":"read_file","arguments":"{{}}"}}}}]}}"#)).unwrap(),
+            json::parse(&format!(r#"{{"role":"tool","tool_call_id":"t1","content":"{}"}}"#, big_obs)).unwrap(),
+            json::parse(&format!(r#"{{"role":"assistant","tool_calls":[{{"id":"t2","function":{{"name":"read_file","arguments":"{{}}"}}}}]}}"#)).unwrap(),
+            json::parse(&format!(r#"{{"role":"tool","tool_call_id":"t2","content":"{}"}}"#, big_obs)).unwrap(),
+            json::parse(&format!(r#"{{"role":"assistant","tool_calls":[{{"id":"t3","function":{{"name":"read_file","arguments":"{{}}"}}}}]}}"#)).unwrap(),
+            json::parse(&format!(r#"{{"role":"tool","tool_call_id":"t3","content":"recent"}}"#)).unwrap(),
+        ];
+        let masked = observe_mask_aligned(&mut sess, &mut msgs, 1, 100, 1, 9000, 3.0, 3000, 20000);
+        assert_eq!(masked, 1);
+        assert!(!msgs[2].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
+        assert!(msgs[4].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
+
+        // 3. RL UCB1 + MemRL + RSI online rule promotion
+        let rl_ctx = select_rl_context(&mut sess, "fix bug in parser", "fix", false);
+        assert!(rl_ctx.contains("[RL Policy:"));
+        sess.inc_stat("parse_failures", 1);
+        update_rl_and_rsi_after_run(&sess, "fix bug in parser", "completed", 0.85);
+        update_rl_and_rsi_after_run(&sess, "fix bug in parser", "completed", 0.90);
+        assert!(sess.state_dir.join("rl_policy.json").exists());
+        assert!(sess.state_dir.join("episodic_memory.json").exists());
+        let evolved = fs::read_to_string(sess.state_dir.join("evolved_rules.json")).unwrap();
+        assert!(evolved.contains("\"active\":true"), "got: {}", evolved);
+
+        // 4. Dataset export + benchmark report
+        append_jsonl(
+            &sess.state_dir.join("finetune").join("trajectories_sft.jsonl"),
+            &json::parse(r#"{"reward":0.9,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"fix"},{"role":"assistant","content":"done"}]}"#).unwrap(),
+        );
+        append_jsonl(
+            &sess.state_dir.join("finetune").join("preference_dpo.jsonl"),
+            &json::parse(r#"{"chosen":"good","rejected":"bad"}"#).unwrap(),
+        );
+        append_jsonl(
+            &sess.state_dir.join("metrics").join("agent_runs.jsonl"),
+            &json::parse(r#"{"model":"inproc-mini","phase":"completed","steps":4,"reward":0.9,"prompt_tokens":100,"completion_tokens":50,"tool_calls":3}"#).unwrap(),
+        );
+        let exp_dir = tmp.join("ds_out");
+        let mv = export_dataset(&sess.state_dir, &exp_dir, "all", 0.5).unwrap();
+        assert_eq!(mv.get("openai_sft").unwrap().as_usize().unwrap(), 1);
+        assert_eq!(mv.get("sharegpt_sft").unwrap().as_usize().unwrap(), 1);
+        assert_eq!(mv.get("dpo_preferences").unwrap().as_usize().unwrap(), 1);
+        assert_eq!(mv.get("grpo_prompts").unwrap().as_usize().unwrap(), 1);
+        assert!(exp_dir.join("openai_sft.jsonl").exists());
+
+        let rep = build_benchmark_report(&sess.state_dir);
+        let m_rep = rep.get("models").unwrap().get("inproc-mini").unwrap();
+        assert_eq!(m_rep.get("runs").unwrap().as_usize().unwrap(), 1);
+        assert_eq!(m_rep.get("completion_rate").unwrap().as_f64().unwrap(), 100.0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

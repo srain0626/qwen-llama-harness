@@ -17,7 +17,7 @@ use crate::chat::{
     collect_tool_names, extract_reasoning_and_tools, extract_reasoning_and_tools_with_known,
     format_chat_prompt, json,
 };
-use crate::kv_cache::{KvPool, SlotLive};
+use crate::kv_cache::{KvPool, SlotLive, SlotRole};
 use crate::model::{Model, SpecType};
 use crate::sampler::{Sampler, SamplingParams, ThinkingGuard};
 
@@ -26,14 +26,29 @@ pub struct ServerState {
     pub kv_pool: Mutex<KvPool>,
     pub slot_live: Vec<Arc<SlotLive>>,
     pub api_key: Option<String>,
+    pub no_agent: bool,
+    pub agent_cfg_dir: Option<std::path::PathBuf>,
+    pub prefix_tok_cache: Mutex<VecDeque<(u64, String, Vec<u32>)>>,
+    pub active_agent_status: Mutex<Option<json::Val>>,
     pub next_task_id: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
     pub total_gen_tokens: AtomicU64,
     pub total_requests: AtomicU64,
+    pub prefix_cache_hits: AtomicU64,
 }
 
 impl ServerState {
+    #[allow(dead_code)]
     pub fn new(model: Arc<Model>, api_key: Option<String>) -> Self {
+        Self::new_with_options(model, api_key, false, None)
+    }
+
+    pub fn new_with_options(
+        model: Arc<Model>,
+        api_key: Option<String>,
+        no_agent: bool,
+        agent_cfg_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         let mut pool = model.new_kv_pool();
         let mut slot_live = Vec::with_capacity(pool.slots.len());
         for s in &mut pool.slots {
@@ -46,11 +61,73 @@ impl ServerState {
             kv_pool: Mutex::new(pool),
             slot_live,
             api_key,
+            no_agent,
+            agent_cfg_dir,
+            prefix_tok_cache: Mutex::new(VecDeque::with_capacity(8)),
+            active_agent_status: Mutex::new(None),
             next_task_id: AtomicU64::new(1),
             total_prompt_tokens: AtomicU64::new(0),
             total_gen_tokens: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
+            prefix_cache_hits: AtomicU64::new(0),
         }
+    }
+
+    /// Cache BPE tokenization for the static leading system+tools prompt block.
+    /// Splits strictly before a special chat-turn token (`<|im_start|>`, `<|start_header_id|>`,
+    /// or `<|start|>`) so token IDs remain 100% bit-for-bit identical to full `tok.encode`.
+    pub fn encode_prompt_cached(&self, prompt: &str) -> Vec<u32> {
+        let split_end = if prompt.starts_with("<|im_start|>system") {
+            prompt
+                .find("\n<|im_end|>\n")
+                .map(|p| p + "\n<|im_end|>\n".len())
+                .filter(|&e| e < prompt.len() && prompt[e..].starts_with("<|im_start|>"))
+        } else if prompt.starts_with("<|begin_of_text|><|start_header_id|>system") {
+            prompt
+                .find("<|eot_id|>")
+                .map(|p| p + "<|eot_id|>".len())
+                .filter(|&e| e < prompt.len() && prompt[e..].starts_with("<|start_header_id|>"))
+        } else if prompt.starts_with("<|bos|><|start|>system") {
+            prompt
+                .find("<|eot|>")
+                .map(|p| p + "<|eot|>".len())
+                .filter(|&e| e < prompt.len() && prompt[e..].starts_with("<|start|>"))
+        } else {
+            None
+        };
+
+        let Some(end) = split_end.filter(|&e| e >= 256) else {
+            return self.model.tok.encode(prompt, self.model.tok.add_bos);
+        };
+        let prefix = &prompt[..end];
+        let tail = &prompt[end..];
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in prefix.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let cached = {
+            let guard = self.prefix_tok_cache.lock().unwrap();
+            guard
+                .iter()
+                .find(|(ch, cs, _)| *ch == h && cs == prefix)
+                .map(|(_, _, ids)| ids.clone())
+        };
+        let mut ids = if let Some(hit) = cached {
+            self.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+            hit
+        } else {
+            let enc = self.model.tok.encode(prefix, self.model.tok.add_bos);
+            let mut guard = self.prefix_tok_cache.lock().unwrap();
+            if guard.len() >= 8 {
+                guard.pop_front();
+            }
+            guard.push_back((h, prefix.to_string(), enc.clone()));
+            enc
+        };
+        let tail_ids = self.model.tok.encode(tail, false);
+        ids.extend_from_slice(&tail_ids);
+        ids
     }
 }
 
@@ -106,19 +183,110 @@ fn unix_now() -> u64 {
 }
 
 fn write_http(sock: &mut TcpStream, status: u16, reason: &str, content_type: &str, body: &[u8]) {
+    write_http_conn(sock, status, reason, content_type, body, false);
+}
+
+fn write_http_conn(
+    sock: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let hdr = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        status, reason, content_type, body.len()
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: {}\r\n\r\n",
+        status, reason, content_type, body.len(), conn
     );
-    let _ = sock.write_all(hdr.as_bytes());
-    let _ = sock.write_all(body);
+    let mut pkt = Vec::with_capacity(hdr.len() + body.len());
+    pkt.extend_from_slice(hdr.as_bytes());
+    pkt.extend_from_slice(body);
+    let _ = sock.write_all(&pkt);
     let _ = sock.flush();
 }
 
-fn write_json(sock: &mut TcpStream, status: u16, reason: &str, val: &json::Val) {
+fn write_json_conn(sock: &mut TcpStream, status: u16, reason: &str, val: &json::Val, keep_alive: bool) {
     let s = val.to_json();
-    write_http(sock, status, reason, "application/json", s.as_bytes());
+    write_http_conn(sock, status, reason, "application/json", s.as_bytes(), keep_alive);
 }
+
+const STUDIO_UI_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ferrum Studio</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922}
+body{margin:0;padding:18px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--bg);color:var(--tx);font-size:13px}
+h1{font-size:16px;margin:0 0 12px}h2{font-size:13px;margin:0 0 8px;color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px}
+.bar{height:8px;background:#21262d;border-radius:4px;overflow:hidden;margin:4px 0}
+.bar>i{display:block;height:100%;background:var(--acc)}
+input,textarea,button,select{background:#0d1117;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:6px 8px;font:inherit}
+button{background:#238636;border-color:#2ea043;cursor:pointer;font-weight:600}
+button:disabled{opacity:.5}
+pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;color:#c9d1d9;max-height:280px;overflow:auto}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.mut{color:var(--mut)}
+</style>
+</head>
+<body>
+<div class="row">
+  <h1>Ferrum Unified Backend &amp; Harness Studio</h1>
+  <span class="mut" id="hdr-meta">connecting...</span>
+  <span style="flex:1"></span>
+  <input id="apikey" type="password" placeholder="Optional API Key (Bearer)" style="width:220px">
+</div>
+<div class="grid">
+  <div class="card"><h2>Backend &amp; Slots</h2><div id="slots" class="mut">loading...</div></div>
+  <div class="card"><h2>Agent Harness Status</h2><div id="agent" class="mut">loading...</div></div>
+</div>
+<div class="card" style="margin-top:12px">
+  <h2>Run In-Process Agent Task</h2>
+  <div class="row">
+    <select id="think"><option value="auto">think: auto</option><option value="low">low</option><option value="med">med</option><option value="high">high</option></select>
+    <select id="quality"><option value="strict">quality: strict</option><option value="standard">standard</option><option value="fast">fast</option></select>
+    <button id="runbtn" onclick="runTask()">Run Task</button>
+  </div>
+  <textarea id="task" rows="3" style="width:100%;box-sizing:border-box" placeholder="Enter autonomous engineering task..."></textarea>
+  <pre id="out"></pre>
+</div>
+<script>
+const keyEl=document.getElementById('apikey');
+keyEl.value=sessionStorage.getItem('ferrum_key')||'';
+keyEl.oninput=()=>sessionStorage.setItem('ferrum_key',keyEl.value.trim());
+function hdrs(){const h={'Content-Type':'application/json'};if(keyEl.value.trim())h['Authorization']='Bearer '+keyEl.value.trim();return h;}
+async function poll(){
+  try{
+    const [pr,sl,ag]=await Promise.all([fetch('/props',{headers:hdrs()}),fetch('/slots',{headers:hdrs()}),fetch('/v1/agent/status',{headers:hdrs()})]);
+    if(pr.ok){const p=await pr.json();document.getElementById('hdr-meta').textContent=`${p.model_alias} | ${p.ferrum_backend} | v${p.ferrum_version||''}`;}
+    if(sl.ok){
+      const arr=await sl.json();
+      document.getElementById('slots').innerHTML=arr.map(s=>{
+        const pct=Math.min(100,Math.round(100*(s.n_past||0)/Math.max(1,s.n_ctx||1)));
+        const t=s.timings||{};
+        return `<div style="margin-bottom:8px"><b>slot ${s.id}</b> ${s.is_processing?'<span style="color:#d29922">BUSY</span>':'<span style="color:#3fb950">IDLE</span>'} | ${s.n_past}/${s.n_ctx} tok (${pct}%) | pp ${(t.prompt_per_second||0).toFixed(1)} t/s | tg ${(t.predicted_per_second||0).toFixed(1)} t/s<div class="bar"><i style="width:${pct}%"></i></div></div>`;
+      }).join('');
+    }
+    if(ag.ok){
+      const a=await ag.json();
+      document.getElementById('agent').innerHTML=`<div><b>state:</b> ${a.state||'idle'} (${a.phase||''}) | <b>step:</b> ${a.step||0}/${a.max_steps||0} | <b>think:</b> ${a.think_level||'-'}</div><div class="mut">${a.title||''}</div><pre>${JSON.stringify(a.stats||{},null,2)}</pre>`;
+    }
+  }catch(e){document.getElementById('hdr-meta').textContent='offline';}
+}
+async function runTask(){
+  const btn=document.getElementById('runbtn'),out=document.getElementById('out');
+  btn.disabled=true;out.textContent='running in-process agent...';
+  try{
+    const r=await fetch('/v1/agent/run',{method:'POST',headers:hdrs(),body:JSON.stringify({task:document.getElementById('task').value,think:document.getElementById('think').value,quality:document.getElementById('quality').value})});
+    const j=await r.json();out.textContent=r.ok?(j.answer||JSON.stringify(j,null,2)):('ERROR '+r.status+': '+JSON.stringify(j));
+  }catch(e){out.textContent='ERROR: '+e;}finally{btn.disabled=false;poll();}
+}
+poll();setInterval(poll,1500);
+</script>
+</body></html>"#;
 
 fn alias_list(raw: &str) -> Vec<String> {
     let list: Vec<String> = raw
@@ -138,248 +306,407 @@ fn primary_alias(raw: &str) -> String {
 }
 
 fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(60)));
     let mut reader = BufReader::new(sock.try_clone().map_err(|e| e.to_string())?);
     let mut writer = sock;
 
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
-    if parts.len() < 2 {
-        write_http(&mut writer, 400, "Bad Request", "text/plain", b"bad request line");
-        return Ok(());
-    }
-    let method = parts[0];
-    let raw_path = parts[1];
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
-
-    let mut content_len = 0usize;
-    let mut auth_hdr = String::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
+        let mut req_line = String::new();
+        match reader.read_line(&mut req_line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if kl == "content-length" {
-                content_len = v.trim().parse::<usize>().unwrap_or(0);
-            } else if kl == "authorization" {
-                auth_hdr = v.trim().to_string();
+        let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+        if parts.len() < 2 {
+            write_http(&mut writer, 400, "Bad Request", "text/plain", b"bad request line");
+            return Ok(());
+        }
+        let method = parts[0];
+        let raw_path = parts[1];
+        let path = raw_path.split('?').next().unwrap_or(raw_path);
+        let is_http10 = parts.get(2).map(|v| *v == "HTTP/1.0").unwrap_or(false);
+
+        let mut content_len = 0usize;
+        let mut auth_hdr = String::new();
+        let mut req_conn_close = is_http10;
+        let mut req_conn_ka = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "content-length" {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                } else if kl == "authorization" {
+                    auth_hdr = v.trim().to_string();
+                } else if kl == "connection" {
+                    let vl = v.trim().to_ascii_lowercase();
+                    if vl.contains("close") {
+                        req_conn_close = true;
+                    } else if vl.contains("keep-alive") {
+                        req_conn_ka = true;
+                    }
+                }
             }
         }
-    }
+        let keep_alive = !req_conn_close || (req_conn_ka && !is_http10);
 
-    if method == "OPTIONS" {
-        let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
-        let _ = writer.write_all(hdr.as_bytes());
-        return Ok(());
-    }
+        if method == "OPTIONS" {
+            let hdr = format!(
+                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: {}\r\n\r\n",
+                if keep_alive { "keep-alive" } else { "close" }
+            );
+            let _ = writer.write_all(hdr.as_bytes());
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
 
-    if path == "/health" {
-        write_http(&mut writer, 200, "OK", "application/json", br#"{"status":"ok"}"#);
-        return Ok(());
-    }
+        if path == "/health" {
+            write_http_conn(&mut writer, 200, "OK", "application/json", br#"{"status":"ok"}"#, keep_alive);
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
 
-    if let Some(expected_key) = &state.api_key {
-        let got = auth_hdr.strip_prefix("Bearer ").unwrap_or(&auth_hdr);
-        if got != expected_key {
-            write_http(&mut writer, 401, "Unauthorized", "application/json", br#"{"error":{"message":"invalid api key"}}"#);
+        let mut body_bytes = vec![0u8; content_len.min(16 * 1024 * 1024)];
+        if !body_bytes.is_empty() {
+            reader.read_exact(&mut body_bytes).map_err(|e| e.to_string())?;
+        }
+        let body_str = String::from_utf8_lossy(&body_bytes);
+
+        // Allow `/ui` HTML shell to load without Bearer header (JS sends Bearer key for API calls).
+        if (method, path) == ("GET", "/ui") || (method, path) == ("GET", "/") {
+            if state.no_agent {
+                write_http_conn(
+                    &mut writer,
+                    404,
+                    "Not Found",
+                    "application/json",
+                    br#"{"error":{"message":"agent harness disabled on backend-only server (--no-agent)"}}"#,
+                    keep_alive,
+                );
+            } else {
+                write_http_conn(&mut writer, 200, "OK", "text/html; charset=utf-8", STUDIO_UI_HTML.as_bytes(), keep_alive);
+            }
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        if let Some(expected_key) = &state.api_key {
+            let got = auth_hdr.strip_prefix("Bearer ").unwrap_or(&auth_hdr);
+            if got != expected_key {
+                write_http_conn(&mut writer, 401, "Unauthorized", "application/json", br#"{"error":{"message":"invalid api key"}}"#, false);
+                return Ok(());
+            }
+        }
+
+        let is_agent_route = path.starts_with("/v1/agent/") || path == "/a2a" || path == "/.well-known/agent.json";
+        if is_agent_route && state.no_agent {
+            write_http_conn(
+                &mut writer,
+                404,
+                "Not Found",
+                "application/json",
+                br#"{"error":{"message":"agent harness disabled on backend-only server (--no-agent)"}}"#,
+                keep_alive,
+            );
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let mut close_after = !keep_alive;
+        match (method, path) {
+            ("GET", "/v1/models") => {
+                let data: Vec<json::Val> = alias_list(&state.model.model_alias)
+                    .into_iter()
+                    .map(|id| {
+                        let mut m = BTreeMap::new();
+                        m.insert("id".to_string(), json::Val::Str(id));
+                        m.insert("object".to_string(), json::Val::Str("model".to_string()));
+                        m.insert("owned_by".to_string(), json::Val::Str("ferrum".to_string()));
+                        json::Val::Obj(m)
+                    })
+                    .collect();
+                let mut root = BTreeMap::new();
+                root.insert("object".to_string(), json::Val::Str("list".to_string()));
+                root.insert("data".to_string(), json::Val::Arr(data));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(root), keep_alive);
+            }
+            ("GET", "/props") => {
+                let is_muse = state.model.cfg.arch.is_muse_glimmer();
+                let kv_mutates_effort = is_muse || state.model.cfg.arch.is_qwen4();
+                let effort_levels = if is_muse {
+                    vec![
+                        json::Val::Str("low".to_string()),
+                        json::Val::Str("medium".to_string()),
+                        json::Val::Str("high".to_string()),
+                        json::Val::Str("xhigh".to_string()),
+                    ]
+                } else {
+                    vec![
+                        json::Val::Str("low".to_string()),
+                        json::Val::Str("high".to_string()),
+                        json::Val::Str("xhigh".to_string()),
+                    ]
+                };
+                let effort_rejected = if is_muse {
+                    vec![
+                        json::Val::Str("minimal".to_string()),
+                        json::Val::Str("max".to_string()),
+                    ]
+                } else {
+                    vec![
+                        json::Val::Str("minimal".to_string()),
+                        json::Val::Str("medium".to_string()),
+                        json::Val::Str("max".to_string()),
+                    ]
+                };
+                let mut caps = BTreeMap::new();
+                caps.insert("supports_tools".to_string(), json::Val::Bool(true));
+                caps.insert("supports_tool_calls".to_string(), json::Val::Bool(true));
+                caps.insert("supports_parallel_tool_calls".to_string(), json::Val::Bool(true));
+                caps.insert("supports_preserve_reasoning".to_string(), json::Val::Bool(true));
+                caps.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
+                caps.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels.clone()));
+                caps.insert("reasoning_effort_rejected".to_string(), json::Val::Arr(effort_rejected));
+                caps.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
+                caps.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(kv_mutates_effort));
+
+                let mut dgs = BTreeMap::new();
+                dgs.insert("n_ctx".to_string(), json::Val::Num(state.model.opts.n_ctx as f64));
+                let mut root = BTreeMap::new();
+                root.insert("default_generation_settings".to_string(), json::Val::Obj(dgs));
+                root.insert("total_slots".to_string(), json::Val::Num(state.model.opts.n_slots as f64));
+                root.insert("model_path".to_string(), json::Val::Str(state.model.gguf.path.to_string_lossy().into_owned()));
+                root.insert("model_alias".to_string(), json::Val::Str(primary_alias(&state.model.model_alias)));
+                root.insert("ferrum_version".to_string(), json::Val::Str(crate::FERRUM_VERSION.to_string()));
+                root.insert("agent_enabled".to_string(), json::Val::Bool(!state.no_agent));
+                root.insert("ferrum_backend".to_string(), json::Val::Str(state.model.engine.summary()));
+                root.insert("ferrum_gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
+                root.insert("ferrum_cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
+                root.insert("ferrum_prefix_cache_hits".to_string(), json::Val::Num(state.prefix_cache_hits.load(Ordering::Relaxed) as f64));
+                root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
+                root.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels));
+                root.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
+                root.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(kv_mutates_effort));
+                root.insert("chat_template_caps".to_string(), json::Val::Obj(caps));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(root), keep_alive);
+            }
+            ("GET", "/slots") => {
+                let ck_by_slot: Vec<Vec<usize>> = state
+                    .kv_pool
+                    .try_lock()
+                    .ok()
+                    .map(|p| p.slots.iter().map(|s| s.checkpoint_positions()).collect())
+                    .unwrap_or_default();
+                let items: Vec<json::Val> = state
+                    .slot_live
+                    .iter()
+                    .enumerate()
+                    .map(|(id, live)| {
+                        let n_ctx = live.n_ctx.load(Ordering::Relaxed);
+                        let n_past = live.n_past.load(Ordering::Relaxed);
+                        let n_decoded = live.n_decoded.load(Ordering::Relaxed);
+                        let n_remain = live.n_remain.load(Ordering::Relaxed);
+                        let n_prompt = live.n_prompt_tokens.load(Ordering::Relaxed);
+                        let n_cache = live.n_prompt_tokens_cache.load(Ordering::Relaxed);
+                        let n_proc = live.n_prompt_tokens_processed.load(Ordering::Relaxed).min(n_prompt.max(n_past));
+                        let pp_tps = SlotLive::get_f64(&live.pp_tps_bits);
+                        let tg_tps = SlotLive::get_f64(&live.tg_tps_bits);
+                        let prompt_ms = SlotLive::get_f64(&live.prompt_ms_bits);
+                        let eval_ms = SlotLive::get_f64(&live.eval_ms_bits);
+                        let draft_acc = live.draft_accepted.load(Ordering::Relaxed);
+                        let draft_prop = live.draft_proposed.load(Ordering::Relaxed);
+
+                        let mut m = BTreeMap::new();
+                        let mut nt = BTreeMap::new();
+                        nt.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
+                        nt.insert("n_remain".to_string(), json::Val::Num(n_remain as f64));
+                        let mut tim = BTreeMap::new();
+                        tim.insert("cache_n".to_string(), json::Val::Num(n_cache as f64));
+                        tim.insert("prompt_n".to_string(), json::Val::Num(n_prompt.saturating_sub(n_cache) as f64));
+                        tim.insert("prompt_ms".to_string(), json::Val::Num(prompt_ms));
+                        tim.insert("prompt_per_second".to_string(), json::Val::Num(pp_tps));
+                        tim.insert("predicted_n".to_string(), json::Val::Num(n_decoded as f64));
+                        tim.insert("predicted_ms".to_string(), json::Val::Num(eval_ms));
+                        tim.insert("predicted_per_second".to_string(), json::Val::Num(tg_tps));
+                        tim.insert("draft_n".to_string(), json::Val::Num(draft_prop as f64));
+                        tim.insert("draft_n_accepted".to_string(), json::Val::Num(draft_acc as f64));
+                        let cks = ck_by_slot
+                            .get(id)
+                            .map(|v| v.iter().map(|&p| json::Val::Num(p as f64)).collect())
+                            .unwrap_or_default();
+
+                        m.insert("id".to_string(), json::Val::Num(id as f64));
+                        m.insert("id_task".to_string(), json::Val::Num(live.id_task.load(Ordering::Relaxed) as f64));
+                        m.insert("is_processing".to_string(), json::Val::Bool(live.busy.load(Ordering::Relaxed)));
+                        m.insert("n_ctx".to_string(), json::Val::Num(n_ctx as f64));
+                        m.insert("n_past".to_string(), json::Val::Num(n_past as f64));
+                        m.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
+                        m.insert("prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
+                        m.insert("n_prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
+                        m.insert("n_prompt_tokens_processed".to_string(), json::Val::Num(n_proc as f64));
+                        m.insert("n_prompt_tokens_cache".to_string(), json::Val::Num(n_cache as f64));
+                        m.insert("checkpoint_positions".to_string(), json::Val::Arr(cks));
+                        m.insert("next_token".to_string(), json::Val::Arr(vec![json::Val::Obj(nt)]));
+                        m.insert("timings".to_string(), json::Val::Obj(tim));
+                        json::Val::Obj(m)
+                    })
+                    .collect();
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Arr(items), keep_alive);
+            }
+            ("GET", "/metrics") => {
+                let busy = state.kv_pool.lock().unwrap().slots.iter().filter(|s| s.busy).count();
+                let body = format!(
+                    "# TYPE llamacpp:prompt_tokens_total counter\n\
+                     llamacpp:prompt_tokens_total {}\n\
+                     # TYPE llamacpp:tokens_predicted_total counter\n\
+                     llamacpp:tokens_predicted_total {}\n\
+                     # TYPE llamacpp:requests_processing gauge\n\
+                     llamacpp:requests_processing {}\n\
+                     # TYPE ferrum_requests_total counter\n\
+                     ferrum_requests_total {}\n\
+                     # TYPE ferrum_prefix_cache_hits_total counter\n\
+                     ferrum_prefix_cache_hits_total {}\n",
+                    state.total_prompt_tokens.load(Ordering::Relaxed),
+                    state.total_gen_tokens.load(Ordering::Relaxed),
+                    busy,
+                    state.total_requests.load(Ordering::Relaxed),
+                    state.prefix_cache_hits.load(Ordering::Relaxed),
+                );
+                write_http_conn(&mut writer, 200, "OK", "text/plain; version=0.0.4", body.as_bytes(), keep_alive);
+            }
+            ("GET", "/v1/agent/status") => {
+                let val = state
+                    .active_agent_status
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .or_else(|| {
+                        let base = state.agent_cfg_dir.clone().unwrap_or_else(|| std::path::PathBuf::from("."));
+                        let txt = std::fs::read_to_string(base.join(".qwen-harness").join("status.json")).ok()?;
+                        json::parse(&txt).ok()
+                    })
+                    .unwrap_or_else(|| {
+                        json::parse(r#"{"state":"idle","phase":"idle","engine":"ferrum-agent-rs"}"#).unwrap()
+                    });
+                write_json_conn(&mut writer, 200, "OK", &val, keep_alive);
+            }
+            ("POST", "/v1/agent/run") => {
+                let Ok(v) = json::parse(&body_str) else {
+                    write_http_conn(&mut writer, 400, "Bad Request", "application/json", br#"{"error":{"message":"invalid json"}}"#, keep_alive);
+                    if close_after { return Ok(()); }
+                    continue;
+                };
+                let task = v.get("task").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                if task.is_empty() {
+                    write_http_conn(&mut writer, 400, "Bad Request", "application/json", br#"{"error":{"message":"missing task"}}"#, keep_alive);
+                    if close_after { return Ok(()); }
+                    continue;
+                }
+                let ws = v.get("workspace").and_then(|x| x.as_str());
+                let cfg_dir_hint = state.agent_cfg_dir.as_ref().map(|p| p.join("qwen-harness.json"));
+                let (mut cfg, cfg_dir) = crate::agent::load_agent_config(
+                    cfg_dir_hint.as_deref().and_then(|p| p.to_str()),
+                    ws,
+                );
+                if let Some(qm) = v.get("quality").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    if let json::Val::Obj(ref mut cm) = cfg {
+                        let mut q = cm.get("quality").cloned().unwrap_or(json::Val::Obj(BTreeMap::new()));
+                        if let json::Val::Obj(ref mut qm_obj) = q {
+                            qm_obj.insert("mode".to_string(), json::Val::Str(qm.to_string()));
+                        }
+                        cm.insert("quality".to_string(), q);
+                    }
+                }
+                let mut sess = crate::agent::AgentSession::new(cfg, cfg_dir);
+                sess.inprocess_server = Some(Arc::clone(&state));
+                let req = crate::agent::RunRequest {
+                    task,
+                    task_id: v.get("task_id").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    think_override: v.get("think").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    tier_override: v.get("tier").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    adversarial_override: v.get("adversarial").and_then(|x| x.as_bool()),
+                    ..Default::default()
+                };
+                match crate::agent::run_agent(&mut sess, &req) {
+                    Ok((ans, sum)) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("answer".to_string(), json::Val::Str(ans));
+                        out.insert("summary".to_string(), sum);
+                        write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(out), keep_alive);
+                    }
+                    Err(e) => {
+                        let mut em = BTreeMap::new();
+                        em.insert("message".to_string(), json::Val::Str(e));
+                        let mut root = BTreeMap::new();
+                        root.insert("error".to_string(), json::Val::Obj(em));
+                        write_json_conn(&mut writer, 500, "Internal Server Error", &json::Val::Obj(root), keep_alive);
+                    }
+                }
+            }
+            ("POST", "/tokenize") => {
+                let Ok(v) = json::parse(&body_str) else {
+                    write_http_conn(&mut writer, 400, "Bad Request", "application/json", br#"{"error":"invalid json"}"#, keep_alive);
+                    if close_after { return Ok(()); }
+                    continue;
+                };
+                let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                let add_special = v.get("add_special").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ids = state.model.tok.encode(content, add_special);
+                let mut m = BTreeMap::new();
+                m.insert("tokens".to_string(), json::Val::Arr(ids.into_iter().map(|i| json::Val::Num(i as f64)).collect()));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
+            ("POST", "/detokenize") => {
+                let Ok(v) = json::parse(&body_str) else {
+                    write_http_conn(&mut writer, 400, "Bad Request", "application/json", br#"{"error":"invalid json"}"#, keep_alive);
+                    if close_after { return Ok(()); }
+                    continue;
+                };
+                let ids: Vec<u32> = v
+                    .get("tokens")
+                    .and_then(|x| x.as_arr())
+                    .map(|arr| arr.iter().filter_map(|t| t.as_usize().map(|u| u as u32)).collect())
+                    .unwrap_or_default();
+                let mut m = BTreeMap::new();
+                m.insert("content".to_string(), json::Val::Str(state.model.tok.decode(&ids)));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
+            ("POST", "/v1/completions") => {
+                let streamed = handle_completion(&mut writer, &state, &body_str, false, keep_alive);
+                if streamed {
+                    close_after = true;
+                }
+            }
+            ("POST", "/v1/chat/completions") => {
+                let streamed = handle_completion(&mut writer, &state, &body_str, true, keep_alive);
+                if streamed {
+                    close_after = true;
+                }
+            }
+            _ => {
+                write_http_conn(&mut writer, 404, "Not Found", "application/json", br#"{"error":{"message":"not found"}}"#, keep_alive);
+            }
+        }
+        if close_after {
             return Ok(());
         }
     }
-
-    let mut body_bytes = vec![0u8; content_len.min(16 * 1024 * 1024)];
-    if !body_bytes.is_empty() {
-        reader.read_exact(&mut body_bytes).map_err(|e| e.to_string())?;
-    }
-    let body_str = String::from_utf8_lossy(&body_bytes);
-
-    match (method, path) {
-        ("GET", "/v1/models") => {
-            let data: Vec<json::Val> = alias_list(&state.model.model_alias)
-                .into_iter()
-                .map(|id| {
-                    let mut m = BTreeMap::new();
-                    m.insert("id".to_string(), json::Val::Str(id));
-                    m.insert("object".to_string(), json::Val::Str("model".to_string()));
-                    m.insert("owned_by".to_string(), json::Val::Str("ferrum".to_string()));
-                    json::Val::Obj(m)
-                })
-                .collect();
-            let mut root = BTreeMap::new();
-            root.insert("object".to_string(), json::Val::Str("list".to_string()));
-            root.insert("data".to_string(), json::Val::Arr(data));
-            write_json(&mut writer, 200, "OK", &json::Val::Obj(root));
-        }
-        ("GET", "/props") => {
-            let is_muse = state.model.cfg.arch.is_muse_glimmer();
-            // Both Qwen4 (`Reasoning effort is set to <effort>.`) and Muse Glimmer
-            // (`Reasoning strength: <level>.`) embed effort inside the system prompt header,
-            // while `ferrum` ALSO enforces KV-invariant per-request `reasoning_budget` via
-            // `ThinkingGuard`. Reporting `kv_prefix_mutates_on_effort_change: true` instructs
-            // `ThinkRouter` to keep `wire_level` anchored and steer per-step thinking via
-            // `reasoning_budget` with 0% KV prefix invalidation!
-            let kv_mutates_effort = is_muse || state.model.cfg.arch.is_qwen4();
-            let effort_levels = if is_muse {
-                vec![
-                    json::Val::Str("low".to_string()),
-                    json::Val::Str("medium".to_string()),
-                    json::Val::Str("high".to_string()),
-                    json::Val::Str("xhigh".to_string()),
-                ]
-            } else {
-                vec![
-                    json::Val::Str("low".to_string()),
-                    json::Val::Str("high".to_string()),
-                    json::Val::Str("xhigh".to_string()),
-                ]
-            };
-            let effort_rejected = if is_muse {
-                vec![
-                    json::Val::Str("minimal".to_string()),
-                    json::Val::Str("max".to_string()),
-                ]
-            } else {
-                vec![
-                    json::Val::Str("minimal".to_string()),
-                    json::Val::Str("medium".to_string()),
-                    json::Val::Str("max".to_string()),
-                ]
-            };
-            let mut caps = BTreeMap::new();
-            caps.insert("supports_tools".to_string(), json::Val::Bool(true));
-            caps.insert("supports_tool_calls".to_string(), json::Val::Bool(true));
-            caps.insert("supports_parallel_tool_calls".to_string(), json::Val::Bool(true));
-            caps.insert("supports_preserve_reasoning".to_string(), json::Val::Bool(true));
-            caps.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
-            caps.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels.clone()));
-            caps.insert("reasoning_effort_rejected".to_string(), json::Val::Arr(effort_rejected));
-            caps.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
-            caps.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(kv_mutates_effort));
-
-            let mut dgs = BTreeMap::new();
-            dgs.insert("n_ctx".to_string(), json::Val::Num(state.model.opts.n_ctx as f64));
-            let mut root = BTreeMap::new();
-            root.insert("default_generation_settings".to_string(), json::Val::Obj(dgs));
-            root.insert("total_slots".to_string(), json::Val::Num(state.model.opts.n_slots as f64));
-            root.insert("model_path".to_string(), json::Val::Str(state.model.gguf.path.to_string_lossy().into_owned()));
-            root.insert("model_alias".to_string(), json::Val::Str(primary_alias(&state.model.model_alias)));
-            root.insert("ferrum_backend".to_string(), json::Val::Str(state.model.engine.summary()));
-            root.insert("ferrum_gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
-            root.insert("ferrum_cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
-            root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
-            root.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels));
-            root.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
-            root.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(kv_mutates_effort));
-            root.insert("chat_template_caps".to_string(), json::Val::Obj(caps));
-            write_json(&mut writer, 200, "OK", &json::Val::Obj(root));
-        }
-        ("GET", "/slots") => {
-            let items: Vec<json::Val> = state
-                .slot_live
-                .iter()
-                .enumerate()
-                .map(|(id, live)| {
-                    let n_ctx = live.n_ctx.load(Ordering::Relaxed);
-                    let n_past = live.n_past.load(Ordering::Relaxed);
-                    let n_decoded = live.n_decoded.load(Ordering::Relaxed);
-                    let n_remain = live.n_remain.load(Ordering::Relaxed);
-                    let n_prompt = live.n_prompt_tokens.load(Ordering::Relaxed);
-                    let n_cache = live.n_prompt_tokens_cache.load(Ordering::Relaxed);
-                    let n_proc = live.n_prompt_tokens_processed.load(Ordering::Relaxed).min(n_prompt.max(n_past));
-                    let pp_tps = SlotLive::get_f64(&live.pp_tps_bits);
-                    let tg_tps = SlotLive::get_f64(&live.tg_tps_bits);
-                    let prompt_ms = SlotLive::get_f64(&live.prompt_ms_bits);
-                    let eval_ms = SlotLive::get_f64(&live.eval_ms_bits);
-                    let draft_acc = live.draft_accepted.load(Ordering::Relaxed);
-                    let draft_prop = live.draft_proposed.load(Ordering::Relaxed);
-
-                    let mut m = BTreeMap::new();
-                    let mut nt = BTreeMap::new();
-                    nt.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
-                    nt.insert("n_remain".to_string(), json::Val::Num(n_remain as f64));
-                    let mut tim = BTreeMap::new();
-                    tim.insert("cache_n".to_string(), json::Val::Num(n_cache as f64));
-                    tim.insert("prompt_n".to_string(), json::Val::Num(n_prompt.saturating_sub(n_cache) as f64));
-                    tim.insert("prompt_ms".to_string(), json::Val::Num(prompt_ms));
-                    tim.insert("prompt_per_second".to_string(), json::Val::Num(pp_tps));
-                    tim.insert("predicted_n".to_string(), json::Val::Num(n_decoded as f64));
-                    tim.insert("predicted_ms".to_string(), json::Val::Num(eval_ms));
-                    tim.insert("predicted_per_second".to_string(), json::Val::Num(tg_tps));
-                    tim.insert("draft_n".to_string(), json::Val::Num(draft_prop as f64));
-                    tim.insert("draft_n_accepted".to_string(), json::Val::Num(draft_acc as f64));
-
-                    m.insert("id".to_string(), json::Val::Num(id as f64));
-                    m.insert("id_task".to_string(), json::Val::Num(live.id_task.load(Ordering::Relaxed) as f64));
-                    m.insert("is_processing".to_string(), json::Val::Bool(live.busy.load(Ordering::Relaxed)));
-                    m.insert("n_ctx".to_string(), json::Val::Num(n_ctx as f64));
-                    m.insert("n_past".to_string(), json::Val::Num(n_past as f64));
-                    m.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
-                    m.insert("prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
-                    m.insert("n_prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
-                    m.insert("n_prompt_tokens_processed".to_string(), json::Val::Num(n_proc as f64));
-                    m.insert("n_prompt_tokens_cache".to_string(), json::Val::Num(n_cache as f64));
-                    m.insert("next_token".to_string(), json::Val::Arr(vec![json::Val::Obj(nt)]));
-                    m.insert("timings".to_string(), json::Val::Obj(tim));
-                    json::Val::Obj(m)
-                })
-                .collect();
-            write_json(&mut writer, 200, "OK", &json::Val::Arr(items));
-        }
-        ("GET", "/metrics") => {
-            let busy = state.kv_pool.lock().unwrap().slots.iter().filter(|s| s.busy).count();
-            let body = format!(
-                "# TYPE llamacpp:prompt_tokens_total counter\n\
-                 llamacpp:prompt_tokens_total {}\n\
-                 # TYPE llamacpp:tokens_predicted_total counter\n\
-                 llamacpp:tokens_predicted_total {}\n\
-                 # TYPE llamacpp:requests_processing gauge\n\
-                 llamacpp:requests_processing {}\n\
-                 # TYPE ferrum_requests_total counter\n\
-                 ferrum_requests_total {}\n",
-                state.total_prompt_tokens.load(Ordering::Relaxed),
-                state.total_gen_tokens.load(Ordering::Relaxed),
-                busy,
-                state.total_requests.load(Ordering::Relaxed),
-            );
-            write_http(&mut writer, 200, "OK", "text/plain; version=0.0.4", body.as_bytes());
-        }
-        ("POST", "/tokenize") => {
-            let Ok(v) = json::parse(&body_str) else {
-                write_http(&mut writer, 400, "Bad Request", "application/json", br#"{"error":"invalid json"}"#);
-                return Ok(());
-            };
-            let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
-            let add_special = v.get("add_special").and_then(|x| x.as_bool()).unwrap_or(false);
-            let ids = state.model.tok.encode(content, add_special);
-            let mut m = BTreeMap::new();
-            m.insert("tokens".to_string(), json::Val::Arr(ids.into_iter().map(|i| json::Val::Num(i as f64)).collect()));
-            write_json(&mut writer, 200, "OK", &json::Val::Obj(m));
-        }
-        ("POST", "/detokenize") => {
-            let Ok(v) = json::parse(&body_str) else {
-                write_http(&mut writer, 400, "Bad Request", "application/json", br#"{"error":"invalid json"}"#);
-                return Ok(());
-            };
-            let ids: Vec<u32> = v
-                .get("tokens")
-                .and_then(|x| x.as_arr())
-                .map(|arr| arr.iter().filter_map(|t| t.as_usize().map(|u| u as u32)).collect())
-                .unwrap_or_default();
-            let mut m = BTreeMap::new();
-            m.insert("content".to_string(), json::Val::Str(state.model.tok.decode(&ids)));
-            write_json(&mut writer, 200, "OK", &json::Val::Obj(m));
-        }
-        ("POST", "/v1/completions") => handle_completion(&mut writer, &state, &body_str, false),
-        ("POST", "/v1/chat/completions") => handle_completion(&mut writer, &state, &body_str, true),
-        _ => {
-            write_http(&mut writer, 404, "Not Found", "application/json", br#"{"error":{"message":"not found"}}"#);
-        }
-    }
-    Ok(())
 }
 
 fn parse_sampling(v: &json::Val, is_muse_glimmer: bool) -> SamplingParams {
@@ -427,6 +754,29 @@ struct GenResult {
     draft_accepted: usize,
     draft_proposed: usize,
     use_rocm_fast: bool,
+    slot_id: usize,
+    slot_n_ctx: usize,
+    n_past_end: usize,
+    mtp_accept_ema: f32,
+    checkpoint_positions: Vec<usize>,
+}
+
+fn build_ferrum_telemetry_json(g: &GenResult) -> json::Val {
+    let mut t = BTreeMap::new();
+    t.insert("slot_id".to_string(), json::Val::Num(g.slot_id as f64));
+    t.insert("slot_n_ctx".to_string(), json::Val::Num(g.slot_n_ctx as f64));
+    t.insert("n_past".to_string(), json::Val::Num(g.n_past_end as f64));
+    t.insert(
+        "free_kv_tokens".to_string(),
+        json::Val::Num(g.slot_n_ctx.saturating_sub(g.n_past_end) as f64),
+    );
+    t.insert("reuse_n".to_string(), json::Val::Num(g.reuse_n as f64));
+    t.insert("mtp_accept_ema".to_string(), json::Val::Num(g.mtp_accept_ema as f64));
+    t.insert(
+        "checkpoint_positions".to_string(),
+        json::Val::Arr(g.checkpoint_positions.iter().map(|&p| json::Val::Num(p as f64)).collect()),
+    );
+    json::Val::Obj(t)
 }
 
 fn calc_pp_tps(prompt_n: usize, reuse_n: usize, prompt_ms: f64) -> f64 {
@@ -471,12 +821,13 @@ fn generate_for_prompt(
     prompt: &str,
     started_in_think: bool,
     params: &SamplingParams,
+    slot_role: SlotRole,
     mut on_delta: Option<&mut dyn FnMut(&str)>,
 ) -> Result<GenResult, String> {
     let task_id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
     state.total_requests.fetch_add(1, Ordering::Relaxed);
 
-    let prompt_ids = state.model.tok.encode(prompt, state.model.tok.add_bos);
+    let prompt_ids = state.encode_prompt_cached(prompt);
     let prompt_n = prompt_ids.len().max(1);
     let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
 
@@ -484,7 +835,7 @@ fn generate_for_prompt(
         let mut pool = state.kv_pool.lock().unwrap();
         state.model.sync_kv_pool_before_acquire(&mut pool);
         let acq = pool
-            .acquire_slot(&prompt_ids)
+            .acquire_slot_with_role(&prompt_ids, slot_role)
             .ok_or_else(|| "all inference slots busy".to_string())?;
         state.model.notify_slot_acquired(acq.0, acq.1);
         acq
@@ -528,7 +879,7 @@ fn generate_for_prompt(
         taken
     };
     let use_rocm_fast = state.model.has_rocm_qwen4();
-    let res = (|| {
+    let mut res = (|| {
         state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
         state.model.rocm_qwen4_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
@@ -737,6 +1088,11 @@ fn generate_for_prompt(
                 draft_accepted,
                 draft_proposed,
                 use_rocm_fast: true,
+                slot_id,
+                slot_n_ctx: slot.n_ctx,
+                n_past_end: slot.n_past,
+                mtp_accept_ema: slot.mtp_accept_ema,
+                checkpoint_positions: slot.checkpoint_positions(),
             });
         }
 
@@ -819,6 +1175,11 @@ fn generate_for_prompt(
                                 draft_accepted,
                                 draft_proposed,
                                 use_rocm_fast: false,
+                                slot_id,
+                                slot_n_ctx: slot.n_ctx,
+                                n_past_end: slot.n_past,
+                                mtp_accept_ema: slot.mtp_accept_ema,
+                                checkpoint_positions: slot.checkpoint_positions(),
                             });
                         }
                         let dp = state.model.tok.decode_token(d_tok);
@@ -851,12 +1212,22 @@ fn generate_for_prompt(
             draft_accepted,
             draft_proposed,
             use_rocm_fast: false,
+            slot_id,
+            slot_n_ctx: slot.n_ctx,
+            n_past_end: slot.n_past,
+            mtp_accept_ema: slot.mtp_accept_ema,
+            checkpoint_positions: slot.checkpoint_positions(),
         })
     })();
 
     // Print timing lines BEFORE `slot release` (matching llama-server ordering) and finalize `SlotLive`.
     let n_past_final = slot.n_past;
-    if let Ok(ref g) = res {
+    let ck_final = slot.checkpoint_positions();
+    let n_ctx_final = slot.n_ctx;
+    if let Ok(ref mut g) = res {
+        g.n_past_end = n_past_final;
+        g.slot_n_ctx = n_ctx_final;
+        g.checkpoint_positions = ck_final;
         state.total_prompt_tokens.fetch_add(g.prompt_n.saturating_sub(g.reuse_n) as u64, Ordering::Relaxed);
         state.total_gen_tokens.fetch_add(g.eval_n as u64, Ordering::Relaxed);
         let p_eval = g.prompt_n.saturating_sub(g.reuse_n);
@@ -1141,18 +1512,15 @@ impl ChatSseSplitter {
     }
 }
 
-fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is_chat: bool) {
-    let Ok(v) = json::parse(body) else {
-        write_http(writer, 400, "Bad Request", "application/json", br#"{"error":{"message":"invalid json"}}"#);
-        return;
-    };
-    let stream = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
-    let include_usage = v
-        .get("stream_options")
-        .and_then(|s| s.get("include_usage"))
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let params = parse_sampling(&v, state.model.cfg.arch.is_muse_glimmer());
+/// Execute a non-streaming OpenAI chat/completion request directly in-process
+/// with zero HTTP/TCP serialization overhead.
+pub fn complete_chat_value(
+    state: &ServerState,
+    v: &json::Val,
+    is_chat: bool,
+) -> Result<json::Val, (u16, String)> {
+    let params = parse_sampling(v, state.model.cfg.arch.is_muse_glimmer());
+    let slot_role = SlotRole::parse(v.get("slot_role").and_then(|x| x.as_str()));
 
     let enable_thinking = v
         .get("chat_template_kwargs")
@@ -1195,91 +1563,8 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
 
     let model_name = primary_alias(&state.model.model_alias);
     let req_id = format!("ferrum-{}", unix_now());
-    if stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-        let _ = writer.write_all(hdr.as_bytes());
-        let _ = writer.flush();
-        let mut sock_clone = writer.try_clone().ok();
-        let mut splitter = ChatSseSplitter::new(started_in_think);
-        let mut cb = |piece: &str| {
-            if let Some(ref mut s) = sock_clone {
-                if is_chat {
-                    splitter.push(piece, |r, c| {
-                        write_sse_delta(s, &req_id, &model_name, true, r, c, None);
-                    });
-                } else {
-                    write_sse_delta(s, &req_id, &model_name, false, None, Some(piece), None);
-                }
-            }
-        };
-        let gen = generate_for_prompt(state, &prompt, started_in_think, &params, Some(&mut cb));
-        let mut fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
-        if is_chat {
-            if let Some(ref mut s) = sock_clone {
-                let tcs = splitter.finish(|r, c| {
-                    write_sse_delta(s, &req_id, &model_name, true, r, c, None);
-                });
-                if !tcs.is_empty() {
-                    let tc_vals: Vec<json::Val> = tcs
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, tc)| {
-                            let mut fn_map = BTreeMap::new();
-                            fn_map.insert("name".to_string(), json::Val::Str(tc.name.clone()));
-                            fn_map.insert("arguments".to_string(), json::Val::Str(tc.arguments.clone()));
-                            let mut obj = BTreeMap::new();
-                            obj.insert("index".to_string(), json::Val::Num(idx as f64));
-                            obj.insert("id".to_string(), json::Val::Str(tc.id.clone()));
-                            obj.insert("type".to_string(), json::Val::Str("function".to_string()));
-                            obj.insert("function".to_string(), json::Val::Obj(fn_map));
-                            json::Val::Obj(obj)
-                        })
-                        .collect();
-                    write_sse_delta(s, &req_id, &model_name, true, None, None, Some(tc_vals));
-                    fr = "tool_calls";
-                }
-            }
-        }
-        let mut choice = BTreeMap::new();
-        choice.insert("index".to_string(), json::Val::Num(0.0));
-        if is_chat {
-            choice.insert("delta".to_string(), json::Val::Obj(BTreeMap::new()));
-        } else {
-            choice.insert("text".to_string(), json::Val::Str(String::new()));
-        }
-        choice.insert("finish_reason".to_string(), json::Val::Str(fr.to_string()));
-        let mut done = BTreeMap::new();
-        done.insert("id".to_string(), json::Val::Str(req_id));
-        done.insert("object".to_string(), json::Val::Str(if is_chat { "chat.completion.chunk" } else { "text_completion" }.to_string()));
-        done.insert("created".to_string(), json::Val::Num(unix_now() as f64));
-        done.insert("model".to_string(), json::Val::Str(model_name));
-        done.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
-        if include_usage {
-            if let Ok(ref g) = gen {
-                let mut usage = BTreeMap::new();
-                usage.insert("prompt_tokens".to_string(), json::Val::Num(g.prompt_n as f64));
-                usage.insert("completion_tokens".to_string(), json::Val::Num(g.eval_n as f64));
-                usage.insert("total_tokens".to_string(), json::Val::Num((g.prompt_n + g.eval_n) as f64));
-                done.insert("usage".to_string(), json::Val::Obj(usage));
-                done.insert("timings".to_string(), build_timings_json(g));
-            }
-        }
-        let _ = writer.write_all(format!("data: {}\n\ndata: [DONE]\n\n", json::Val::Obj(done).to_json()).as_bytes());
-        let _ = writer.flush();
-        return;
-    }
-
-    let gen = match generate_for_prompt(state, &prompt, started_in_think, &params, None) {
-        Ok(g) => g,
-        Err(e) => {
-            let mut em = BTreeMap::new();
-            em.insert("message".to_string(), json::Val::Str(e));
-            let mut root = BTreeMap::new();
-            root.insert("error".to_string(), json::Val::Obj(em));
-            write_json(writer, 503, "Service Unavailable", &json::Val::Obj(root));
-            return;
-        }
-    };
+    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, None)
+        .map_err(|e| (503u16, e))?;
 
     let mut usage = BTreeMap::new();
     usage.insert("prompt_tokens".to_string(), json::Val::Num(gen.prompt_n as f64));
@@ -1287,6 +1572,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     usage.insert("total_tokens".to_string(), json::Val::Num((gen.prompt_n + gen.eval_n) as f64));
 
     let timings_val = build_timings_json(&gen);
+    let telemetry_val = build_ferrum_telemetry_json(&gen);
 
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));
@@ -1320,7 +1606,150 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     root.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
     root.insert("usage".to_string(), json::Val::Obj(usage));
     root.insert("timings".to_string(), timings_val);
-    write_json(writer, 200, "OK", &json::Val::Obj(root));
+    root.insert("ferrum_telemetry".to_string(), telemetry_val);
+    Ok(json::Val::Obj(root))
+}
+
+/// Returns `true` if an SSE stream was sent and the connection must close.
+fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is_chat: bool, keep_alive: bool) -> bool {
+    let Ok(v) = json::parse(body) else {
+        write_http_conn(writer, 400, "Bad Request", "application/json", br#"{"error":{"message":"invalid json"}}"#, keep_alive);
+        return false;
+    };
+    let stream = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+    if !stream {
+        match complete_chat_value(state, &v, is_chat) {
+            Ok(resp) => write_json_conn(writer, 200, "OK", &resp, keep_alive),
+            Err((code, msg)) => {
+                let mut em = BTreeMap::new();
+                em.insert("message".to_string(), json::Val::Str(msg));
+                let mut root = BTreeMap::new();
+                root.insert("error".to_string(), json::Val::Obj(em));
+                write_json_conn(writer, code, "Error", &json::Val::Obj(root), keep_alive);
+            }
+        }
+        return false;
+    }
+
+    let include_usage = v
+        .get("stream_options")
+        .and_then(|s| s.get("include_usage"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let params = parse_sampling(&v, state.model.cfg.arch.is_muse_glimmer());
+    let slot_role = SlotRole::parse(v.get("slot_role").and_then(|x| x.as_str()));
+
+    let enable_thinking = v
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .and_then(|x| x.as_bool());
+    let effort = v
+        .get("reasoning_effort")
+        .or_else(|| v.get("chat_template_kwargs").and_then(|k| k.get("reasoning_effort")))
+        .and_then(|x| x.as_str());
+
+    let tool_choice_none = v
+        .get("tool_choice")
+        .and_then(|x| x.as_str())
+        .map(|s| s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let raw_tools = if tool_choice_none {
+        None
+    } else {
+        v.get("tools").and_then(|x| x.as_arr())
+    };
+    let (prompt, started_in_think) = if is_chat {
+        let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
+        let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
+        format_chat_prompt(
+            &state.model.cfg.arch_str,
+            has_im,
+            has_l3,
+            msgs,
+            raw_tools,
+            enable_thinking,
+            effort,
+            state.model.opts.preserve_thinking,
+        )
+    } else {
+        (v.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string(), false)
+    };
+
+    let model_name = primary_alias(&state.model.model_alias);
+    let req_id = format!("ferrum-{}", unix_now());
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    let _ = writer.write_all(hdr.as_bytes());
+    let _ = writer.flush();
+    let mut sock_clone = writer.try_clone().ok();
+    let mut splitter = ChatSseSplitter::new(started_in_think);
+    let mut cb = |piece: &str| {
+        if let Some(ref mut s) = sock_clone {
+            if is_chat {
+                splitter.push(piece, |r, c| {
+                    write_sse_delta(s, &req_id, &model_name, true, r, c, None);
+                });
+            } else {
+                write_sse_delta(s, &req_id, &model_name, false, None, Some(piece), None);
+            }
+        }
+    };
+    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, Some(&mut cb));
+    let mut fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
+    if is_chat {
+        if let Some(ref mut s) = sock_clone {
+            let tcs = splitter.finish(|r, c| {
+                write_sse_delta(s, &req_id, &model_name, true, r, c, None);
+            });
+            if !tcs.is_empty() {
+                let tc_vals: Vec<json::Val> = tcs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tc)| {
+                        let mut fn_map = BTreeMap::new();
+                        fn_map.insert("name".to_string(), json::Val::Str(tc.name.clone()));
+                        fn_map.insert("arguments".to_string(), json::Val::Str(tc.arguments.clone()));
+                        let mut obj = BTreeMap::new();
+                        obj.insert("index".to_string(), json::Val::Num(idx as f64));
+                        obj.insert("id".to_string(), json::Val::Str(tc.id.clone()));
+                        obj.insert("type".to_string(), json::Val::Str("function".to_string()));
+                        obj.insert("function".to_string(), json::Val::Obj(fn_map));
+                        json::Val::Obj(obj)
+                    })
+                    .collect();
+                write_sse_delta(s, &req_id, &model_name, true, None, None, Some(tc_vals));
+                fr = "tool_calls";
+            }
+        }
+    }
+    let mut choice = BTreeMap::new();
+    choice.insert("index".to_string(), json::Val::Num(0.0));
+    if is_chat {
+        choice.insert("delta".to_string(), json::Val::Obj(BTreeMap::new()));
+    } else {
+        choice.insert("text".to_string(), json::Val::Str(String::new()));
+    }
+    choice.insert("finish_reason".to_string(), json::Val::Str(fr.to_string()));
+    let mut done = BTreeMap::new();
+    done.insert("id".to_string(), json::Val::Str(req_id));
+    done.insert("object".to_string(), json::Val::Str(if is_chat { "chat.completion.chunk" } else { "text_completion" }.to_string()));
+    done.insert("created".to_string(), json::Val::Num(unix_now() as f64));
+    done.insert("model".to_string(), json::Val::Str(model_name));
+    done.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
+    if include_usage {
+        if let Ok(ref g) = gen {
+            let mut usage = BTreeMap::new();
+            usage.insert("prompt_tokens".to_string(), json::Val::Num(g.prompt_n as f64));
+            usage.insert("completion_tokens".to_string(), json::Val::Num(g.eval_n as f64));
+            usage.insert("total_tokens".to_string(), json::Val::Num((g.prompt_n + g.eval_n) as f64));
+            done.insert("usage".to_string(), json::Val::Obj(usage));
+            done.insert("timings".to_string(), build_timings_json(g));
+            done.insert("ferrum_telemetry".to_string(), build_ferrum_telemetry_json(g));
+        }
+    }
+    let _ = writer.write_all(format!("data: {}\n\ndata: [DONE]\n\n", json::Val::Obj(done).to_json()).as_bytes());
+    let _ = writer.flush();
+    true
 }
 
 #[cfg(test)]
@@ -1362,7 +1791,7 @@ mod tests {
 
         let body = r#"{"messages":[{"role":"user","content":"ab"}],"max_tokens":4,"temperature":0,"reasoning_budget":2}"#;
         let resp = http_req(&format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(), body
         ));
         assert!(resp.contains("200 OK") && resp.contains("chat.completion") && resp.contains("\"timings\":"));
@@ -1374,7 +1803,7 @@ mod tests {
 
         let sbody = r#"{"messages":[{"role":"user","content":"ab"}],"max_tokens":3,"temperature":0,"stream":true,"stream_options":{"include_usage":true}}"#;
         let sresp = http_req(&format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             sbody.len(), sbody
         ));
         assert!(sresp.contains("text/event-stream") && sresp.contains("\"usage\":") && sresp.contains("data: [DONE]"));
@@ -1397,7 +1826,80 @@ mod tests {
         assert_eq!(got_c, "Hello ");
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0].name, "ls");
+        assert!(resp.contains("\"ferrum_telemetry\":") && resp.contains("\"slot_id\":"));
 
+        // Verify Keep-Alive reuses a single TCP connection across 3 consecutive requests!
+        {
+            let mut ka = TcpStream::connect(format!("127.0.0.1:{}", srv.port)).unwrap();
+            ka.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            for i in 0..3 {
+                let conn_hdr = if i == 2 { "close" } else { "keep-alive" };
+                let req = format!("GET /health HTTP/1.1\r\nHost: x\r\nConnection: {}\r\n\r\n", conn_hdr);
+                ka.write_all(req.as_bytes()).unwrap();
+                let mut acc = Vec::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    let n = ka.read(&mut buf).unwrap();
+                    if n == 0 { break; }
+                    acc.extend_from_slice(&buf[..n]);
+                    if let Some(he) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if acc.len() >= he + 4 + 15 {
+                            break;
+                        }
+                    }
+                }
+                let txt = String::from_utf8_lossy(&acc);
+                assert!(txt.contains("200 OK") && txt.contains("{\"status\":\"ok\"}"), "ka req {}: {}", i, txt);
+            }
+        }
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn prefix_token_cache_exact_match_and_no_agent_auth() {
+        let p = std::env::temp_dir().join("ferrum_srv_cache_test.gguf");
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 2;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-sec".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(
+            model,
+            Some("fk-0123456789abcdef0123456789abcdef01234567".to_string()),
+            true,
+            None,
+        ));
+
+        let sys_pad = "tool_schema_padding ".repeat(20);
+        let p1 = format!("<|im_start|>system\n{}\n<|im_end|>\n<|im_start|>user\nhello\n<|im_end|>\n", sys_pad);
+        let p2 = format!("<|im_start|>system\n{}\n<|im_end|>\n<|im_start|>user\nworld!\n<|im_end|>\n", sys_pad);
+        let e1 = st.encode_prompt_cached(&p1);
+        let r1 = st.model.tok.encode(&p1, st.model.tok.add_bos);
+        assert_eq!(e1, r1);
+        assert_eq!(st.prefix_cache_hits.load(Ordering::Relaxed), 0);
+        let e2 = st.encode_prompt_cached(&p2);
+        let r2 = st.model.tok.encode(&p2, st.model.tok.add_bos);
+        assert_eq!(e2, r2);
+        assert_eq!(st.prefix_cache_hits.load(Ordering::Relaxed), 1);
+
+        let srv = spawn_ephemeral_server(Arc::clone(&st)).unwrap();
+        let http_req = |raw: &str| -> String {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", srv.port)).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let unauth = http_req("GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(unauth.contains("401 Unauthorized"));
+        let auth_ok = http_req("GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer fk-0123456789abcdef0123456789abcdef01234567\r\nConnection: close\r\n\r\n");
+        assert!(auth_ok.contains("200 OK"));
+        let agent_off = http_req("GET /v1/agent/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer fk-0123456789abcdef0123456789abcdef01234567\r\nConnection: close\r\n\r\n");
+        assert!(agent_off.contains("404 Not Found"));
+        let ui_off = http_req("GET /ui HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(ui_off.contains("404 Not Found"));
         let _ = std::fs::remove_file(&p);
     }
 }

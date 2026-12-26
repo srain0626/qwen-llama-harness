@@ -74,26 +74,29 @@ pub fn expand_tilde(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// Redact bearer tokens, API keys, passwords, X-*-Token headers, and `tvly-*` keys.
+/// Redact bearer tokens, API keys (`fk-*`, `tvly-*`), passwords, and X-*-Token headers.
 pub fn redact_secrets(input: &str) -> String {
     let mut s = input.to_string();
-    // 1. tvly-<token>
-    let mut search_from = 0usize;
-    while let Some(rel) = s[search_from..].find("tvly-") {
-        let pos = search_from + rel;
-        let after = pos + 5;
-        let mut end = after;
-        let bytes = s.as_bytes();
-        while end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
-        {
-            end += 1;
-        }
-        if end - after >= 6 {
-            s.replace_range(pos..end, "tvly-<redacted>");
-            search_from = pos + "tvly-<redacted>".len();
-        } else {
-            search_from = end.max(pos + 5);
+    // 1. Prefixed API tokens (`tvly-<token>`, `fk-<hex>`)
+    for (prefix, min_tail) in [("tvly-", 6usize), ("fk-", 24usize)] {
+        let mut search_from = 0usize;
+        while let Some(rel) = s[search_from..].find(prefix) {
+            let pos = search_from + rel;
+            let after = pos + prefix.len();
+            let mut end = after;
+            let bytes = s.as_bytes();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end - after >= min_tail {
+                let repl = format!("{}<redacted>", prefix);
+                s.replace_range(pos..end, &repl);
+                search_from = pos + repl.len();
+            } else {
+                search_from = end.max(pos + prefix.len());
+            }
         }
     }
     // 2. Bearer <token>
@@ -442,6 +445,79 @@ fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+thread_local! {
+    static LOCAL_HTTP_POOL: std::cell::RefCell<BTreeMap<(String, u16), TcpStream>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "::1"
+}
+
+fn read_http_response_from_stream(stream: &mut TcpStream) -> Result<(HttpResponse, bool), String> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let mut expected_total: Option<usize> = None;
+    let mut hdr_end: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if raw.is_empty() {
+                    return Err("eof_empty".to_string());
+                }
+                break;
+            }
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if hdr_end.is_none() {
+                    if let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = Some(he);
+                        let hdr_s = String::from_utf8_lossy(&raw[..he]);
+                        for ln in hdr_s.lines() {
+                            if let Some((k, v)) = ln.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                if kl == "content-length" {
+                                    if let Ok(cl) = v.trim().parse::<usize>() {
+                                        expected_total = Some(he + 4 + cl);
+                                    }
+                                } else if kl == "transfer-encoding"
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(tot) = expected_total {
+                    if raw.len() >= tot {
+                        raw.truncate(tot);
+                        break;
+                    }
+                } else if is_chunked {
+                    if let Some(he) = hdr_end {
+                        if raw[he + 4..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => break,
+            Err(e) => return Err(format!("read: {}", e)),
+        }
+    }
+    let resp = parse_raw_http_response(&raw)?;
+    let server_closes = resp
+        .headers
+        .get("connection")
+        .map(|v| v.to_ascii_lowercase().contains("close"))
+        .unwrap_or(false);
+    let can_reuse = !server_closes && (expected_total.is_some() || is_chunked);
+    Ok((resp, can_reuse))
+}
+
 pub fn http_request(
     method: &str,
     url: &str,
@@ -453,20 +529,15 @@ pub fn http_request(
     if https {
         return https_request_via_curl(method, url, headers, body, timeout_s);
     }
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {}:{}: {}", host, port, e))?
-        .next()
-        .ok_or_else(|| format!("no address for {}:{}", host, port))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(timeout_s.min(15).max(2)))
-        .map_err(|e| format!("connect {}:{}: {}", host, port, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_s.max(2))));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout_s.min(60).max(2))));
-
+    let want_keepalive = is_loopback_host(&host);
     let body_slice = body.unwrap_or(&[]);
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nUser-Agent: ferrum-agent/0.4\r\n",
-        method, path, host, port
+        "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: {}\r\nUser-Agent: ferrum-agent/0.6\r\n",
+        method,
+        path,
+        host,
+        port,
+        if want_keepalive { "keep-alive" } else { "close" }
     );
     let mut has_cl = false;
     for (k, v) in headers {
@@ -482,53 +553,67 @@ pub fn http_request(
         req.push_str(&format!("Content-Length: {}\r\n", body_slice.len()));
     }
     req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| {
-            if !body_slice.is_empty() {
-                stream.write_all(body_slice)
-            } else {
-                Ok(())
-            }
-        })
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("write {}:{}: {}", host, port, e))?;
 
-    let mut raw = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 8192];
-    let mut expected_total: Option<usize> = None;
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if expected_total.is_none() {
-                    if let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let hdr_s = String::from_utf8_lossy(&raw[..he]);
-                        for ln in hdr_s.lines() {
-                            if let Some((k, v)) = ln.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    if let Ok(cl) = v.trim().parse::<usize>() {
-                                        expected_total = Some(he + 4 + cl);
-                                    }
-                                }
-                            }
-                        }
-                    }
+    let key = (host.to_ascii_lowercase(), port);
+    for attempt in 0..2 {
+        let pooled = if want_keepalive && attempt == 0 {
+            LOCAL_HTTP_POOL.with(|p| p.borrow_mut().remove(&key))
+        } else {
+            None
+        };
+        let reused = pooled.is_some();
+        let mut stream = if let Some(s) = pooled {
+            s
+        } else {
+            let addr = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("resolve {}:{}: {}", host, port, e))?
+                .next()
+                .ok_or_else(|| format!("no address for {}:{}", host, port))?;
+            TcpStream::connect_timeout(&addr, Duration::from_secs(timeout_s.min(15).max(2)))
+                .map_err(|e| format!("connect {}:{}: {}", host, port, e))?
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_s.max(2))));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout_s.min(60).max(2))));
+        let _ = stream.set_nodelay(true);
+
+        let write_res = stream
+            .write_all(req.as_bytes())
+            .and_then(|_| {
+                if !body_slice.is_empty() {
+                    stream.write_all(body_slice)
+                } else {
+                    Ok(())
                 }
-                if let Some(tot) = expected_total {
-                    if raw.len() >= tot {
-                        raw.truncate(tot);
-                        break;
-                    }
-                }
+            })
+            .and_then(|_| stream.flush());
+        if let Err(e) = write_res {
+            if reused {
+                continue;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => break,
+            return Err(format!("write {}:{}: {}", host, port, e));
+        }
+
+        match read_http_response_from_stream(&mut stream) {
+            Ok((resp, can_reuse)) => {
+                if want_keepalive && can_reuse {
+                    LOCAL_HTTP_POOL.with(|p| {
+                        let mut m = p.borrow_mut();
+                        if m.len() >= 8 {
+                            m.clear();
+                        }
+                        m.insert(key, stream);
+                    });
+                }
+                return Ok(resp);
+            }
+            Err(e) if reused && (e == "eof_empty" || e.contains("ConnectionReset") || e.contains("reset")) => {
+                continue;
+            }
             Err(e) => return Err(format!("read {}:{}: {}", host, port, e)),
         }
     }
-    parse_raw_http_response(&raw)
+    Err(format!("http request failed for {}:{}", host, port))
 }
 
 fn parse_raw_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
