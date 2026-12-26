@@ -1190,7 +1190,6 @@ mod win_pdh {
         };
 
         let self_pid = std::process::id();
-        let mut other_sum = 0.0f64;
         let mut self_sum = 0.0f64;
         if ok_p {
             for (name, val) in read_arr(h_proc) {
@@ -1203,8 +1202,6 @@ mod win_pdh {
                     .and_then(|s| s.parse::<u32>().ok());
                 if pid == Some(self_pid) {
                     self_sum += val;
-                } else if pid.is_some() {
-                    other_sum += val;
                 }
             }
         }
@@ -1218,9 +1215,13 @@ mod win_pdh {
         };
         unsafe { let _ = fcl(q); }
 
-        let other_u64 = other_sum.max(0.0) as u64;
-        let adap_ext_u64 = (adap_max - self_sum).max(0.0) as u64;
-        other_u64.max(adap_ext_u64)
+        // Use adapter-level Dedicated Usage minus our own PID: `\GPU Process Memory(*)`
+        // severely double-counts `dwm.exe` shared compositor surfaces on Windows WDDM.
+        if ok_a && adap_max > 0.0 {
+            (adap_max - self_sum).max(0.0) as u64
+        } else {
+            0
+        }
     }
 
     impl Drop for PdhCollector {
