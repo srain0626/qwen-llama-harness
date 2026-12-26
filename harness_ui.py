@@ -28,6 +28,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -1589,13 +1590,22 @@ class LlamaTelemetry:
                         if tim_tg > 0:
                             raw_tg_sum += tim_tg
                             has_tg_delta = True
-                        elif ps and dt and dt > 0.05 and ps.get("task") == sv_item["task"]:
+                        elif (
+                            ps and dt and dt > 0.08
+                            and ps.get("task") == sv_item["task"]
+                            and int(ps.get("decoded") or 0) > 0
+                        ):
+                            # Pure decode-to-decode poll window (no prefill time mixed into `dt`!).
                             d_dec = sv_item["decoded"] - int(ps.get("decoded") or 0)
                             if d_dec > 0:
                                 raw_tg_sum += d_dec / dt
                                 has_tg_delta = True
-                        elif dec >= 2 and dt and dt >= 0.2:
-                            raw_tg_sum += dec / dt
+                        elif dec >= 6 and dt and dt >= 0.2:
+                            # Prefill->decode transition tick: subtract reported prompt_ms when available
+                            # so prefill duration inside `dt` does not create bogus 15..20 t/s dips!
+                            p_s = float(sl_tim.get("prompt_ms") or 0.0) / 1000.0
+                            eff_dt = max(0.12, dt - min(dt * 0.85, p_s)) if p_s > 0.0 else dt
+                            raw_tg_sum += dec / eff_dt
                             has_tg_delta = True
                         if tim_pp > 0 and self._seen_slot_pp_tasks.get(sid) != tid_int:
                             self._seen_slot_pp_tasks[sid] = tid_int
@@ -1658,19 +1668,30 @@ class LlamaTelemetry:
             else:
                 self.task_since = None
 
+            dt_clamped = max(0.1, min(3.0, float(dt or 1.0)))
+            ema_alpha = 1.0 - math.exp(-dt_clamped / 1.25)
+            last_busy_at = float(getattr(self, "_last_busy_at", 0.0) or 0.0)
+            tg_seed = getattr(self, "_tg_ema_seed", None)
             if any_proc:
+                self._last_busy_at = now
                 if has_tg_delta:
-                    self.tg_inst = raw_tg_sum if self.tg_inst is None else (0.55 * raw_tg_sum + 0.45 * self.tg_inst)
+                    base_tg = self.tg_inst if self.tg_inst is not None else (
+                        tg_seed if (tg_seed is not None and (now - last_busy_at) <= 4.0) else None
+                    )
+                    self.tg_inst = raw_tg_sum if base_tg is None else (ema_alpha * raw_tg_sum + (1.0 - ema_alpha) * base_tg)
+                    self._tg_ema_seed = self.tg_inst
                 elif cur and cur["decoded"] == 0:
                     self.tg_inst = None
                 if has_pp_delta:
-                    self.pp_inst = raw_pp_sum if self.pp_inst is None else (0.55 * raw_pp_sum + 0.45 * self.pp_inst)
+                    self.pp_inst = raw_pp_sum if self.pp_inst is None else (ema_alpha * raw_pp_sum + (1.0 - ema_alpha) * self.pp_inst)
                     self.pp_max = max(self.pp_max, self.pp_inst)
                 elif cur and cur["decoded"] > 0:
                     self.pp_inst = None
             else:
                 self.tg_inst = None
                 self.pp_inst = None
+                if (now - last_busy_at) > 4.0:
+                    self._tg_ema_seed = None
 
             self.cur = cur
             self.prev_slot = cur
@@ -1695,10 +1716,13 @@ class LlamaTelemetry:
             self.ctx_used = ((cur["prompt"] + cur["decoded"]) if cur else 0)
             self.ctx_pct = round(min(100.0, self.ctx_used * 100.0 / self.n_ctx), 1) if (self.n_ctx and self.n_ctx > 0) else 0.0
 
-            # Push ring buffers (draining sub-interval completed tasks so short calls appear on graphs)
+            # Push ring buffers (draining sub-interval completed tasks so short calls appear on graphs,
+            # and holding active `tg_last` across brief <=2.5s inter-step tool executions so the chart
+            # does not sawtooth 75 -> 0 -> 75 on every read_file/grep call!)
             done_tasks = list(self.log.new_completed) + synth_done
             self.log.new_completed.clear()
             if done_tasks:
+                self._last_busy_at = now
                 for rec in done_tasks:
                     ev_t = rec.get("ev_tps")
                     pp_t = rec.get("pp_tps")
@@ -1706,6 +1730,7 @@ class LlamaTelemetry:
                         ev_f = round(float(ev_t), 2)
                         self.hist_tg.append(ev_f)
                         self.tg_last = ev_f
+                        self._tg_ema_seed = ev_f
                         self.tg_max = max(self.tg_max, ev_f)
                     if pp_t is not None and float(pp_t) > 0:
                         pp_f = round(float(pp_t), 1)
@@ -1713,7 +1738,16 @@ class LlamaTelemetry:
                         self.pp_last = pp_f
                         self.pp_max = max(self.pp_max, pp_f)
             else:
-                self.hist_tg.append(round(tg_show, 2) if tg_show is not None else 0.0)
+                in_brief_tool_gap = (
+                    tg_show is None
+                    and self.tg_last is not None
+                    and self.tg_last > 0
+                    and agent_ctx_tokens > 0
+                    and (now - float(getattr(self, "_last_busy_at", 0.0) or 0.0)) <= 2.5
+                )
+                self.hist_tg.append(
+                    round(tg_show, 2) if tg_show is not None else (round(self.tg_last, 2) if in_brief_tool_gap else 0.0)
+                )
                 if self.pp_show is not None and self.pp_show > 0:
                     self.hist_pp.append(round(float(self.pp_show), 1))
                 elif just_finished_pp > 0:
@@ -2198,7 +2232,8 @@ class HarnessController:
                 fb = str(b_cfg.get("ferrum_backend") or "auto").strip().lower()
                 if fb not in ("auto", "cuda", "rocm", "vulkan", "cpu"):
                     fb = "auto"
-                args.extend(["--backend", fb, "--vram-reserve-mb", "128"])
+                vram_res = "384" if IS_WIN else "128"
+                args.extend(["--backend", fb, "--vram-reserve-mb", vram_res])
                 if spec_mode == "ngram":
                     args.extend(["--spec-type", "ngram", "--spec-draft-n-max", "4"])
                 elif spec_mode in ("draft-dflash", "draft-dflash2"):

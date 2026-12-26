@@ -3061,6 +3061,63 @@ class PublicHarnessTests(unittest.TestCase):
         self.assertEqual(captured_payload["top_k"], 64)
         self.assertEqual(captured_payload["chat_template_kwargs"]["reasoning_effort"], "medium")
 
+    def test_qwen4_ferrum_kv_invariant_wire_anchoring_and_smooth_telemetry(self):
+        import harness_ui
+
+        # 1. Qwen4 on ferrum locks `wire_level` from turn 0 so `<|im_start|>system` Reasoning effort
+        #    never mutates mid-trajectory, while still scaling per-step `reasoning_budget`!
+        q4_caps = harness.normalize_backend_capabilities("ferrum", model_hint="qwen4-35b")
+        self.assertTrue(q4_caps["is_qwen4_effort"])
+        self.assertTrue(q4_caps["kv_prefix_mutates_on_effort_change"])
+        self.assertTrue(q4_caps["supports_per_request_thinking_budget"])
+        tr = harness.ThinkRouter(self.cfg, "auto", backend_caps=q4_caps)
+        lv1, _ = tr.decide(step=1, tier="fix", adversarial=False, task="Fix multi-slot race in server.rs")
+        w1, _ = tr.effective_wire_level(lv1, est_prompt_tokens=500)
+        lv2, _ = tr.decide(
+            step=2, tier="fix", adversarial=False, task="Fix multi-slot race in server.rs",
+            success_streak=2, last_tools=["read_file"],
+        )
+        w2, p2 = tr.effective_wire_level(lv2, est_prompt_tokens=900)
+        self.assertEqual(lv2, "low")
+        self.assertEqual(w2, w1)
+        self.assertEqual(p2, "concise")
+
+        # 2. Telemetry prefill->decode transition subtraction & brief inter-step tool gap holdover
+        tel = harness_ui.LlamaTelemetry(dict(self.cfg), probe_network=False)
+
+        class _StubClient:
+            def __init__(self):
+                self.slots_resp = []
+            def get_json(self, path, timeout=1.0):
+                if path == "/slots":
+                    return self.slots_resp
+                return {"default_generation_settings": {"n_ctx": 65536}, "total_slots": 2}
+            def close(self):
+                pass
+
+        stub = _StubClient()
+        tel.client = stub
+        # Tick 1: prefill took 800ms of a 1.0s interval and decoded 16 tokens in the remaining 200ms (~80 t/s)
+        stub.slots_resp = [{
+            "id": 0, "id_task": 10, "is_processing": True, "n_ctx": 65536,
+            "n_prompt_tokens": 2000, "n_prompt_tokens_cache": 1800, "n_prompt_tokens_processed": 2000,
+            "next_token": [{"n_decoded": 16, "n_remain": 100}],
+            "timings": {"prompt_ms": 800.0},
+        }]
+        tel.prev_t = time.monotonic() - 1.0
+        s1 = tel.poll(force=True, agent_ctx_tokens=2000)
+        self.assertGreater(s1["tg_show"], 60.0)  # Must reflect ~80 t/s, NOT 16/1.0 = 16 t/s!
+
+        # Tick 2: 400ms later, slot briefly idle during a fast `read_file` tool execution while agent_ctx_tokens > 0
+        stub.slots_resp = [{
+            "id": 0, "id_task": 10, "is_processing": False, "n_ctx": 65536,
+            "n_prompt_tokens": 2000, "n_prompt_tokens_cache": 1800, "n_prompt_tokens_processed": 2000,
+            "next_token": [{"n_decoded": 48, "n_remain": 0}],
+            "timings": {},
+        }]
+        s2 = tel.poll(force=True, agent_ctx_tokens=2048)
+        self.assertGreater(tel.hist_tg[-1], 60.0)  # No 0.0 t/s sawtooth drop during brief tool execution!
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

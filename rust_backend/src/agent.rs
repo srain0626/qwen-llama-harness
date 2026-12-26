@@ -178,10 +178,12 @@ impl ThinkLevel {
         }
     }
     pub fn preset(self) -> (bool, usize, usize) {
+        // Note: `reasoning_budget` already caps `<think>` length on `Low`/`Med`, so keeping
+        // `max_tokens >= 8192` prevents `write_file`/`edit_file` tool-argument truncation retries!
         match self {
-            Self::Off => (false, 0, 4096),
-            Self::Low => (true, 1024, 4096),
-            Self::Med => (true, 3072, 6144),
+            Self::Off => (false, 0, 8192),
+            Self::Low => (true, 1024, 8192),
+            Self::Med => (true, 3072, 8192),
             Self::High => (true, 8192, 12288),
             Self::XHigh => (true, 16384, 16384),
         }
@@ -207,7 +209,7 @@ impl ThinkRouter {
         if mode != "auto" && ThinkLevel::parse(&mode).is_none() {
             mode = "auto".to_string();
         }
-        let mut floor = ThinkLevel::Off;
+        let mut floor = if mode == "auto" { ThinkLevel::Low } else { ThinkLevel::Off };
         let mut ceiling = ThinkLevel::XHigh;
         let mut total_budget = 0usize;
 
@@ -483,6 +485,14 @@ pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) ->
         }
     }
 
+    let model_low = model.to_ascii_lowercase();
+    if model_low.contains("qwen4") || model_low.contains("qwen3.5") {
+        // Qwen4 / Qwen3.5 chat templates write `Reasoning effort is set to <effort>.` inside
+        // `<|im_start|>system`, so changing `reasoning_effort` mid-trajectory invalidates 100%
+        // of the KV & recurrent prefix cache even on `ferrum`! Keeping `kv_prefix_mutates_on_effort = true`
+        // pins `wire_level` while `ferrum` dynamically scales per-step thinking via `reasoning_budget`.
+        kv_prefix_mutates_on_effort = true;
+    }
     if is_muse_glimmer_id(&model) {
         supports_reasoning_effort = true;
         kv_prefix_mutates_on_effort = true;

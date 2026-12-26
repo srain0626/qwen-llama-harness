@@ -256,6 +256,8 @@ pub struct SlotCheckpoint {
 pub struct Slot {
     pub id: usize,
     pub busy: bool,
+    pub last_used_seq: u64,
+    pub mtp_accept_ema: f32,
     pub n_ctx: usize,
     pub tokens: Vec<u32>,
     pub n_past: usize,
@@ -337,6 +339,8 @@ impl Slot {
         Self {
             id,
             busy: false,
+            last_used_seq: 0,
+            mtp_accept_ema: 0.60,
             n_ctx,
             tokens: Vec::new(),
             n_past: 0,
@@ -384,10 +388,26 @@ impl Slot {
             last_h_nextn,
             layers,
         });
-        // Keep up to 8 checkpoints, always preserving checkpoints[0] (initial system+tools+task anchor)
-        // so prefix rewinds never fall back to pos=0 across multi-step tool/gate turns.
-        while self.checkpoints.len() > 8 {
-            self.checkpoints.remove(1);
+        // Keep up to 16 stratified checkpoints: always preserve checkpoints[0] (system+tools+task
+        // anchor) AND the 4 most recent turn boundaries, evicting whichever interior checkpoint leaves
+        // the smallest positional gap (`pos[i+1] - pos[i-1]`) so observation masking mid-trajectory
+        // never hits a 10K-token checkpoint desert.
+        while self.checkpoints.len() > 16 {
+            let len = self.checkpoints.len();
+            let tail_protect = 4usize;
+            let end_cand = len.saturating_sub(tail_protect).max(2);
+            let mut best_rm = 1usize;
+            let mut best_span = usize::MAX;
+            for i in 1..end_cand {
+                let prev_p = self.checkpoints[i - 1].pos;
+                let next_p = self.checkpoints[(i + 1).min(len - 1)].pos;
+                let span = next_p.saturating_sub(prev_p);
+                if span < best_span {
+                    best_span = span;
+                    best_rm = i;
+                }
+            }
+            self.checkpoints.remove(best_rm);
         }
     }
 
@@ -417,6 +437,7 @@ impl Slot {
         self.id_task = 0;
         self.n_prompt_tokens = 0;
         self.n_prompt_tokens_cache = 0;
+        self.mtp_accept_ema = 0.60;
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();
         self.checkpoints.clear();
@@ -432,6 +453,7 @@ pub struct KvPool {
     pub slots: Vec<Slot>,
     pub unified: bool,
     pub total_ctx: usize,
+    pub clock: u64,
 }
 
 impl KvPool {
@@ -479,13 +501,16 @@ impl KvPool {
         for i in 0..ns {
             slots.push(Slot::new_with_specs(i, slot_ctx, kv_dim, ctk, ctv, specs, has_recurrent));
         }
-        Self { slots, unified, total_ctx }
+        Self { slots, unified, total_ctx, clock: 0 }
     }
 
-    /// Select the best idle slot using longest-common-prefix (LCP) similarity.
+    /// Select the best idle slot using cache-preserving longest-common-prefix (LCP) similarity.
+    /// Never overwrites a large hot slot (`n_past >= 128`) for a trivial 0..31-token BOS/header
+    /// match (`critic_review`, subagent, or unrelated chat) when an empty/smaller idle slot exists.
     /// Returns `(slot_id, reuse_len, lcp_similarity)`.
     pub fn acquire_slot(&mut self, prompt: &[u32]) -> Option<(usize, usize, f32)> {
-        let mut best: Option<(usize, usize, f32, Option<usize>)> = None;
+        // (slot_id, effective, sig_effective, slot_n_past, last_used_seq, sim, ckpt_idx)
+        let mut best: Option<(usize, usize, usize, usize, u64, f32, Option<usize>)> = None;
         for s in &self.slots {
             if s.busy {
                 continue;
@@ -531,6 +556,13 @@ impl KvPool {
             } else {
                 (usable_lcp, None)
             };
+            // Trivial <32-token BOS/system-tag overlap on a slot already caching >=128 tokens
+            // must not trample that hot cache when a smaller/empty idle slot is available!
+            let sig_eff = if effective < 32 && s.n_past >= 128 && prompt.len() >= 64 {
+                0
+            } else {
+                effective
+            };
             let sim = if prompt.is_empty() {
                 0.0
             } else {
@@ -538,15 +570,38 @@ impl KvPool {
             };
             let take = match best {
                 None => true,
-                Some((_, b_eff, _, _)) => effective > b_eff,
+                Some((_, b_eff, b_sig, b_past, b_seq, _, _)) => {
+                    if sig_eff != b_sig {
+                        sig_eff > b_sig
+                    } else if s.n_past != b_past {
+                        // Equal (or zero!) significant prefix reuse: prefer the empty / smallest
+                        // slot so `critic_review` / subagents NEVER wipe a 15K-token agent slot!
+                        s.n_past < b_past
+                    } else if effective != b_eff {
+                        effective > b_eff
+                    } else {
+                        s.last_used_seq < b_seq
+                    }
+                }
             };
             if take {
-                best = Some((s.id, effective, sim, ckpt_idx));
+                best = Some((s.id, effective, sig_eff, s.n_past, s.last_used_seq, sim, ckpt_idx));
             }
         }
-        let (sid, reuse, sim, ckpt_idx) = best?;
+        let (sid, mut reuse, sig_eff, s_past, _, mut sim, mut ckpt_idx) = best?;
+        // If we chose a slot where `sig_eff == 0` on a hot slot only because NO smaller slot
+        // existed, still keep any valid exact non-recurrent prefix (`reuse`), otherwise reset cleanly.
+        let _ = (sig_eff, s_past);
+        self.clock = self.clock.wrapping_add(1);
+        let now_seq = self.clock;
         let slot = &mut self.slots[sid];
         slot.busy = true;
+        slot.last_used_seq = now_seq;
+        if slot.has_recurrent && reuse > 0 && ckpt_idx.is_none() && reuse != slot.n_past {
+            reuse = 0;
+            sim = 0.0;
+            ckpt_idx = None;
+        }
         if let Some(ci) = ckpt_idx {
             slot.restore_checkpoint(ci);
         } else if reuse == 0 {
@@ -601,8 +656,11 @@ impl KvPool {
 
     #[allow(dead_code)]
     pub fn release_slot(&mut self, slot_id: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        let now_seq = self.clock;
         if let Some(s) = self.slots.get_mut(slot_id) {
             s.busy = false;
+            s.last_used_seq = now_seq;
         }
     }
 }
@@ -688,5 +746,37 @@ mod tests {
         assert!((sim2 - 0.8).abs() < 1e-4);
         assert_eq!(pool.slots[sid2].n_past, 4);
         assert_eq!(pool.slots[sid2].layers[0].ssm_state[0], 1.5);
+    }
+
+    #[test]
+    fn zero_or_trivial_lcp_preserves_hot_agent_slot_on_multi_slot_pool() {
+        let mut pool = KvPool::new(2, 4096, true, 1, 16, KvQuant::F16, KvQuant::F16, 0, 0, 0, false);
+        // Slot 0 caches a long 1,000-token agent trajectory starting with BOS/system header [1, 2, 3, 4].
+        let mut agent_toks: Vec<u32> = vec![1, 2, 3, 4];
+        agent_toks.extend(100..1096);
+        let (s0, _, _) = pool.acquire_slot(&agent_toks).unwrap();
+        assert_eq!(s0, 0);
+        pool.slots[0].tokens = agent_toks.clone();
+        pool.slots[0].n_past = agent_toks.len();
+        pool.release_slot(0);
+
+        // Critic / subagent request shares only 4 BOS/header tokens [1, 2, 3, 4] then diverges for 200 tokens.
+        // It MUST take empty Slot 1 instead of wiping Slot 0's 1,000-token hot cache!
+        let mut critic_toks: Vec<u32> = vec![1, 2, 3, 4];
+        critic_toks.extend(5000..5200);
+        let (sc, rc, _) = pool.acquire_slot(&critic_toks).unwrap();
+        assert_eq!(sc, 1);
+        assert_eq!(rc, 0);
+        assert_eq!(pool.slots[0].n_past, agent_toks.len());
+        pool.slots[1].tokens = critic_toks;
+        pool.slots[1].n_past = 204;
+        pool.release_slot(1);
+
+        // Next agent turn resumes on Slot 0 with 999-token instant KV cache hit!
+        let mut agent_next = agent_toks.clone();
+        agent_next.extend_from_slice(&[9001, 9002]);
+        let (sa, ra, _) = pool.acquire_slot(&agent_next).unwrap();
+        assert_eq!(sa, 0);
+        assert_eq!(ra, agent_toks.len());
     }
 }

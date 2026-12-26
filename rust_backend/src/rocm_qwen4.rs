@@ -16,7 +16,8 @@
 //! - Optional `FERRUM_PROFILE=1` stage timer via `hipEventElapsedTime`
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::kv_cache::KvQuant;
@@ -2359,25 +2360,46 @@ extern "C" __global__ void argmax_stage2_k(
     const float* __restrict__ part_v,
     const uint32_t* __restrict__ part_i,
     uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_margin,
     int n_blocks, int b_cnt
 ) {
     int b = blockIdx.x;
     if (b >= b_cnt) return;
     int lane = threadIdx.x;
     float bv = -1e30f;
+    float sv = -1e30f;
     uint32_t bi = 0;
     for (int i = lane; i < n_blocks; i += 32) {
         float v = part_v[(size_t)b * n_blocks + i];
         uint32_t idx = part_i[(size_t)b * n_blocks + i];
-        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+        if (v > bv || (v == bv && idx < bi)) {
+            sv = bv;
+            bv = v;
+            bi = idx;
+        } else if (v > sv) {
+            sv = v;
+        }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov = FERRUM_SHFL_XOR(bv, off);
+        float osv = FERRUM_SHFL_XOR(sv, off);
         uint32_t oi = FERRUM_SHFL_XOR(bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        if (ov > bv || (ov == bv && oi < bi)) {
+            sv = (bv > osv) ? bv : osv;
+            bv = ov;
+            bi = oi;
+        } else {
+            float cand = (ov > osv) ? ov : osv;
+            if (cand > sv) sv = cand;
+        }
     }
-    if (lane == 0) out_ids[b] = bi;
+    if (lane == 0) {
+        out_ids[b] = bi;
+        if (out_margin != nullptr) {
+            out_margin[b] = bv - sv;
+        }
+    }
 }
 
 // ---- Two-Stage On-GPU Exact Top-K (K <= 64 -> transfers 480 B instead of 3 MB logits!) ----
@@ -2605,9 +2627,10 @@ unsafe impl Sync for LayerKvGpu {}
 
 struct GpuSlot {
     layers: Vec<LayerKvGpu>,
-    h_trunk_ptr: *mut core::ffi::c_void, // [n_embd * hc] latest trunk residual for MTP
-    pt_host: *mut core::ffi::c_void,     // [max_pages_per_slot] i32 pinned host staging
-    pt_dev: *mut core::ffi::c_void,      // [max_pages_per_slot] i32 in VRAM
+    h_trunk_ptr: *mut core::ffi::c_void,  // [n_embd * hc] latest trunk residual for MTP
+    h_verify_ptr: *mut core::ffi::c_void, // [MAX_LOGIT_B * n_embd * hc] per-slot MTP verify backup (prevents multi-slot clobber!)
+    pt_host: *mut core::ffi::c_void,      // [max_pages_per_slot] i32 pinned host staging
+    pt_dev: *mut core::ffi::c_void,       // [max_pages_per_slot] i32 in VRAM
 }
 
 unsafe impl Send for GpuSlot {}
@@ -2950,10 +2973,22 @@ pub struct RocmQwen4Plan {
     slot_ctx: usize,
     hc_dim: usize,
     mtp_p_min: f32,
+    mtp_d2_margin: f32,
+    decode_waiters: AtomicUsize,
     pub vram_used_bytes: u64,
     pub mapped_used_bytes: u64,
     prof: Mutex<StageProfiler>,
     mu: Mutex<()>,
+}
+
+pub struct DecodeStepGuard<'a> {
+    plan: &'a RocmQwen4Plan,
+    _guard: MutexGuard<'a, ()>,
+}
+
+pub struct PrefillChunkGuard<'a> {
+    plan: &'a RocmQwen4Plan,
+    _guard: MutexGuard<'a, ()>,
 }
 
 unsafe impl Send for RocmQwen4Plan {}
@@ -3183,16 +3218,20 @@ impl RocmQwen4Plan {
             }
             shared_snap_total = shared_snap_total.max(snap_total);
             let h_trunk_ptr = rocm.raw_alloc_dev(hc_dim * 4)?;
+            let h_verify_bytes = MAX_LOGIT_B * hc_dim * 4;
+            let h_verify_ptr = rocm.raw_alloc_dev(h_verify_bytes)?;
             let (pt_host, _) = rocm.raw_alloc_mapped(pt_bytes)?;
             let pt_dev = rocm.raw_alloc_dev(pt_bytes)?;
             unsafe {
                 std::ptr::write_bytes(pt_host as *mut u8, 0, pt_bytes);
                 let _ = rocm.raw_memset_async(pt_dev, 0, pt_bytes);
+                let _ = rocm.raw_memset_async(h_verify_ptr, 0, h_verify_bytes);
             }
-            state_bytes_total += (hc_dim * 4 + pt_bytes) as u64;
+            state_bytes_total += (hc_dim * 4 + h_verify_bytes + pt_bytes) as u64;
             slots.push(GpuSlot {
                 layers: layers_gpu,
                 h_trunk_ptr,
+                h_verify_ptr,
                 pt_host,
                 pt_dev,
             });
@@ -3388,8 +3427,8 @@ impl RocmQwen4Plan {
             let ti: &TensorInfo = &gguf.tensors[&name];
             let raw = gguf.tensor_bytes(ti);
             let is_exps = name.contains("_exps");
-            // Prefer keeping critical tiers 0..2 + trunk MoE layers (>= n_cpu_moe) in VRAM!
-            let prefer_vram = tier <= 2 || (tier == 3 && lidx >= n_cpu_moe);
+            // Prefer keeping critical tiers 0..3 (including `blk.40` MTP dense & MoE!) + trunk MoE layers (>= n_cpu_moe) in VRAM!
+            let prefer_vram = tier <= 3 || (tier == 4 && lidx >= n_cpu_moe);
             // Convert small 1D F16/BF16 tensors or 2D conv1d weights directly to F32 on GPU.
             let conv_or_1d = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
                 || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
@@ -3428,6 +3467,11 @@ impl RocmQwen4Plan {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(0.0);
+        let mtp_d2_margin = std::env::var("FERRUM_MTP_D2_MARGIN")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.45);
         eprintln!(
             "ferrum-{}-qwen4: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
             rocm.backend_tag(),
@@ -3447,7 +3491,8 @@ impl RocmQwen4Plan {
             snap_bufs, snap_prefill_host,
             prefill_snap: Mutex::new(None),
             snap_total_bytes: shared_snap_total, sc, ev_a, ev_b, kv_is_q8,
-            slot_ctx, hc_dim, mtp_p_min,
+            slot_ctx, hc_dim, mtp_p_min, mtp_d2_margin,
+            decode_waiters: AtomicUsize::new(0),
             vram_used_bytes, mapped_used_bytes,
             prof: Mutex::new(StageProfiler::new()),
             mu: Mutex::new(()),
@@ -3461,6 +3506,40 @@ impl RocmQwen4Plan {
             plan.reset_slot_state(rocm, 0);
         }
         Ok(plan)
+    }
+
+    #[inline]
+    pub fn mtp_d2_margin(&self) -> f32 {
+        self.mtp_d2_margin
+    }
+
+    pub fn lock_decode_step(&self) -> DecodeStepGuard<'_> {
+        struct WaiterDrop<'a>(&'a AtomicUsize);
+        impl Drop for WaiterDrop<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.decode_waiters.fetch_add(1, Ordering::AcqRel);
+        let wd = WaiterDrop(&self.decode_waiters);
+        let g = self.mu.lock().unwrap();
+        drop(wd);
+        DecodeStepGuard { plan: self, _guard: g }
+    }
+
+    pub fn lock_prefill_chunk(&self) -> PrefillChunkGuard<'_> {
+        let g = self.mu.lock().unwrap();
+        PrefillChunkGuard { plan: self, _guard: g }
+    }
+
+    /// Yield briefly between 64-token prefill chunks when another slot is waiting to run a ~14ms decode step.
+    pub fn yield_to_decode_waiters(&self) {
+        if self.decode_waiters.load(Ordering::Acquire) > 0 {
+            std::thread::yield_now();
+            if self.decode_waiters.load(Ordering::Acquire) > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+        }
     }
 
     pub fn take_evicted_caps(&self) -> Vec<(usize, usize)> {
@@ -3549,11 +3628,16 @@ impl RocmQwen4Plan {
         let _ = rocm.raw_stream_sync();
     }
 
+    #[allow(dead_code)]
     pub fn restore_gpu_snap(&self, rocm: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
+        let _g = self.mu.lock().unwrap();
+        self.restore_gpu_snap_unlocked(rocm, sid, snap_idx);
+    }
+
+    fn restore_gpu_snap_unlocked(&self, rocm: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
         let Some(sl) = self.slots.get(sid) else { return };
         if snap_idx >= 2 || self.snap_total_bytes == 0 { return; }
         let snap = self.snap_bufs[snap_idx];
-        let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         unsafe {
             for l in &sl.layers {
@@ -3570,12 +3654,22 @@ impl RocmQwen4Plan {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_last_h_from_batch(&self, rocm: &dyn StreamGpuDevice, sid: usize, batch_idx: usize) {
-        let Some(sl) = self.slots.get(sid) else { return };
         let _g = self.mu.lock().unwrap();
+        self.set_last_h_from_batch_unlocked(rocm, sid, batch_idx);
+    }
+
+    fn set_last_h_from_batch_unlocked(&self, rocm: &dyn StreamGpuDevice, sid: usize, batch_idx: usize) {
+        let Some(sl) = self.slots.get(sid) else { return };
         rocm.set_device_active();
         unsafe {
-            let src = (self.sc.h_batch_dev as *const u8).add(batch_idx * self.hc_dim * 4) as *const _;
+            let base = if batch_idx < MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
+                sl.h_verify_ptr as *const u8
+            } else {
+                self.sc.h_batch_dev as *const u8
+            };
+            let src = base.add(batch_idx * self.hc_dim * 4) as *const _;
             let _ = rocm.raw_d2d_async(sl.h_trunk_ptr, src, self.hc_dim * 4);
         }
     }
@@ -4562,10 +4656,51 @@ impl RocmQwen4Plan {
             let mut pv = self.sc.argmax_pv;
             let mut pi = self.sc.argmax_pi;
             let mut oi = out_dev;
+            let mut om: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut nbi = n_blk as i32;
             let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 5] = [
-                &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _, &mut oi as *mut _ as *mut _,
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                &mut oi as *mut _ as *mut _, &mut om as *mut _ as *mut _,
+                &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.argmax_stage2, b_cnt as u32, 1, 1, 32, 1, 1, 0, &mut ps);
+        }
+    }
+
+    unsafe fn launch_argmax_with_margin(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        vocab: usize,
+        b_cnt: usize,
+        out_dev: *mut core::ffi::c_void,
+        margin_dev: *mut core::ffi::c_void,
+    ) {
+        let n_blk = ((vocab as u32) + 255) / 256;
+        let n_blk = n_blk.min(256).max(1);
+        {
+            let mut lp = self.sc.logits;
+            let mut pv = self.sc.argmax_pv;
+            let mut pi = self.sc.argmax_pi;
+            let mut vi = vocab as i32;
+            let mut nbi = n_blk as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut lp as *mut _ as *mut _, &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                &mut vi as *mut _ as *mut _, &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.argmax_stage1, n_blk, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+        }
+        {
+            let mut pv = self.sc.argmax_pv;
+            let mut pi = self.sc.argmax_pi;
+            let mut oi = out_dev;
+            let mut om = margin_dev;
+            let mut nbi = n_blk as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                &mut oi as *mut _ as *mut _, &mut om as *mut _ as *mut _,
                 &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.argmax_stage2, b_cnt as u32, 1, 1, 32, 1, 1, 0, &mut ps);
@@ -4639,10 +4774,34 @@ impl RocmQwen4Plan {
         record_h_batch: bool,
         sync_now: bool,
     ) -> Result<TrunkBatchOut, String> {
+        let _g = self.mu.lock().unwrap();
+        self.forward_trunk_batch_unlocked(
+            rocm, cfg, slot_id, pos0, b_cnt, emb_batch, ple_batch,
+            snap0_b, snap1_b, copy_snap0_to_host, logit_mode, last_logit_only, record_h_batch, sync_now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_trunk_batch_unlocked(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_id: usize,
+        pos0: usize,
+        b_cnt: usize,
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        snap0_b: i32,
+        snap1_b: i32,
+        copy_snap0_to_host: bool,
+        logit_mode: LogitMode,
+        last_logit_only: bool,
+        record_h_batch: bool,
+        sync_now: bool,
+    ) -> Result<TrunkBatchOut, String> {
         if b_cnt == 0 || b_cnt > MAX_BATCH || pos0 + b_cnt > self.slot_ctx {
             return Err(format!("invalid batch b_cnt={} pos0={} ctx={}", b_cnt, pos0, self.slot_ctx));
         }
-        let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         let sl = &self.slots[slot_id];
         let d = cfg.n_embd;
@@ -4784,9 +4943,14 @@ impl RocmQwen4Plan {
                 self.prof_end(rocm, p_hc3, 0);
             }
 
-            // Save hidden states for MTP (last token to slot.h_trunk_ptr + optional batch for prefill/verify)
+            // Save hidden states for MTP (per-slot `h_verify_ptr` for decode verification so concurrent
+            // slots never overwrite each other's pending MTP refresh states, plus `h_batch_dev` for prefill!)
             if record_h_batch {
-                let _ = rocm.raw_d2d_async(self.sc.h_batch_dev, self.sc.res_hc, b_cnt * hc_dim * 4);
+                if b_cnt <= MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
+                    let _ = rocm.raw_d2d_async(sl.h_verify_ptr, self.sc.res_hc, b_cnt * hc_dim * 4);
+                } else {
+                    let _ = rocm.raw_d2d_async(self.sc.h_batch_dev, self.sc.res_hc, b_cnt * hc_dim * 4);
+                }
             }
             let last_h_src = (self.sc.res_hc as *const u8).add((b_cnt - 1) * hc_dim * 4) as *const _;
             let _ = rocm.raw_d2d_async(sl.h_trunk_ptr, last_h_src, hc_dim * 4);
@@ -4865,29 +5029,45 @@ impl RocmQwen4Plan {
     }
 
     /// Run `blk.40` (MTP `nextn`) on 1+ queued `(emb, h_trunk, pos)` entries (e.g. KV refresh)
-    /// and chain `n_draft` (1 or 2) greedy draft tokens on GPU!
-    #[allow(clippy::too_many_arguments)]
+    /// and chain `n_draft` (1 or 2) greedy draft tokens + Draft-1 logit margin on GPU!
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn mtp_refresh_and_draft(
         &self,
         rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         slot_id: usize,
         refresh_embs: &[f32],    // [r_cnt * d]
-        refresh_h_idx: &[usize], // indices into `self.sc.h_batch_dev`
+        refresh_h_idx: &[usize], // indices into `sl.h_verify_ptr`
         refresh_pos0: usize,
         cur_emb: &[f32],         // [d]
         cur_pos: usize,          // MTP position (`trunk_pos - 1`)
         n_draft: usize,          // 1 or 2
-    ) -> Result<Vec<u32>, String> {
+    ) -> Result<(Vec<u32>, f32), String> {
+        let _g = self.mu.lock().unwrap();
+        self.mtp_refresh_and_draft_unlocked(rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_refresh_and_draft_unlocked(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_id: usize,
+        refresh_embs: &[f32],
+        refresh_h_idx: &[usize],
+        refresh_pos0: usize,
+        cur_emb: &[f32],
+        cur_pos: usize,
+        n_draft: usize,
+    ) -> Result<(Vec<u32>, f32), String> {
         if cfg.n_nextn_layers == 0 || n_draft == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0.0));
         }
         let mtp_l = cfg.n_layers;
         let pre = format!("blk.{}", mtp_l);
         if !self.weights.contains_key(&format!("{}.nextn.eh_proj.weight", pre)) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0.0));
         }
-        let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         let sl = &self.slots[slot_id];
         let d = cfg.n_embd;
@@ -4902,25 +5082,31 @@ impl RocmQwen4Plan {
                 .min(self.slot_ctx);
             self.ensure_and_sync_slot_pt(rocm, slot_id, max_mtp_tok)?;
 
-            // Optional KV refresh for previously accepted tokens (overwrites tentative h_mtp_0!)
+            // Optional KV refresh for previously accepted tokens (reads per-slot `sl.h_verify_ptr`!)
             if r_cnt > 0 && refresh_embs.len() == r_cnt * d && refresh_pos0 + r_cnt <= self.slot_ctx {
                 std::ptr::copy_nonoverlapping(refresh_embs.as_ptr(), self.sc.emb_host as *mut f32, r_cnt * d);
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, r_cnt * d * 4);
+                let h_src_base = if !sl.h_verify_ptr.is_null() {
+                    sl.h_verify_ptr as *const u8
+                } else {
+                    self.sc.h_batch_dev as *const u8
+                };
                 for (bi, &hi) in refresh_h_idx.iter().enumerate() {
                     let dst = (self.sc.mtp_h_in as *mut u8).add(bi * hc_dim * 4) as *mut _;
-                    let src = (self.sc.h_batch_dev as *const u8).add(hi * hc_dim * 4) as *const _;
+                    let src = h_src_base.add(hi * hc_dim * 4) as *const _;
                     let _ = rocm.raw_d2d_async(dst, src, hc_dim * 4);
                 }
-                self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_h_in, refresh_pos0, r_cnt, false, std::ptr::null_mut());
+                self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_h_in, refresh_pos0, r_cnt, false, std::ptr::null_mut(), std::ptr::null_mut());
             }
 
-            // Draft 1 using `cur_emb` and `sl.h_trunk_ptr`
+            // Draft 1 using `cur_emb` and `sl.h_trunk_ptr` + zero-sync Draft-1 logit margin at `draft_out_dev + 8`!
             std::ptr::copy_nonoverlapping(cur_emb.as_ptr(), self.sc.emb_host as *mut f32, d);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, d * 4);
             let gate_d2 = self.mtp_p_min > 0.0 && n_draft >= 2 && cur_pos + 2 < self.slot_ctx;
-            self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, sl.h_trunk_ptr, cur_pos, 1, true, self.sc.draft_out_dev);
+            let d1_margin_dev = (self.sc.draft_out_dev as *mut u8).add(8) as *mut _;
+            self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, sl.h_trunk_ptr, cur_pos, 1, true, self.sc.draft_out_dev, d1_margin_dev);
 
             let want_d2 = if n_draft >= 2 && cur_pos + 2 < self.slot_ctx {
                 if gate_d2 {
@@ -4941,7 +5127,7 @@ impl RocmQwen4Plan {
                 false
             };
 
-            // Draft 2 chained 100% on GPU from `*draft_out_dev` + `mtp_res_hc` (zero host sync by default!)
+            // Draft 2 chained 100% on GPU from `*draft_out_dev` + `mtp_res_hc` (zero host sync!)
             let actual_draft = if want_d2 {
                 if let Some(&wemb) = self.weights.get("token_embd.weight") {
                     let emb_fn = match wemb.qtype {
@@ -4958,7 +5144,7 @@ impl RocmQwen4Plan {
                     ];
                     let _ = rocm.raw_launch(emb_fn, 1, 1, 1, 256, 1, 1, 0, &mut ps);
                     let d2_out = (self.sc.draft_out_dev as *mut u8).add(4) as *mut _;
-                    self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_res_hc, cur_pos + 1, 1, true, d2_out);
+                    self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_res_hc, cur_pos + 1, 1, true, d2_out, std::ptr::null_mut());
                     2usize
                 } else {
                     1usize
@@ -4971,17 +5157,32 @@ impl RocmQwen4Plan {
             rocm.raw_stream_sync()?;
             let mut out = vec![0u32; actual_draft];
             std::ptr::copy_nonoverlapping(self.sc.draft_out_host as *const u32, out.as_mut_ptr(), actual_draft);
-            Ok(out)
+            let d1_margin = *((self.sc.draft_out_host as *const u8).add(8) as *const f32);
+            Ok((out, if d1_margin.is_finite() { d1_margin } else { 10.0 }))
         }
     }
 
     /// Populate `blk.40` KV + QSA cache over prefill positions `pos0 .. pos0 + b_cnt`.
+    #[allow(dead_code)]
     pub fn mtp_prefill_kv(
         &self,
         rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         slot_id: usize,
         embs: &[f32], // [b_cnt * d], already shifted (`prompt[p+1]`)
+        pos0: usize,
+        b_cnt: usize,
+    ) -> Result<(), String> {
+        let _g = self.mu.lock().unwrap();
+        self.mtp_prefill_kv_unlocked(rocm, cfg, slot_id, embs, pos0, b_cnt)
+    }
+
+    fn mtp_prefill_kv_unlocked(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_id: usize,
+        embs: &[f32],
         pos0: usize,
         b_cnt: usize,
     ) -> Result<(), String> {
@@ -4993,7 +5194,6 @@ impl RocmQwen4Plan {
         if !self.weights.contains_key(&format!("{}.nextn.eh_proj.weight", pre)) {
             return Ok(());
         }
-        let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         let sl = &self.slots[slot_id];
         let d = cfg.n_embd;
@@ -5002,7 +5202,7 @@ impl RocmQwen4Plan {
             std::ptr::copy_nonoverlapping(embs.as_ptr(), self.sc.emb_host as *mut f32, b_cnt * d);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let _ = rocm.raw_h2d_async(self.sc.emb, self.sc.emb_host, b_cnt * d * 4);
-            self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.h_batch_dev, pos0, b_cnt, false, std::ptr::null_mut());
+            self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.h_batch_dev, pos0, b_cnt, false, std::ptr::null_mut(), std::ptr::null_mut());
         }
         Ok(())
     }
@@ -5021,6 +5221,7 @@ impl RocmQwen4Plan {
         b_cnt: usize,
         emit_tok: bool,
         tok_out_dev: *mut core::ffi::c_void,
+        margin_out_dev: *mut core::ffi::c_void,
     ) {
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
@@ -5083,7 +5284,7 @@ impl RocmQwen4Plan {
             );
             if let Some(&wout) = self.weights.get("output.weight") {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, 1, cfg.vocab_size);
-                self.launch_argmax(rocm, cfg.vocab_size, 1, tok_out_dev);
+                self.launch_argmax_with_margin(rocm, cfg.vocab_size, 1, tok_out_dev, margin_out_dev);
             }
         }
     }
@@ -5106,6 +5307,7 @@ impl RocmQwen4Plan {
                 rocm.raw_free_dev(l.ple_conv_ptr);
             }
             rocm.raw_free_dev(sl.h_trunk_ptr);
+            rocm.raw_free_dev(sl.h_verify_ptr);
             rocm.raw_free_dev(sl.pt_dev);
             rocm.raw_free_host(sl.pt_host);
         }
@@ -5133,6 +5335,98 @@ impl RocmQwen4Plan {
         if let Some(b) = self.ev_b { rocm.raw_event_destroy(b); }
         rocm.module_unload(self.module);
         self.module = std::ptr::null_mut();
+    }
+}
+
+impl<'a> DecodeStepGuard<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_refresh_and_draft(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_id: usize,
+        refresh_embs: &[f32],
+        refresh_h_idx: &[usize],
+        refresh_pos0: usize,
+        cur_emb: &[f32],
+        cur_pos: usize,
+        n_draft: usize,
+    ) -> Result<(Vec<u32>, f32), String> {
+        self.plan.mtp_refresh_and_draft_unlocked(
+            rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_trunk_batch(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_id: usize,
+        pos0: usize,
+        b_cnt: usize,
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        snap0_b: i32,
+        snap1_b: i32,
+        copy_snap0_to_host: bool,
+        logit_mode: LogitMode,
+        last_logit_only: bool,
+        record_h_batch: bool,
+        sync_now: bool,
+    ) -> Result<TrunkBatchOut, String> {
+        self.plan.forward_trunk_batch_unlocked(
+            rocm, cfg, slot_id, pos0, b_cnt, emb_batch, ple_batch,
+            snap0_b, snap1_b, copy_snap0_to_host, logit_mode, last_logit_only, record_h_batch, sync_now,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn restore_gpu_snap(&self, rocm: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
+        self.plan.restore_gpu_snap_unlocked(rocm, sid, snap_idx);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_last_h_from_batch(&self, rocm: &dyn StreamGpuDevice, sid: usize, batch_idx: usize) {
+        self.plan.set_last_h_from_batch_unlocked(rocm, sid, batch_idx);
+    }
+}
+
+impl<'a> PrefillChunkGuard<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_trunk_batch(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_id: usize,
+        pos0: usize,
+        b_cnt: usize,
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        snap0_b: i32,
+        snap1_b: i32,
+        copy_snap0_to_host: bool,
+        logit_mode: LogitMode,
+        last_logit_only: bool,
+        record_h_batch: bool,
+        sync_now: bool,
+    ) -> Result<TrunkBatchOut, String> {
+        self.plan.forward_trunk_batch_unlocked(
+            rocm, cfg, slot_id, pos0, b_cnt, emb_batch, ple_batch,
+            snap0_b, snap1_b, copy_snap0_to_host, logit_mode, last_logit_only, record_h_batch, sync_now,
+        )
+    }
+
+    pub fn mtp_prefill_kv(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_id: usize,
+        embs: &[f32],
+        pos0: usize,
+        b_cnt: usize,
+    ) -> Result<(), String> {
+        self.plan.mtp_prefill_kv_unlocked(rocm, cfg, slot_id, embs, pos0, b_cnt)
     }
 }
 

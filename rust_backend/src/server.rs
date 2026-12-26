@@ -216,6 +216,13 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
         }
         ("GET", "/props") => {
             let is_muse = state.model.cfg.arch.is_muse_glimmer();
+            // Both Qwen4 (`Reasoning effort is set to <effort>.`) and Muse Glimmer
+            // (`Reasoning strength: <level>.`) embed effort inside the system prompt header,
+            // while `ferrum` ALSO enforces KV-invariant per-request `reasoning_budget` via
+            // `ThinkingGuard`. Reporting `kv_prefix_mutates_on_effort_change: true` instructs
+            // `ThinkRouter` to keep `wire_level` anchored and steer per-step thinking via
+            // `reasoning_budget` with 0% KV prefix invalidation!
+            let kv_mutates_effort = is_muse || state.model.cfg.arch.is_qwen4();
             let effort_levels = if is_muse {
                 vec![
                     json::Val::Str("low".to_string()),
@@ -251,7 +258,7 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             caps.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels.clone()));
             caps.insert("reasoning_effort_rejected".to_string(), json::Val::Arr(effort_rejected));
             caps.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
-            caps.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(is_muse));
+            caps.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(kv_mutates_effort));
 
             let mut dgs = BTreeMap::new();
             dgs.insert("n_ctx".to_string(), json::Val::Num(state.model.opts.n_ctx as f64));
@@ -266,7 +273,7 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
             root.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels));
             root.insert("supports_per_request_thinking_budget".to_string(), json::Val::Bool(true));
-            root.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(is_muse));
+            root.insert("kv_prefix_mutates_on_effort_change".to_string(), json::Val::Bool(kv_mutates_effort));
             root.insert("chat_template_caps".to_string(), json::Val::Obj(caps));
             write_json(&mut writer, 200, "OK", &json::Val::Obj(root));
         }
@@ -546,6 +553,7 @@ fn generate_for_prompt(
 
         let t_eval0 = Instant::now();
         let mut last_tg_log = t_eval0;
+        let mut smooth_live_tg = 0.0f64;
         let mut tg_win: VecDeque<(Instant, usize)> = VecDeque::with_capacity(64);
         tg_win.push_back((t_eval0, 0));
         let mut record_live_gen = |n_dec: usize, n_past: usize, dp: usize, da: usize, is_rocm: bool| {
@@ -554,25 +562,38 @@ fn generate_for_prompt(
             let eval_ms = eval_s * 1000.0;
             let dec_since = if is_rocm { n_dec.saturating_sub(1) } else { n_dec };
             tg_win.push_back((now, dec_since));
-            while tg_win.len() > 2 && now.duration_since(tg_win[0].0).as_secs_f64() > 3.0 {
+            while tg_win.len() > 2 && now.duration_since(tg_win[0].0).as_secs_f64() > 2.0 {
                 tg_win.pop_front();
             }
-            let tg_overall = if eval_s >= 0.01 && dec_since > 0 { dec_since as f64 / eval_s } else { 0.0 };
+            // Guard against 1-step post-prefill micro-window spikes (e.g. 3 MTP tokens in 14 ms = 214 t/s).
+            let ready = eval_s >= 0.12 || dec_since >= 8;
+            let tg_overall = if ready && eval_s >= 0.02 && dec_since > 0 { dec_since as f64 / eval_s } else { 0.0 };
             let (t0_w, c0_w) = tg_win[0];
             let dt_w = now.duration_since(t0_w).as_secs_f64();
-            let tg_3s = if dt_w >= 0.05 && dec_since > c0_w { (dec_since - c0_w) as f64 / dt_w } else { tg_overall };
+            let tg_win_rate = if ready && dt_w >= 0.18 && dec_since > c0_w {
+                (dec_since - c0_w) as f64 / dt_w
+            } else {
+                tg_overall
+            };
+            if tg_win_rate > 0.0 {
+                smooth_live_tg = if smooth_live_tg <= 0.0 {
+                    tg_win_rate
+                } else {
+                    0.65 * tg_win_rate + 0.35 * smooth_live_tg
+                };
+            }
             live.n_decoded.store(n_dec as u64, Ordering::Relaxed);
             live.n_past.store(n_past as u64, Ordering::Relaxed);
             live.n_remain.store(params.max_tokens.saturating_sub(n_dec) as u64, Ordering::Relaxed);
             live.draft_proposed.store(dp as u64, Ordering::Relaxed);
             live.draft_accepted.store(da as u64, Ordering::Relaxed);
             SlotLive::set_f64(&live.eval_ms_bits, eval_ms);
-            SlotLive::set_f64(&live.tg_tps_bits, if tg_3s > 0.0 { tg_3s } else { tg_overall });
+            SlotLive::set_f64(&live.tg_tps_bits, if smooth_live_tg > 0.0 { smooth_live_tg } else { tg_overall });
             if now.duration_since(last_tg_log).as_secs_f64() >= 1.0 && tg_overall > 0.0 {
                 last_tg_log = now;
                 eprintln!(
                     "slot update_slots: id {} | task {} | n_gen = {}, tg = {:.2} t/s, tg_3s = {:.2} t/s",
-                    slot_id, task_id, n_dec, tg_overall, if tg_3s > 0.0 { tg_3s } else { tg_overall }
+                    slot_id, task_id, n_dec, tg_overall, if smooth_live_tg > 0.0 { smooth_live_tg } else { tg_overall }
                 );
             }
         };
@@ -877,7 +898,9 @@ fn generate_for_prompt(
     // Restore slot, mark idle, and emit `slot release` last.
     {
         let mut pool = state.kv_pool.lock().unwrap();
+        pool.clock = pool.clock.wrapping_add(1);
         slot.busy = false;
+        slot.last_used_seq = pool.clock;
         pool.slots[slot_id] = slot;
         state.model.notify_slot_released(slot_id);
         live.busy.store(false, Ordering::Relaxed);

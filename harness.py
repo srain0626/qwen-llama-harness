@@ -375,12 +375,18 @@ class ThinkRouter:
             self.last_wire_level, self.last_pace = self.mode, ""
             return self.mode, ""
         kv_mutates = bool(self.backend_caps.get("kv_prefix_mutates_on_effort_change", True))
-        # Meta Muse Glimmer injects `Reasoning strength: <level>.` inside `<|start|>system`,
-        # so once turn 0 picks an anchor level we lock wire_level immediately (threshold 0)
-        # to keep `<|start|>system` 100% KV-invariant from turn 1 onward.
-        is_muse = bool(self.backend_caps.get("is_muse_glimmer", False))
-        switch_limit = 0 if (is_muse and self.anchor_level) else self.kv_switch_max_tokens
-        if not kv_mutates or (est_prompt_tokens <= switch_limit and not (is_muse and self.anchor_level)):
+        # Both Qwen4 (`Reasoning effort is set to <level>.`) and Meta Muse Glimmer
+        # (`Reasoning strength: <level>.`) inject effort at token ~6 of the system prompt.
+        # Once turn 0 picks an anchor level, lock wire_level immediately (threshold 0) so
+        # `<|im_start|>system` / `<|start|>system` stays 100% KV-invariant across all turns,
+        # while per-step thinking depth still scales via `reasoning_budget` + ephemeral pacing!
+        lock_from_turn0 = bool(
+            self.backend_caps.get("is_muse_glimmer", False)
+            or self.backend_caps.get("is_qwen4_effort", False)
+            or self.backend_caps.get("supports_per_request_thinking_budget", False)
+        )
+        switch_limit = 0 if (lock_from_turn0 and self.anchor_level) else self.kv_switch_max_tokens
+        if not kv_mutates or (est_prompt_tokens <= switch_limit and not (lock_from_turn0 and self.anchor_level)):
             if est_prompt_tokens <= 0 or not self.anchor_level:
                 self.anchor_level = call_level
             pace = "focused" if call_level == "med" else ("concise" if call_level == "off" else "")
@@ -790,6 +796,12 @@ def is_muse_glimmer_model(model_id: str | None, model_file: str | None = None) -
     return ("glimmer" in hay) or ("muse-glimmer" in hay) or ("muse_glimmer" in hay)
 
 
+def is_qwen4_effort_model(model_id: str | None, model_file: str | None = None) -> bool:
+    """Detect Qwen4 / Qwen3.5 templates that embed `Reasoning effort is set to <level>.` in system prompt."""
+    hay = f"{model_id or ''} {model_file or ''}".lower()
+    return ("qwen4" in hay) or ("qwen3.5" in hay) or ("qwen3_5" in hay)
+
+
 def normalize_backend_capabilities(provider: str, chat_template_caps: dict | None = None,
                                    overrides: dict | None = None,
                                    model_hint: str = "") -> dict:
@@ -797,16 +809,18 @@ def normalize_backend_capabilities(provider: str, chat_template_caps: dict | Non
     prov = str(provider or "llama.cpp").strip().lower() or "llama.cpp"
     ct = chat_template_caps if isinstance(chat_template_caps, dict) else {}
     is_muse = is_muse_glimmer_model(model_hint)
+    is_q4 = (not is_muse) and is_qwen4_effort_model(model_hint)
     muse_levels = ["low", "medium", "high", "xhigh"]
     if prov in ("openai-compat", "openai", "vllm", "sglang"):
         caps = {
             "provider": prov,
             "is_muse_glimmer": is_muse,
+            "is_qwen4_effort": is_q4,
             "supports_thinking_toggle": False,
             "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", is_muse)),
             "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or (muse_levels if is_muse else ["low", "medium", "high"])),
             "supports_per_request_thinking_budget": False,
-            "kv_prefix_mutates_on_effort_change": is_muse,
+            "kv_prefix_mutates_on_effort_change": is_muse or is_q4,
             "supports_slots_endpoint": False,
             "supports_top_k": False,
             "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
@@ -815,11 +829,12 @@ def normalize_backend_capabilities(provider: str, chat_template_caps: dict | Non
         caps = {
             "provider": "ferrum",
             "is_muse_glimmer": is_muse,
+            "is_qwen4_effort": is_q4,
             "supports_thinking_toggle": True,
             "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", True)),
             "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or (muse_levels if is_muse else ["low", "high", "xhigh"])),
             "supports_per_request_thinking_budget": bool(ct.get("supports_per_request_thinking_budget", True)),
-            "kv_prefix_mutates_on_effort_change": bool(ct.get("kv_prefix_mutates_on_effort_change", is_muse)),
+            "kv_prefix_mutates_on_effort_change": bool(ct.get("kv_prefix_mutates_on_effort_change", is_muse or is_q4)),
             "supports_slots_endpoint": True,
             "supports_top_k": True,
             "supports_parallel_tool_calls": bool(ct.get("supports_parallel_tool_calls", True)),
@@ -829,6 +844,7 @@ def normalize_backend_capabilities(provider: str, chat_template_caps: dict | Non
         caps = {
             "provider": prov,
             "is_muse_glimmer": is_muse,
+            "is_qwen4_effort": is_q4,
             "supports_thinking_toggle": True,
             "supports_reasoning_effort": bool(ct.get("supports_reasoning_effort", is_muse)),
             "reasoning_effort_levels": list(ct.get("reasoning_effort_levels") or (muse_levels if is_muse else [])),
