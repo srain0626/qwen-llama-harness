@@ -1,0 +1,10 @@
+{
+  "repo": "OWNER/ferrum",
+  "extra_binaries": ["~/ferrum/rust_backend/target/release/ferrum"],
+  "self_update": true,
+  "repo_dirs": ["~/ferrum"],
+  "keep_backups": 3,
+  "state_file": "~/ferrum/ota/ota-state.json",
+  "log_file": "~/ferrum/ota/ota.log",
+  "work_dir": "~/ferrum/ota/work"
+}

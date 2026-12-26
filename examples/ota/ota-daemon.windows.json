@@ -1,0 +1,40 @@
+{
+  "repo": "OWNER/ferrum",
+  "poll_interval_s": 1800,
+
+  "binary": "C:/Users/you/ferrum-server/ferrum.exe",
+  "extra_binaries": ["C:/Users/you/ferrum/bin/ferrum.exe"],
+  "self_update": true,
+  "repo_dirs": ["C:/Users/you/ferrum"],
+
+  "listen": "0.0.0.0:8080",
+  "backend_port": 18080,
+  "backend_args": [
+    "serve", "-m", "C:/Users/you/ferrum-server/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    "--alias", "qwen4-35b",
+    "--backend", "rocm", "--vram-reserve-mb", "2816",
+    "-np", "2", "-kvu", "-ctk", "q8_0", "-ctv", "q8_0",
+    "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+    "-c", "65536"
+  ],
+  "backend_args_alt": [
+    ["serve", "-m", "C:/Users/you/ferrum-server/models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+     "--alias", "qwen4-35b", "--backend", "rocm", "--vram-reserve-mb", "2816",
+     "-np", "2", "-kvu", "-ctk", "q8_0", "-ctv", "q8_0", "-c", "49152"]
+  ],
+  "backend_stdout": "C:/Users/you/ferrum-server/server.log",
+  "backend_stderr": "C:/Users/you/ferrum-server/server.err.log",
+
+  "load_timeout_s": 900,
+  "hold_timeout_s": 1800,
+  "drain_window_s": 1800,
+  "max_defer_s": 21600,
+  "idle_cmd": ["powershell", "-NoProfile", "-Command",
+    "if (Get-CimInstance Win32_Process -Filter \"Name='ferrum.exe'\" | Where-Object { $_.CommandLine -match '\\sagent\\s' }) { exit 1 } else { exit 0 }"],
+  "post_update_cmds": [],
+
+  "keep_backups": 3,
+  "state_file": "C:/Users/you/ferrum-server/ota/ota-state.json",
+  "log_file": "C:/Users/you/ferrum-server/ota/ota.log",
+  "work_dir": "C:/Users/you/ferrum-server/ota/work"
+}

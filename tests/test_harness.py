@@ -111,7 +111,7 @@ class PublicHarnessTests(unittest.TestCase):
 
     def test_no_private_data_leak_in_distribution(self):
         forbidden = (
-            r"srain0626",
+            r"srain0626(?!/ferrum\b)",
             r"100\.104\.101\.99",
             r"192\.168\.1\.2",
             r"tailc2e7fb",

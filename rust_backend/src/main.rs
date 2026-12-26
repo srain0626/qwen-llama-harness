@@ -16,6 +16,7 @@ mod kv_cache;
 mod llm_shell;
 mod model;
 mod os;
+mod ota;
 mod quant;
 mod gpu_stream;
 mod sampler;
@@ -40,7 +41,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.9.0";
+pub const FERRUM_VERSION: &str = "0.10.0";
 
 fn print_help() {
     println!(
@@ -56,6 +57,7 @@ fn print_help() {
            ferrum agent \"<task>\" [-c ferrum-harness.json] [--evolve|--report|--export-dataset DIR]\n\
            ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
+           ferrum ota check|apply|daemon|status [-c ota.json]   (release-based zero-downtime OTA)\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -122,6 +124,9 @@ fn main() {
     }
     if matches!(args.first().map(|s| s.as_str()), Some("tui" | "dash" | "ui")) {
         std::process::exit(tui::run_cli_tui(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("ota") {
+        std::process::exit(ota::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("install") {
         std::process::exit(installer::run_cli_install(&args[1..]));

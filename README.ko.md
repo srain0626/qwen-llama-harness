@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.0-f59e0b?style=flat-square" alt="Version 0.9.0"/>
+  <img src="https://img.shields.io/badge/version-0.10.0-f59e0b?style=flat-square" alt="Version 0.10.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
   <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
@@ -83,9 +83,9 @@
   <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율 및 무타임아웃 비동기 백그라운드 전환 타임라인" width="880"/>
 </p>
 
-### 4. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.9.0`)
+### 4. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.10.0`)
 
-| 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.9.0`** |
+| 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.10.0`** |
 | :--- | :--- | :--- |
 | **외부 의존성** | npm / pip / Cargo 패키지 수십~수백 개 | **0 크레이트 / 0 pip 패키지** (`std` + Python 표준 라이브러리) |
 | **바이너리/배포 크기** | 수백 MB ~ 수 GB 분리 스택 | **`3.26 MB`** 단일 바이너리 (엔진 + 하네스 + 쉘 + TUI + 인스톨러) |
@@ -167,6 +167,28 @@ python harness.py --chat
 python harness.py --gui     # 4탭 SVG 차트 웹 스튜디오
 python harness.py --tui     # 4탭 ANSI 터미널 대시보드
 ```
+
+### 5. GitHub 릴리즈 기반 무중단 OTA 업데이트
+
+모든 릴리즈에는 미리 빌드한 `ferrum-<버전>-<타깃>[.exe]` 바이너리와 `SHA256SUMS` 파일이 포함됩니다. `ferrum ota`는 요청을 끊지 않고 이를 설치합니다.
+
+```bash
+ferrum ota check -c ota.json                    # 최신 릴리즈와 설치된 바이너리 비교
+ferrum ota apply -c ota.json                    # 1회성: 다운로드 -> 검증 -> 교체 (백업 + 롤백)
+ferrum ota daemon -c ota.json --port 8080       # 게이트웨이 + 백엔드 관리, 자동 업데이트
+ferrum ota status -c ota.json                   # 상태 파일 + 게이트웨이 실시간 카운터
+```
+
+| 단계 | 동작 |
+| :--- | :--- |
+| **감지** | `poll_interval_s`마다 `/releases/latest`를 확인합니다 (초안·프리릴리즈 제외). |
+| **검증** | 플랫폼 바이너리가 `SHA256SUMS`와 일치하고 `--version`이 태그와 같아야 합니다. 해당 플랫폼 바이너리가 없으면 태그 기준으로 소스 빌드합니다. |
+| **설치** | 같은 폴더 내 이름 바꾸기로 교체(실행 중인 바이너리도 가능), 시각이 붙은 `.bak-*` 백업, 새 바이너리가 시작하지 못하면 자동 롤백. |
+| **대기** | 생성 중인 슬롯, 실행 중인 에이전트 작업·백그라운드 작업이 없고 선택형 `idle_cmd`도 한가하다고 할 때까지 기다립니다. |
+| **교체** | 데몬의 게이트웨이가 공개 포트를 맡습니다. 백엔드가 내부 포트에서 재시작하는 동안 새 요청은 **거부되지 않고 대기**하다가 `/health`가 정상이 되는 즉시 처리됩니다. |
+| **자기 업그레이드** | 데몬이 리스닝 소켓을 다음 프로세스에 넘겨주므로 게이트웨이 자신도 포트를 닫지 않고 재시작합니다. |
+
+루프백 제어 엔드포인트: `GET /ota/status`, `POST /ota/check`, `POST /ota/reinstall`, `POST /ota/handoff`. 예제 설정(Windows 데몬, Linux 타이머): [examples/ota](examples/ota).
 
 ---
 
@@ -253,6 +275,7 @@ flowchart TB
 | | `rust_backend/src/ssh_mux.rs` | 1,254 | 영속 프레이밍 SSH 멀티플렉서 풀 (`0.44 ms` 웜 RTT, 자동 BG, EOF 자동 복구) |
 | | `rust_backend/src/tui.rs` | 3,248 | 4탭 8패널 `FERRUM · STUDIO` 순수 Rust TUI (CJK 폭 정렬, 로그 tail, `6.32 MB` WS) |
 | | `rust_backend/src/installer.rs` | 815 | 대화형·CLI 인스톨러/언인스톨러 (`full` vs `backend`, 포트 점검, CSPRNG API Key) |
+| | `rust_backend/src/ota.rs` | 2,890 | 릴리즈 기반 OTA: GitHub 릴리즈 감시, `SHA256SUMS`·`--version` 검증, 이름 바꾸기 교체·롤백, 요청 대기 게이트웨이, 소켓 인계 자기 업그레이드 |
 | | `rust_backend/src/os.rs` | 1,589 | 헤드리스 플래그, mmap, CSPRNG, UTF-8 콘솔 VT, 서브프로세스 없는 PDH & `/proc` 텔레메트리 |
 | **컴패니언** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | 선택형 Python 3.10+ 표준 라이브러리 하네스, 4탭 SVG 웹 GUI & ANSI TUI |
 | | `native/qh_fast.c` / `.rs` | 1.1K / 0.8K | 자동 빌드 무의존성 트라이그램 블룸 필터 + 심볼 테이블 가속기 |

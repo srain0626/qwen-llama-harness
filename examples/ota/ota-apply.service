@@ -1,0 +1,11 @@
+[Unit]
+Description=ferrum release OTA (GitHub Releases, sha256-verified, backup + rollback)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/ferrum/bin/ferrum-ota ota apply -c %h/ferrum/ota/ota.json
+TimeoutStartSec=3600
+Nice=10
+# Only used when a release has no prebuilt asset and the updater falls back to a source build.
+Environment=CARGO_BUILD_JOBS=2

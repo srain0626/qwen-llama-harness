@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.0-f59e0b?style=flat-square" alt="Version 0.9.0"/>
+  <img src="https://img.shields.io/badge/version-0.10.0-f59e0b?style=flat-square" alt="Version 0.10.0"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
   <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
@@ -83,9 +83,9 @@ Measured on `2× NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75, 68 SMs/GPU, asymmetric
   <img src="assets/codesign-timeline.svg" alt="40-Step KV Cache Stability and Zero-Timeout Async Background Handoff" width="880"/>
 </p>
 
-### 4. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.9.0`)
+### 4. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.10.0`)
 
-| Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.9.0`** |
+| Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.10.0`** |
 | :--- | :--- | :--- |
 | **External dependencies** | Dozens–hundreds of npm/pip/Cargo packages | **0 crates / 0 pip packages** (`std` + Python stdlib) |
 | **Binary / runtime footprint** | Hundreds of MB – multi-GB stack | **`3.26 MB`** single stripped binary (engine + harness + shell + TUI + installer) |
@@ -167,6 +167,28 @@ python harness.py --chat
 python harness.py --gui     # 4-tab SVG charts & live controls
 python harness.py --tui     # 4-tab ANSI dashboard
 ```
+
+### 5. Zero-Downtime OTA Updates from GitHub Releases
+
+Every release ships prebuilt `ferrum-<version>-<target>[.exe]` binaries plus a `SHA256SUMS` file. `ferrum ota` installs them without dropping requests:
+
+```bash
+ferrum ota check -c ota.json                    # latest release vs installed binaries
+ferrum ota apply -c ota.json                    # one-shot: download -> verify -> swap (backup + rollback)
+ferrum ota daemon -c ota.json --port 8080       # gateway + backend supervisor, updates automatically
+ferrum ota status -c ota.json                   # state file + live gateway counters
+```
+
+| Stage | What happens |
+| :--- | :--- |
+| **Detect** | Polls `/releases/latest` every `poll_interval_s` (drafts and prereleases are skipped). |
+| **Verify** | The platform asset must match `SHA256SUMS` and its own `--version` must equal the tag. No asset for the platform: builds from source at the tag. |
+| **Install** | Same-directory rename swap (works while the old binary is running), timestamped `.bak-*` copies, automatic rollback if the new binary fails to start. |
+| **Drain** | Waits until no slot is generating, no agent task or background job is running, and the optional `idle_cmd` agrees. |
+| **Swap** | The daemon's gateway owns the public port. While the backend restarts on its internal port, new requests are **held, never refused**, and flow on as soon as `/health` is green. |
+| **Self-upgrade** | The daemon hands its listening socket to its successor, so even the gateway restarts without closing the port. |
+
+Loopback control endpoints: `GET /ota/status`, `POST /ota/check`, `POST /ota/reinstall`, `POST /ota/handoff`. Sample configs (Windows daemon, Linux timer): [examples/ota](examples/ota).
 
 ---
 
@@ -253,6 +275,7 @@ flowchart TB
 | | `rust_backend/src/ssh_mux.rs` | 1,254 | Persistent framed SSH multiplexer pool (`0.44 ms` warm RTT, auto-BG, EOF recovery) |
 | | `rust_backend/src/tui.rs` | 3,248 | Full 4-tab, 8-panel `FERRUM · STUDIO` ANSI dashboard (CJK width, log tail, `6.32 MB` WS) |
 | | `rust_backend/src/installer.rs` | 815 | Interactive & CLI installer/uninstaller (`full` vs `backend`, port check, CSPRNG API keys) |
+| | `rust_backend/src/ota.rs` | 2,890 | Release-based OTA: GitHub release polling, `SHA256SUMS` + `--version` verification, rename-swap with rollback, request-holding gateway, socket-handoff self-upgrade |
 | | `rust_backend/src/os.rs` | 1,589 | Headless flags, mmap, CSPRNG, UTF-8 console VT, zero-subprocess Windows PDH & Unix `/proc` telemetry |
 | **Companions** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | Optional Python 3.10+ stdlib-only harness, 4-tab SVG Web GUI & ANSI TUI |
 | | `native/qh_fast.c` / `.rs` | 1.1K / 0.8K | On-demand zero-dependency trigram Bloom filter + symbol table accelerator |
